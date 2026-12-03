@@ -1,6 +1,22 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
+  const PRONOUN_OPTIONS = [
+    { val: "", label: "Xưng hô: Tự động" },
+    { val: "anh|em", label: "Anh → Em" },
+    { val: "em|anh", label: "Em → Anh" },
+    { val: "chị|em", label: "Chị → Em" },
+    { val: "em|chị", label: "Em → Chị" },
+    { val: "mình|cậu", label: "Mình → Cậu" },
+    { val: "tao|mày", label: "Tao → Mày" },
+    { val: "con|bố", label: "Con → Bố" },
+    { val: "bố|con", label: "Bố → Con" },
+    { val: "con|mẹ", label: "Con → Mẹ" },
+    { val: "mẹ|con", label: "Mẹ → Con" },
+    { val: "ta|ngươi", label: "Ta → Ngươi" },
+    { val: "tôi|bạn", label: "Tôi → Bạn" },
+  ];
+
   let state = {
     ready: false,
     active: false,
@@ -8,6 +24,8 @@
     config: {},
     voices: [],
     apps: [],
+    cast: [],
+    relationships: [],
   };
 
   let wsUI = null;
@@ -22,7 +40,6 @@
     }
   }
 
-  // Receive events from Swift native shell (app list, capture state, permission errors)
   window.__vibedubNativeEvent = function (evt) {
     if (!evt || !evt.type) return;
     if (evt.type === "apps") {
@@ -57,7 +74,10 @@
   async function patchConfig(patch) {
     state.config = { ...state.config, ...patch };
     try {
-      await api("/api/config", "POST", patch);
+      const resp = await api("/api/config", "POST", patch);
+      if (resp && resp.config) {
+        syncUIWithConfig(resp.config);
+      }
     } catch (e) {
       console.error("patchConfig error", e);
     }
@@ -94,13 +114,13 @@
 
   function renderVoiceOptions(voices) {
     if (!voices || voices.length === 0) return;
+    state.voices = voices;
     const sel = $("selectVoiceMode");
-    // Remove previously appended custom optgroup
     const old = sel.querySelector("optgroup[data-vieneu]");
     if (old) old.remove();
 
     const grp = document.createElement("optgroup");
-    grp.label = `Tất cả ${voices.length} giọng VieNeu-TTS Local`;
+    grp.label = `Khóa cứng 1 trong ${voices.length} giọng VieNeu Local`;
     grp.setAttribute("data-vieneu", "1");
     for (const v of voices) {
       const opt = document.createElement("option");
@@ -111,6 +131,196 @@
     sel.appendChild(grp);
     if (state.config.voice_mode) {
       sel.value = state.config.voice_mode;
+    }
+    renderCastPanel();
+  }
+
+  function renderCastPanel() {
+    const strip = $("castStrip");
+    const countEl = $("castCount");
+    const chars = state.cast || [];
+    countEl.textContent = `${chars.length} nhân vật`;
+
+    // Avoid destroying an actively focused rename input
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl.classList && activeEl.classList.contains("cast-name-input")) {
+      return;
+    }
+
+    strip.innerHTML = "";
+    if (chars.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "cast-empty";
+      empty.textContent = "Khi phim phát lời thoại, từng nhân vật (NV1, NV2, NV3...) sẽ tự động xuất hiện ở đây với giọng Việt ghim cố định.";
+      strip.appendChild(empty);
+      return;
+    }
+
+    for (const ch of chars) {
+      const card = document.createElement("div");
+      card.className = "cast-card";
+      card.style.setProperty("--spk-color", ch.color || "#38bdf8");
+
+      // Top row: color dot + editable name + gender toggle + utterance count
+      const top = document.createElement("div");
+      top.className = "cast-card-top";
+
+      const dot = document.createElement("span");
+      dot.className = "cast-dot";
+      dot.style.background = ch.color || "#38bdf8";
+
+      const nameInput = document.createElement("input");
+      nameInput.type = "text";
+      nameInput.className = "cast-name-input";
+      nameInput.value = ch.name || ch.speaker_id;
+      nameInput.title = "Bấm để đổi tên nhân vật";
+      nameInput.addEventListener("change", () => {
+        const nextName = nameInput.value.trim();
+        if (nextName) {
+          api("/api/cast/update", "POST", { speaker_id: ch.speaker_id, name: nextName });
+        }
+      });
+
+      const genderBtn = document.createElement("button");
+      genderBtn.className = "cast-gender-btn";
+      genderBtn.textContent = ch.gender === "male" ? "♂ Nam" : "♀ Nữ";
+      genderBtn.title = "Bấm để đổi giới tính nhân vật (tự đổi sang giọng Nam/Nữ phù hợp)";
+      genderBtn.addEventListener("click", () => {
+        const nextGender = ch.gender === "male" ? "female" : "male";
+        api("/api/cast/update", "POST", { speaker_id: ch.speaker_id, gender: nextGender });
+      });
+
+      const cnt = document.createElement("span");
+      cnt.className = "cast-meta-count";
+      cnt.textContent = `${ch.utterance_count || 1} câu`;
+
+      top.append(dot, nameInput, genderBtn, cnt);
+      card.appendChild(top);
+
+      // Row 2: Pinned Voice selector + preview button
+      const rowVoice = document.createElement("div");
+      rowVoice.className = "cast-row";
+
+      const voiceSel = document.createElement("select");
+      voiceSel.className = "cast-select";
+      voiceSel.title = "Ghim giọng Việt cố định cho nhân vật này";
+
+      const voiceList = state.voices.length > 0
+        ? state.voices
+        : [{ id: ch.voice_id, label: ch.voice_id }];
+
+      let foundVoice = false;
+      for (const v of voiceList) {
+        const opt = document.createElement("option");
+        opt.value = v.id;
+        opt.textContent = v.label || v.id;
+        if (v.id === ch.voice_id) foundVoice = true;
+        voiceSel.appendChild(opt);
+      }
+      if (ch.voice_id && !foundVoice) {
+        const opt = document.createElement("option");
+        opt.value = ch.voice_id;
+        opt.textContent = ch.voice_id;
+        voiceSel.prepend(opt);
+      }
+      voiceSel.value = ch.voice_id || "";
+      voiceSel.addEventListener("change", () => {
+        api("/api/cast/update", "POST", { speaker_id: ch.speaker_id, voice_id: voiceSel.value });
+      });
+
+      const previewBtn = document.createElement("button");
+      previewBtn.className = "cast-icon-btn";
+      previewBtn.textContent = "♪";
+      previewBtn.title = "Nghe thử giọng của nhân vật này";
+      previewBtn.addEventListener("click", async () => {
+        if (!state.ready) return;
+        previewBtn.disabled = true;
+        try {
+          const sampleText = ch.gender === "male"
+            ? "Đừng lo, có anh ở đây rồi, mọi chuyện sẽ ổn thôi."
+            : "Cảm ơn anh nhiều lắm, em đã chờ anh suốt từ nãy đến giờ.";
+          const resp = await fetch("/api/test-voice", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              text: sampleText,
+              emotion: "tender",
+              gender: ch.gender,
+              voice_id: ch.voice_id,
+              voice_mode: "auto_gender",
+            }),
+          });
+          if (resp.ok) {
+            const blob = await resp.blob();
+            const url = URL.createObjectURL(blob);
+            const audio = new Audio(url);
+            audio.onended = () => URL.revokeObjectURL(url);
+            await audio.play();
+          }
+        } finally {
+          previewBtn.disabled = false;
+        }
+      });
+
+      rowVoice.append(voiceSel, previewBtn);
+      card.appendChild(rowVoice);
+
+      // Row 3: Pronoun pin selector + optional Merge selector (when >=2 characters exist)
+      const rowPro = document.createElement("div");
+      rowPro.className = "cast-row";
+
+      const proSel = document.createElement("select");
+      proSel.className = "cast-select";
+      proSel.title = "Khóa xưng hô cố định cho nhân vật này";
+      const curProVal = (ch.pronoun_self && ch.pronoun_addr) ? `${ch.pronoun_self}|${ch.pronoun_addr}` : "";
+      for (const p of PRONOUN_OPTIONS) {
+        const opt = document.createElement("option");
+        opt.value = p.val;
+        opt.textContent = p.label;
+        proSel.appendChild(opt);
+      }
+      proSel.value = PRONOUN_OPTIONS.some((p) => p.val === curProVal) ? curProVal : "";
+      proSel.addEventListener("change", () => {
+        const v = proSel.value;
+        const [pSelf, pAddr] = v ? v.split("|") : ["", ""];
+        api("/api/cast/update", "POST", {
+          speaker_id: ch.speaker_id,
+          pronoun_self: pSelf || "",
+          pronoun_addr: pAddr || "",
+        });
+      });
+
+      rowPro.appendChild(proSel);
+
+      if (chars.length >= 2) {
+        const mergeSel = document.createElement("select");
+        mergeSel.className = "cast-icon-btn";
+        mergeSel.style.maxWidth = "72px";
+        mergeSel.title = "Gộp nhân vật này vào nhân vật khác nếu AI tách nhầm cùng 1 người";
+        const ph = document.createElement("option");
+        ph.value = "";
+        ph.textContent = "Gộp...";
+        mergeSel.appendChild(ph);
+        for (const other of chars) {
+          if (other.speaker_id === ch.speaker_id) continue;
+          const opt = document.createElement("option");
+          opt.value = other.speaker_id;
+          opt.textContent = `→ ${other.name}`;
+          mergeSel.appendChild(opt);
+        }
+        mergeSel.addEventListener("change", () => {
+          if (mergeSel.value) {
+            api("/api/cast/merge", "POST", {
+              source_id: ch.speaker_id,
+              target_id: mergeSel.value,
+            });
+          }
+        });
+        rowPro.appendChild(mergeSel);
+      }
+
+      card.appendChild(rowPro);
+      strip.appendChild(card);
     }
   }
 
@@ -148,9 +358,11 @@
     if (!cfg) return;
     state.config = cfg;
 
-    // Language pills
     document.querySelectorAll("#langPills .pill").forEach((b) => {
       b.classList.toggle("active", b.dataset.lang === (cfg.source_lang || "auto"));
+    });
+    document.querySelectorAll("#latencyPills .pill").forEach((b) => {
+      b.classList.toggle("active", b.dataset.preset === (cfg.latency_preset || "balanced"));
     });
 
     if (cfg.voice_mode) $("selectVoiceMode").value = cfg.voice_mode;
@@ -162,14 +374,20 @@
     }
     if (cfg.pronoun_style) $("selectPronounStyle").value = cfg.pronoun_style;
 
+    $("chkSpeakerTracking").checked = cfg.speaker_tracking !== false;
+
+    const vadMs = cfg.min_silence_ms ?? 280;
+    $("rangeVadSilence").value = vadMs;
+    $("valVadSilence").textContent = `${vadMs}ms`;
+
     $("rangeEmotion").value = cfg.emotion_intensity ?? 1.0;
     $("valEmotion").textContent = `${Math.round((cfg.emotion_intensity ?? 1.0) * 100)}%`;
 
     $("rangeDubVol").value = cfg.dub_volume ?? 1.0;
     $("valDubVol").textContent = `${Math.round((cfg.dub_volume ?? 1.0) * 100)}%`;
 
-    $("rangeSpeed").value = cfg.speech_speed_base ?? 1.05;
-    $("valSpeed").textContent = `${Number(cfg.speech_speed_base ?? 1.05).toFixed(2)}x`;
+    $("rangeSpeed").value = cfg.speech_speed_base ?? 1.06;
+    $("valSpeed").textContent = `${Number(cfg.speech_speed_base ?? 1.06).toFixed(2)}x`;
 
     $("chkDucking").checked = cfg.auto_ducking !== false;
     $("rangeDuckLevel").value = cfg.duck_level ?? 0.25;
@@ -184,10 +402,28 @@
     const langName = { en: "ANH", zh: "TRUNG", ja: "NHẬT", ru: "NGA", vi: "VIỆT" }[evt.source_lang] || (evt.source_lang || "").toUpperCase();
     const genderIcon = evt.gender === "male" ? "♂" : evt.gender === "female" ? "♀" : "•";
 
+    const spkEl = $("stageSpeaker");
+    if (evt.speaker_name) {
+      spkEl.style.display = "inline-block";
+      spkEl.textContent = evt.speaker_name;
+      spkEl.style.background = evt.speaker_color || "#38bdf8";
+    } else {
+      spkEl.style.display = "none";
+    }
+
     $("stageLang").textContent = `${langName} ${genderIcon}`;
     const emoEl = $("stageEmotion");
     emoEl.textContent = evt.emotion_vi || evt.emotion || "Tự nhiên";
     emoEl.className = `emo-tag ${evt.emotion || "neutral"}`;
+
+    const proEl = $("stagePronoun");
+    if (evt.pronoun_pair) {
+      proEl.style.display = "inline-block";
+      proEl.textContent = evt.pronoun_pair;
+    } else {
+      proEl.style.display = "none";
+    }
+
     $("stageVoice").textContent = evt.voice_used || "";
     $("stageVi").textContent = evt.vi_text || "";
     $("stageOrig").textContent = evt.source_text || "";
@@ -197,27 +433,67 @@
       const list = $("transcriptList");
       const card = document.createElement("div");
       card.className = "line-card";
-      card.innerHTML = `
-        <div class="line-top">
-          <div class="line-badges">
-            <span class="lang-tag">${langName} ${genderIcon}</span>
-            <span class="emo-tag ${evt.emotion || "neutral"}">${evt.emotion_vi || "Tự nhiên"}</span>
-            <span class="voice-tag">${evt.voice_used || ""}</span>
-          </div>
-          <span class="line-metrics">${evt.total_ms}ms</span>
-        </div>
-        <div class="line-vi"></div>
-        <div class="line-src"></div>
-      `;
-      card.querySelector(".line-vi").textContent = evt.vi_text || "";
-      card.querySelector(".line-src").textContent = evt.source_text || "";
+      if (evt.speaker_color) {
+        card.style.borderLeft = `3px solid ${evt.speaker_color}`;
+      }
+
+      const top = document.createElement("div");
+      top.className = "line-top";
+
+      const badges = document.createElement("div");
+      badges.className = "line-badges";
+
+      if (evt.speaker_name) {
+        const spkBadge = document.createElement("span");
+        spkBadge.className = "spk-tag";
+        spkBadge.style.background = evt.speaker_color || "#38bdf8";
+        spkBadge.textContent = evt.speaker_name;
+        badges.appendChild(spkBadge);
+      }
+
+      const langBadge = document.createElement("span");
+      langBadge.className = "lang-tag";
+      langBadge.textContent = `${langName} ${genderIcon}`;
+      badges.appendChild(langBadge);
+
+      const emoBadge = document.createElement("span");
+      emoBadge.className = `emo-tag ${evt.emotion || "neutral"}`;
+      emoBadge.textContent = evt.emotion_vi || "Tự nhiên";
+      badges.appendChild(emoBadge);
+
+      if (evt.pronoun_pair) {
+        const proBadge = document.createElement("span");
+        proBadge.className = "pronoun-tag";
+        proBadge.textContent = evt.pronoun_pair;
+        badges.appendChild(proBadge);
+      }
+
+      const voiceBadge = document.createElement("span");
+      voiceBadge.className = "voice-tag";
+      voiceBadge.textContent = evt.voice_used || "";
+      badges.appendChild(voiceBadge);
+
+      const metrics = document.createElement("span");
+      metrics.className = "line-metrics";
+      metrics.textContent = `${evt.total_ms}ms`;
+
+      top.append(badges, metrics);
+
+      const viDiv = document.createElement("div");
+      viDiv.className = "line-vi";
+      viDiv.textContent = evt.vi_text || "";
+
+      const srcDiv = document.createElement("div");
+      srcDiv.className = "line-src";
+      srcDiv.textContent = evt.source_text || "";
+
+      card.append(top, viDiv, srcDiv);
       list.prepend(card);
       while (list.children.length > 60) {
         list.removeChild(list.lastChild);
       }
     }
 
-    // Browser fallback audio playback (when opened directly in Chrome/Safari instead of VibeDub.app)
     if (evt.wav_b64 && !isNativeApp()) {
       browserAudioQueue.push(evt.wav_b64);
       pumpBrowserAudio();
@@ -243,9 +519,12 @@
         state.ready = !!msg.ready;
         state.active = !!msg.dubbing_active;
         state.nativeConnected = !!msg.native_audio_connected;
+        state.cast = msg.cast || [];
+        state.relationships = msg.relationships || [];
         $("statusMessage").textContent = msg.stage || (state.ready ? "Sẵn sàng lồng tiếng realtime!" : "Đang nạp AI...");
         syncUIWithConfig(msg.config);
         renderVoiceOptions(msg.voices);
+        renderCastPanel();
         renderStartButton();
         updateNativeHint();
         if (msg.history && msg.history.length > 0) {
@@ -259,13 +538,19 @@
         $("statusMessage").textContent = msg.message || "";
         if (msg.voices) renderVoiceOptions(msg.voices);
         renderStartButton();
+      } else if (msg.type === "config") {
+        syncUIWithConfig(msg.config);
+      } else if (msg.type === "cast") {
+        state.cast = msg.characters || [];
+        state.relationships = msg.relationships || [];
+        renderCastPanel();
       } else if (msg.type === "subtitle") {
         renderSubtitleEvent(msg, true);
       } else if (msg.type === "session") {
         state.active = !!msg.active;
         renderStartButton();
         $("statusMessage").textContent = state.active
-          ? "Đang nghe & lồng tiếng realtime..."
+          ? "Đang nghe, tách nhân vật & lồng tiếng realtime..."
           : "Đã dừng. Bấm Bắt đầu bất kỳ lúc nào.";
       } else if (msg.type === "native_audio") {
         state.nativeConnected = !!msg.connected;
@@ -291,7 +576,7 @@
     const h = $("nativeHint");
     if (isNativeApp()) {
       h.textContent = state.nativeConnected
-        ? "✓ Đã kết nối CoreAudio Process Tap (tự lọc echo 100%, không cần driver ảo)."
+        ? "✓ Đã kết nối CoreAudio Process Tap 32ms (lọc echo 100%, không cần driver ảo)."
         : "✓ Chạy trong VibeDub.app native — sẵn sàng bắt âm thanh mọi app.";
       h.className = "hint ok";
     } else {
@@ -309,7 +594,7 @@
         vsHint.textContent = `✓ Đã phát hiện VoiceStudio đang chạy tại ${vs.url}`;
         vsHint.className = "hint ok";
       } else {
-        vsHint.textContent = "Chưa mở VoiceStudio (:3900). Mặc định dùng VieNeu-TTS v3 Turbo 48kHz có sẵn.";
+        vsHint.textContent = "Chưa mở VoiceStudio (:3900). Mặc định dùng VieNeu-TTS v3 Realtime có sẵn.";
         vsHint.className = "hint";
       }
 
@@ -318,7 +603,7 @@
       oSel.innerHTML = "";
       if (models.length === 0) {
         const opt = document.createElement("option");
-        opt.value = "gemma3:4b";
+        opt.value = "qwen2.5:1.5b";
         opt.textContent = "(Chưa chạy Ollama)";
         oSel.appendChild(opt);
       } else {
@@ -390,6 +675,13 @@
     document.querySelectorAll("#langPills .pill").forEach((b) => b.classList.toggle("active", b === btn));
   });
 
+  $("latencyPills").addEventListener("click", (e) => {
+    const btn = e.target.closest(".pill");
+    if (!btn) return;
+    patchConfig({ latency_preset: btn.dataset.preset });
+    document.querySelectorAll("#latencyPills .pill").forEach((b) => b.classList.toggle("active", b === btn));
+  });
+
   $("selectSource").addEventListener("change", (e) => {
     const val = e.target.value;
     const isApp = val.startsWith("pid:");
@@ -407,6 +699,7 @@
   });
 
   $("selectVoiceMode").addEventListener("change", (e) => patchConfig({ voice_mode: e.target.value }));
+  $("chkSpeakerTracking").addEventListener("change", (e) => patchConfig({ speaker_tracking: e.target.checked }));
   $("selectTTSEngine").addEventListener("change", (e) => patchConfig({ tts_engine: e.target.value }));
   $("selectWhisperModel").addEventListener("change", (e) => patchConfig({ whisper_model: e.target.value }));
   $("selectPronounStyle").addEventListener("change", (e) => patchConfig({ pronoun_style: e.target.value }));
@@ -416,6 +709,13 @@
     const v = e.target.value;
     $("ollamaModelWrap").style.display = v === "ollama" ? "block" : "none";
     patchConfig({ translator_engine: v });
+  });
+
+  $("rangeVadSilence").addEventListener("input", (e) => {
+    $("valVadSilence").textContent = `${e.target.value}ms`;
+  });
+  $("rangeVadSilence").addEventListener("change", (e) => {
+    patchConfig({ min_silence_ms: parseInt(e.target.value, 10) });
   });
 
   $("rangeEmotion").addEventListener("input", (e) => {
@@ -455,7 +755,12 @@
 
   $("btnClearHistory").addEventListener("click", () => api("/api/history/clear", "POST"));
 
-  // Preview expressive voice right in the app!
+  $("btnResetCast").addEventListener("click", async () => {
+    await api("/api/cast/reset", "POST");
+    await api("/api/history/clear", "POST");
+    $("statusMessage").textContent = "Đã làm mới danh sách nhân vật & vai vế cho phim mới.";
+  });
+
   const testSamples = [
     { emotion: "angry", gender: "female", text: "Đừng hòng bước ra khỏi đây! Sau tất cả những gì em đã làm cho anh!" },
     { emotion: "tender", gender: "male", text: "Đừng sợ, có anh ở đây rồi, không ai có thể làm hại em được đâu." },
@@ -500,7 +805,7 @@
       const resp = await fetch("/api/dub-clip", { method: "POST", body: form });
       const data = await resp.json();
       if (data.ok && data.result) {
-        $("statusMessage").textContent = `Xong! Tổng thời gian xử lý: ${data.result.total_ms}ms`;
+        $("statusMessage").textContent = `Xong! Tổng thời gian xử lý: ${data.result.total_ms}ms (${data.result.speaker_name || "NV1"} · ${data.result.voice_used})`;
       } else {
         $("statusMessage").textContent = data.error || "Không xử lý được file.";
       }

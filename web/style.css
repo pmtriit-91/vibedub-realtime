@@ -105,6 +105,17 @@ html, body {
   gap: 8px;
 }
 
+.badge-v2 {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
 .badge-free {
   font-size: 10px;
   font-weight: 700;
@@ -331,10 +342,16 @@ html, body {
   color: #fbbf24;
 }
 
-/* Language Pills */
+/* Language & Latency Pills */
 .lang-pills {
   display: grid;
   grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+
+.preset-pills {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
   gap: 6px;
 }
 
@@ -487,6 +504,196 @@ input[type="range"] {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
+}
+
+.monitor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Live Cast & Voice Pinning Strip (v2) */
+.cast-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cast-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cast-head h3 {
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text);
+}
+
+.cast-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--accent);
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  padding: 1px 7px;
+  border-radius: 999px;
+}
+
+.cast-tip {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.cast-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.cast-empty {
+  font-size: 12px;
+  color: var(--text-dim);
+  padding: 4px 2px;
+}
+
+.cast-card {
+  flex: 0 0 238px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--spk-color, #38bdf8);
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cast-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cast-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.cast-name-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 700;
+  padding: 2px 4px;
+  outline: none;
+}
+
+.cast-name-input:hover, .cast-name-input:focus {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--border-strong);
+}
+
+.cast-gender-btn {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 5px;
+  padding: 2px 6px;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.cast-gender-btn:hover {
+  border-color: var(--accent);
+}
+
+.cast-meta-count {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.cast-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cast-select {
+  flex: 1;
+  min-width: 0;
+  background: #11151d;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 11.5px;
+  outline: none;
+}
+
+.cast-select:focus {
+  border-color: var(--accent);
+}
+
+.cast-icon-btn {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  border-radius: 6px;
+  padding: 3px 6px;
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cast-icon-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.spk-tag, .pronoun-tag {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 6px;
+  letter-spacing: 0.02em;
+}
+
+.spk-tag {
+  color: #0b0d11;
+  font-weight: 800;
+}
+
+.pronoun-tag {
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.28);
+  font-weight: 600;
 }
 
 .monitor-title {

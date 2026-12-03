@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .config import DubConfig, EMOTION_LABELS_VI
+from .config import DubConfig, EMOTION_LABELS_VI, LATENCY_PRESETS
 from .pipeline import DubbedUtterance, RealtimeDubPipeline
 from .vad import UtteranceChunk
 
@@ -62,6 +62,16 @@ class ServerState:
         for ws in dead:
             self.ui_clients.discard(ws)
 
+    def cast_payload(self) -> dict:
+        return {
+            "type": "cast",
+            "characters": self.pipeline.speakers.list_characters(),
+            "relationships": self.pipeline.translator.relationships.list_relationships(),
+        }
+
+    async def broadcast_cast(self) -> None:
+        await self.broadcast_ui(self.cast_payload())
+
     async def on_dubbed_utterance(self, utt: DubbedUtterance) -> None:
         meta = utt.to_meta_dict()
         self.history.append(meta)
@@ -81,6 +91,8 @@ class ServerState:
         if self.audio_client is None:
             ui_meta["wav_b64"] = base64.b64encode(utt.wav_bytes).decode("ascii")
         await self.broadcast_ui(ui_meta)
+        # Keep Live Cast panel utterance counts & relationships fresh
+        await self.broadcast_cast()
 
 
 state = ServerState()
@@ -92,11 +104,13 @@ async def lifespan(app: FastAPI):
         try:
             async def _status(msg: str):
                 await state.broadcast_ui({"type": "loading", "ready": False, "message": msg})
+
+            state.pipeline.set_cast_callback(state.broadcast_cast)
             info = await state.pipeline.warmup(status_cb=_status)
             await state.broadcast_ui({
                 "type": "loading",
                 "ready": True,
-                "message": "Sẵn sàng lồng tiếng realtime!",
+                "message": "Sẵn sàng lồng tiếng realtime (v2 Bám nhân vật & Ngữ cảnh)!",
                 "warmup": info,
                 "voices": state.pipeline.tts.list_voices(),
             })
@@ -110,7 +124,7 @@ async def lifespan(app: FastAPI):
     await state.pipeline.close()
 
 
-app = FastAPI(title="VibeDub Realtime Server", lifespan=lifespan)
+app = FastAPI(title="VibeDub Realtime Server v2", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -124,6 +138,7 @@ async def health():
     return {
         "ok": True,
         "app": "vibedub",
+        "version": "2.0.0",
         "ready": state.pipeline.is_ready,
         "stage": state.pipeline.loading_stage,
         "dubbing_active": state.dubbing_active,
@@ -136,6 +151,7 @@ async def status():
     voicestudio = await state.pipeline.tts.check_voicestudio(state.config.voicestudio_url)
     ollama_models = await state.pipeline.translator.list_ollama_models()
     return {
+        "version": "2.0.0",
         "ready": state.pipeline.is_ready,
         "stage": state.pipeline.loading_stage,
         "dubbing_active": state.dubbing_active,
@@ -145,6 +161,9 @@ async def status():
         "voicestudio": voicestudio,
         "ollama_models": ollama_models,
         "emotions": EMOTION_LABELS_VI,
+        "latency_presets": LATENCY_PRESETS,
+        "cast": state.pipeline.speakers.list_characters(),
+        "relationships": state.pipeline.translator.relationships.list_relationships(),
         "history": state.history[-30:],
     }
 
@@ -154,6 +173,7 @@ async def update_config(patch: dict):
     cfg = state.pipeline.apply_config(patch)
     state.save_config()
     await state.broadcast_ui({"type": "config", "config": cfg.to_dict()})
+    await state.broadcast_cast()
     if state.audio_client is not None:
         try:
             await state.audio_client.send_text(json.dumps({"type": "config", "config": cfg.to_dict()}))
@@ -162,12 +182,77 @@ async def update_config(patch: dict):
     return {"ok": True, "config": cfg.to_dict()}
 
 
+@app.get("/api/cast")
+async def get_cast():
+    return {
+        "ok": True,
+        "characters": state.pipeline.speakers.list_characters(),
+        "relationships": state.pipeline.translator.relationships.list_relationships(),
+        "voices": state.pipeline.tts.list_voices(),
+    }
+
+
+@app.post("/api/cast/update")
+async def update_cast_character(body: dict):
+    speaker_id = str(body.get("speaker_id") or "").strip()
+    if not speaker_id:
+        return JSONResponse({"ok": False, "error": "Thiếu speaker_id"}, status_code=400)
+
+    avail = state.pipeline.tts.list_voice_ids() if state.config.tts_engine.startswith("vieneu") else None
+    updated = state.pipeline.speakers.update_character(
+        speaker_id=speaker_id,
+        name=body.get("name"),
+        gender=body.get("gender"),
+        voice_id=body.get("voice_id"),
+        pronoun_self=body.get("pronoun_self"),
+        pronoun_addr=body.get("pronoun_addr"),
+        locked=body.get("locked"),
+        tts_engine=state.config.tts_engine,
+        available_voices=avail,
+    )
+    if updated is None:
+        return JSONResponse({"ok": False, "error": f"Không tìm thấy nhân vật {speaker_id}"}, status_code=404)
+
+    # Sync relationship pin if user set explicit pronouns
+    p_self = updated.get("pronoun_self") or ""
+    p_addr = updated.get("pronoun_addr") or ""
+    if p_self and p_addr:
+        state.pipeline.translator.relationships.set_pair(
+            speaker_id, "__any__", p_self, p_addr, locked=True, source="user_pin"
+        )
+    await state.broadcast_cast()
+    return {"ok": True, "character": updated, "characters": state.pipeline.speakers.list_characters()}
+
+
+@app.post("/api/cast/merge")
+async def merge_cast_characters(body: dict):
+    source_id = str(body.get("source_id") or "").strip()
+    target_id = str(body.get("target_id") or "").strip()
+    if not source_id or not target_id or source_id == target_id:
+        return JSONResponse({"ok": False, "error": "Cần chọn 2 nhân vật khác nhau để gộp"}, status_code=400)
+
+    merged = state.pipeline.speakers.merge_characters(source_id, target_id)
+    if merged is None:
+        return JSONResponse({"ok": False, "error": "Không tìm thấy nhân vật để gộp"}, status_code=404)
+
+    state.pipeline.translator.relationships.merge_speaker(source_id, target_id)
+    await state.broadcast_cast()
+    return {"ok": True, "character": merged, "characters": state.pipeline.speakers.list_characters()}
+
+
+@app.post("/api/cast/reset")
+async def reset_cast():
+    state.pipeline.reset_cast()
+    await state.broadcast_cast()
+    return {"ok": True, "characters": []}
+
+
 @app.post("/api/session/start")
 async def start_session():
     if not state.pipeline.is_ready:
         return JSONResponse({"ok": False, "error": "Mô hình AI đang nạp, chờ vài giây..."}, status_code=503)
     state.dubbing_active = True
-    await state.pipeline.start(on_result=state.on_dubbed_utterance)
+    await state.pipeline.start(on_result=state.on_dubbed_utterance, on_cast_change=state.broadcast_cast)
     await state.broadcast_ui({"type": "session", "active": True})
     return {"ok": True, "active": True}
 
@@ -183,7 +268,7 @@ async def stop_session():
 @app.post("/api/history/clear")
 async def clear_history():
     state.history.clear()
-    state.pipeline.translator.clear_history()
+    state.pipeline.translator.clear_history(clear_relationships=False)
     await state.broadcast_ui({"type": "history_cleared"})
     return {"ok": True}
 
@@ -196,6 +281,7 @@ async def test_voice(body: dict):
     text = body.get("text") or "Đừng sợ, có anh ở đây rồi, không ai có thể làm hại em được đâu!"
     emotion = body.get("emotion") or "tender"
     gender = body.get("gender") or "male"
+    pinned_voice = body.get("voice_id") or None
     from .audio_analysis import AcousticProfile
 
     fake_acoustic = AcousticProfile(
@@ -215,6 +301,8 @@ async def test_voice(body: dict):
         target_speed=float(state.config.speech_speed_base),
         volume_scale=float(state.config.dub_volume),
         voicestudio_url=state.config.voicestudio_url,
+        pinned_voice=pinned_voice,
+        nano_steps=state.config.tts_nano_steps,
     )
     return Response(
         content=res.wav_bytes,
@@ -290,7 +378,9 @@ async def ws_audio(ws: WebSocket):
                 cmd = data.get("type")
                 if cmd == "start":
                     state.dubbing_active = True
-                    await state.pipeline.start(on_result=state.on_dubbed_utterance)
+                    await state.pipeline.start(
+                        on_result=state.on_dubbed_utterance, on_cast_change=state.broadcast_cast
+                    )
                     await state.broadcast_ui({"type": "session", "active": True})
                 elif cmd == "stop":
                     state.dubbing_active = False
@@ -314,12 +404,15 @@ async def ws_ui(ws: WebSocket):
     try:
         await ws.send_text(json.dumps({
             "type": "init",
+            "version": "2.0.0",
             "ready": state.pipeline.is_ready,
             "stage": state.pipeline.loading_stage,
             "dubbing_active": state.dubbing_active,
             "native_audio_connected": state.audio_client is not None,
             "config": state.config.to_dict(),
             "voices": state.pipeline.tts.list_voices(),
+            "cast": state.pipeline.speakers.list_characters(),
+            "relationships": state.pipeline.translator.relationships.list_relationships(),
             "history": state.history[-30:],
         }, ensure_ascii=False))
         while True:

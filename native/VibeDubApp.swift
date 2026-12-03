@@ -181,13 +181,26 @@ final class SubtitleHUDController {
         }
     }
 
-    func showSubtitle(viText: String, origText: String, lang: String, emotionVi: String, emotionKey: String, duration: Double) {
+    func showSubtitle(
+        viText: String,
+        origText: String,
+        lang: String,
+        emotionVi: String,
+        emotionKey: String,
+        duration: Double,
+        speakerName: String = "",
+        speakerColorHex: String = ""
+    ) {
         guard isVisible else { return }
         fadeWorkItem?.cancel()
 
         let langUp = lang.uppercased()
-        badgeLabel.stringValue = "\(langUp)  ·  \(emotionVi.uppercased())"
-        badgeLabel.textColor = colorForEmotion(emotionKey)
+        if !speakerName.isEmpty {
+            badgeLabel.stringValue = "● \(speakerName.uppercased())  ·  \(langUp)  ·  \(emotionVi.uppercased())"
+        } else {
+            badgeLabel.stringValue = "\(langUp)  ·  \(emotionVi.uppercased())"
+        }
+        badgeLabel.textColor = parseHexColor(speakerColorHex) ?? colorForEmotion(emotionKey)
         origLabel.stringValue = origText
         viLabel.stringValue = viText
 
@@ -212,6 +225,15 @@ final class SubtitleHUDController {
     func hideNow() {
         fadeWorkItem?.cancel()
         panel.alphaValue = 0.0
+    }
+
+    private func parseHexColor(_ hex: String) -> NSColor? {
+        let trimmed = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        guard trimmed.count == 6, let val = UInt64(trimmed, radix: 16) else { return nil }
+        let r = CGFloat((val >> 16) & 0xFF) / 255.0
+        let g = CGFloat((val >> 8) & 0xFF) / 255.0
+        let b = CGFloat(val & 0xFF) / 255.0
+        return NSColor(calibratedRed: r, green: g, blue: b, alpha: 1.0)
     }
 
     private func colorForEmotion(_ key: String) -> NSColor {
@@ -717,8 +739,8 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         resamplePhase = phase - Double(frames)
         if resamplePhase < 0 { resamplePhase = 0 }
 
-        // Flush every 2048 samples (~128ms) over binary WebSocket
-        if pcmOutChunk.count >= 2048 {
+        // Flush every 512 samples (32ms = exact Silero VAD frame) over binary WebSocket for ultra-low latency!
+        if pcmOutChunk.count >= 512 {
             let chunk = pcmOutChunk
             pcmOutChunk.removeAll(keepingCapacity: true)
             sendQueue.async { [weak self] in
@@ -986,7 +1008,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             backing: .buffered,
             defer: false
         )
-        window.title = "VibeDub — Dịch & Lồng Tiếng Phim Realtime"
+        window.title = "VibeDub v2 — Dịch & Lồng Tiếng Phim Realtime"
         window.minSize = NSSize(width: 860, height: 620)
         window.center()
         window.delegate = self
@@ -1049,8 +1071,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let emoVi = (meta["emotion_vi"] as? String) ?? "Tự nhiên"
             let emoKey = (meta["emotion"] as? String) ?? "neutral"
             let dur = (meta["audio_duration_s"] as? Double) ?? 3.0
+            let spkName = (meta["speaker_name"] as? String) ?? ""
+            let spkColor = (meta["speaker_color"] as? String) ?? ""
             DispatchQueue.main.async {
-                self?.hud.showSubtitle(viText: vi, origText: orig, lang: lang, emotionVi: emoVi, emotionKey: emoKey, duration: dur)
+                self?.hud.showSubtitle(
+                    viText: vi,
+                    origText: orig,
+                    lang: lang,
+                    emotionVi: emoVi,
+                    emotionKey: emoKey,
+                    duration: dur,
+                    speakerName: spkName,
+                    speakerColorHex: spkColor
+                )
             }
         }
         audio.onCaptureStateChanged = { [weak self] active, msg in

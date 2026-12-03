@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import os
 import re
 import time
@@ -22,12 +23,12 @@ class ASRResult:
 
 # Common Whisper silence/music hallucinations across EN, ZH, JA, RU, VI
 _HALLUCINATION_PATTERNS = [
-    r"^\s*(thank you( very much)?( for watching)?|thanks for watching|please subscribe|like and subscribe|subtitles? by|captions? by|amara\.org|music|applause|laughter|you)\W*$",
-    r"^\s*(ご視聴ありがとうございました|チャンネル登録お願いします|字幕|おやすみなさい|お疲れ様でした|ありがとうございます)\W*$",
-    r"^\s*(谢谢观看|感谢收看|请订阅|字幕由|优优独播剧场|中文字幕|谢谢大家|请不吝点赞|字幕组)\W*$",
+    r"^\s*(thank you( very much)?( for watching)?|thanks for watching|please subscribe|like and subscribe|subtitles? by|captions? by|amara\.org|music|applause|laughter|you|bye)\W*$",
+    r"^\s*(ご視聴ありがとうございました|チャンネル登録お願いします|チャンネル登録よろしく|字幕|おやすみなさい|お疲れ様でした|最後までご視聴|ん+|あ+)\W*$",
+    r"^\s*(谢谢观看|感谢收看|请订阅|字幕由|优优独播剧场|中文字幕|谢谢大家|请不吝点赞|字幕组|请点赞)\W*$",
     r"^\s*(спасибо за просмотр|подписывайтесь на канал|продолжение следует|субтитры создавал|субтитры сделал|редактор субтитров)\W*$",
     r"^\s*(cảm ơn các bạn đã xem|hãy đăng ký kênh|phụ đề bởi)\W*$",
-    r"^\s*[\.\,\!\?\-\_\~\s♪♫\[\]\(\)]+$",
+    r"^\s*[\.\,\!\?\-\_\~\s♪♫\[\]\(\)「」『』、。！？]+$",
 ]
 _HALLUCINATION_RES = [re.compile(p, re.IGNORECASE) for p in _HALLUCINATION_PATTERNS]
 
@@ -39,7 +40,8 @@ def _is_repetitive_loop(text: str) -> bool:
     t = text.strip()
     if len(t) < 6:
         return False
-    if len(set(t.replace(" ", ""))) <= 2 and len(t) >= 8:
+    compact = t.replace(" ", "").replace("、", "").replace(",", "")
+    if len(set(compact)) <= 2 and len(compact) >= 8:
         return True
     words = t.lower().split()
     if len(words) >= 6:
@@ -68,7 +70,7 @@ def _is_hallucination(text: str, no_speech_prob: float, compression_ratio: float
 class MLXWhisperASR:
     """
     Ultra-fast Apple Silicon MLX Whisper ASR supporting EN, ZH, JA, RU (+ auto-detect).
-    Uses direct ModelHolder + mlx_whisper.decoding.decode() on Metal GPU (~0.25-0.35s per utterance!).
+    v2: Direct Metal GPU decoding with automatic model eviction & cache cleanup when switching models.
     """
 
     def __init__(self, model_repo: str = "mlx-community/whisper-small-mlx") -> None:
@@ -87,6 +89,18 @@ class MLXWhisperASR:
 
         repo = model_repo or self.model_repo
         if self._model is None or self._loaded_repo != repo:
+            # Evict previous model from unified Apple Silicon GPU memory before loading another
+            if self._model is not None and self._loaded_repo != repo:
+                self._model = None
+                try:
+                    ModelHolder.model = None
+                    ModelHolder.model_path = None
+                except Exception:
+                    pass
+                gc.collect()
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+
             self._model = ModelHolder.get_model(repo, mx.float16)
             mx.eval(self._model.parameters())
             self._loaded_repo = repo
@@ -139,7 +153,7 @@ class MLXWhisperASR:
             temperature=0.0,
             fp16=True,
             without_timestamps=True,
-            prompt=initial_prompt[-120:] if initial_prompt else None,
+            prompt=initial_prompt[-90:] if initial_prompt else None,
         )
         res = decode(model, mel, opts)
         latency = time.time() - t0

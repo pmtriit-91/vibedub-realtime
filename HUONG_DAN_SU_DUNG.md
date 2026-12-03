@@ -1,49 +1,49 @@
-# VibeDub — Dịch & Lồng Tiếng Phim Realtime (100% Free Local cho macOS)
+# VibeDub v2 — Dịch & Lồng Tiếng Phim Realtime (100% Free Local cho macOS)
 
-Ứng dụng macOS native cho Apple Silicon giúp **dịch và lồng tiếng Việt có cảm xúc theo thời gian thực** cho **bất kỳ video/phim nào** trên máy bạn: YouTube, Netflix, bilibili, VK, trình duyệt web (Chrome, Safari, Firefox), trình phát local (VLC, IINA, QuickTime, MPV) hay bất kỳ app nào khác.
+Ứng dụng macOS native cho Apple Silicon giúp **dịch theo ngữ cảnh, bám từng nhân vật và lồng tiếng Việt có cảm xúc theo thời gian thực** cho **bất kỳ video/phim nào** trên máy bạn: YouTube, Netflix, bilibili, VK, trình duyệt web (Chrome, Safari, Firefox), trình phát local (VLC, IINA, QuickTime, MPV) hay bất kỳ app nào khác.
 
-## Tính năng nổi bật
+## Điểm nâng cấp lớn ở bản v2
 
-- **100% Miễn phí (0đ API, chạy local trên Apple Silicon M3):**
-  - Nghe đa ngôn ngữ **Anh / Trung / Nhật / Nga** (tự động nhận diện hoặc khóa cứng ngôn ngữ) bằng `MLX Whisper` trên GPU Apple Metal (~0.3s/câu).
-  - Giọng lồng tiếng Việt **giàu cảm xúc & chạy nhanh hơn thời gian thực** (`VieNeu-TTS v3 Realtime` mặc định + tùy chọn `VieNeu-TTS v3 Turbo 48kHz`) với nhiều giọng **Bắc / Trung / Nam** tự nhiên & kể chuyện, tự đổi giọng **Nam / Nữ theo giới tính diễn viên** và tùy chọn **Clone chất giọng diễn viên gốc**.
-  - Tích hợp sẵn kết nối tới **VoiceStudio** (`http://127.0.0.1:3900` — OmniVoice / CosyVoice) và **Ollama Local** nếu bạn muốn dùng thêm.
-- **Bắt âm thanh mọi nơi không cần cài driver ảo (không cần BlackHole):**
-  - Dùng `CoreAudio Process Tap` native của macOS — tự động loại bỏ chính giọng lồng tiếng của VibeDub để **không bao giờ bị vọng tiếng (echo)**.
-- **Auto-Ducking chuẩn rạp phim:**
-  - Tự động hạ nhỏ âm lượng phim gốc (mặc định còn 25%) khi giọng Việt đang nói, rồi trả lại 100% trong cảnh hành động / nhạc nền.
-- **Thanh phụ đề song ngữ nổi trên cả video Fullscreen:**
-  - Nổi lên trên YouTube/Netflix/VLC/IINA toàn màn hình, khóa click-through không vướng chuột, mở khóa là kéo thả được vị trí tùy thích.
+- **Giảm độ trễ cực mạnh (từ ~2.5s xuống chỉ ~0.5–1.0s):**
+  - CoreAudio Process Tap truyền âm thanh mỗi **32ms** (giảm 4 lần so với v1).
+  - Silero VAD thích ứng tách câu siêu nhạy (**200–240ms**), chạy song song **Nghe (MLX Whisper GPU) + Nhận diện giọng nhân vật (ONNX CPU)** và chồng tầng với **Dịch + Tạo giọng**.
+  - DSP cảm xúc in-memory (`SciPy + libsoxr` ~2ms thay vì gọi subprocess FFmpeg 90ms) + `VieNeu-TTS v3 Realtime` (~125ms/câu).
+  - Có sẵn 3 nút tốc độ ngay màn hình chính: **⚡ Siêu tốc (~0.5–0.7s)** · **⚖ Cân bằng (~1.0s)** · **🎯 Chính xác cao**.
+- **Bám sát từng nhân vật — Không bao giờ nhảy giọng ông A sang bà B:**
+  - Tự động trích xuất dấu vân tay giọng nói neural 192 chiều (`speaker_encoder.onnx`) kết hợp khóa giới tính nghiêm ngặt.
+  - Mỗi nhân vật (`NV1`, `NV2`, `NV3`...) được ghim **1 giọng Việt riêng cố định xuyên suốt phim** (không còn đổi giọng khi thay đổi cảm xúc).
+  - **Bảng Dàn nhân vật & Ghim giọng trực tiếp:** Đổi tên nhân vật, bấm đổi giới tính `♂/♀`, chọn giọng Việt ghim riêng, khóa xưng hô riêng, nghe thử giọng, gộp 2 nhân vật nếu AI tách nhầm, hoặc bấm **↺ Phim mới** khi đổi phim.
+- **Dịch thoại phim tự nhiên, đặc biệt chuẩn tiếng Nhật & nhất quán vai vế:**
+  - Tự động nhận diện vai vế từ thoại gốc (`お兄ちゃん`, `先輩`, `俺/私`, `哥哥`, `姐姐`...) và **khóa cặp xưng hô đối ứng xuyên suốt** (`Anh ↔ Em`, `Chị ↔ Em`, `Mình ↔ Cậu`, `Tao ↔ Mày`, `Con ↔ Bố/Mẹ`), không còn nhảy loạn giữa *anh-em / tôi-bạn / cậu-mình*.
+  - Xử lý chuẩn thành ngữ khẩu ngữ phim Nhật (`ふざけるな`, `お疲れ様`, `大丈夫か`, `嘘だろ`, `君のことが好き`...) và bảo vệ cụm từ tiếng Việt (`bạn thân`, `một mình`, `chúng tôi`, `anh ấy`...).
 
 ## Cách mở & dùng (3 bước siêu gọn)
 
-1. **Mở ứng dụng:** Nhấp đúp vào **`VibeDub.app`** (hoặc nhấp đúp **`Mo_VibeDub.command`**).
-2. **Chờ khoảng 15–25 giây lần đầu** để nạp xong mô hình AI vào RAM (nút vàng **Bắt đầu lồng tiếng** sẽ sáng lên).
-3. **Mở bất kỳ phim/video nào** (web hoặc file trên máy) rồi bấm **▶ Bắt đầu lồng tiếng**.
+1. **Mở ứng dụng:** Nhấp đúp vào **`VibeDub.app`** (hoặc **`Mo_VibeDub.command`**).
+2. **Chờ khoảng 5–10 giây** để nạp AI vào RAM (nút vàng **Bắt đầu lồng tiếng** sẽ sáng lên).
+3. **Mở bất kỳ phim/video nào** rồi bấm **▶ Bắt đầu lồng tiếng**.
 
-> **Lưu ý lần đầu tiên trên macOS:**
-> macOS sẽ hỏi quyền **Ghi âm thanh hệ thống (System Audio Recording Only)** cho `VibeDub`. Hãy bấm **Cho phép (Allow)** — hoặc vào *Cài đặt hệ thống → Quyền riêng tư & Bảo mật → Ghi âm thanh hệ thống* và bật `VibeDub` lên, sau đó mở lại app.
+> **Lưu ý lần đầu trên macOS:**
+> Nếu macOS hỏi quyền **Ghi âm thanh hệ thống (System Audio Recording Only)** cho `VibeDub`, hãy bấm **Cho phép (Allow)** trong *Cài đặt hệ thống → Quyền riêng tư & Bảo mật → Ghi âm thanh hệ thống*, sau đó mở lại app.
 
-## Mẹo để nghe hay & khớp nhất
+## Mẹo để nghe hay, nhanh & chuẩn nhất
 
-- **Biết trước ngôn ngữ phim?** Chọn thẳng nút `Anh`, `Trung`, `Nhật`, hoặc `Nga` thay vì `Tự động` — nhận diện sẽ nhanh và chính xác hơn nữa.
-- **Chỉnh cảm xúc & xưng hô:**
-  - Kéo thanh **Độ truyền cảm** (mặc định 100%, phim kịch tính có thể tăng lên 120–130%).
-  - Trong **Tùy chọn nâng cao**, bạn có thể chọn văn phong xưng hô: *Tình cảm (Anh/Em)*, *Hành động (Tao/Mày)*, *Cổ trang (Ta/Ngươi)*.
-- **Muốn bắt riêng 1 app** (không bị dính tiếng tin nhắn/thông báo từ app khác): bấm **↻ Quét lại** ở mục Nguồn âm thanh rồi chọn đúng `Google Chrome`, `Safari`, `VLC` hoặc `IINA`.
-- **Muốn dùng thêm VoiceStudio (OmniVoice):** Cài `brew install --cask debpalash/tap/voicestudio`, mở VoiceStudio rồi chọn *VoiceStudio Local (:3900)* trong mục Nâng cao của VibeDub.
+- **Muốn phản hồi nhanh nhất:** Chọn nút **⚡ Siêu tốc** và chọn đúng ngôn ngữ phim (`Nhật`, `Anh`, `Trung`, hoặc `Nga`) thay vì `Tự động`.
+- **Phim tình cảm / Anime có vai vế rõ ràng (ví dụ Anh - Em):** Chọn mục **Vai vế xưng hô xuyên suốt phim → 💑 Anh ↔ Em** (VibeDub v2 tự động đảo đúng chiều: nhân vật Nam xưng **Anh - Em**, nhân vật Nữ xưng **Em - Anh**!). Hoặc khóa xưng hô riêng từng nhân vật ngay trong khung **🎭 Dàn nhân vật & Ghim giọng**.
+- **Đổi sang tập / bộ phim khác:** Bấm nút **↺ Phim mới** ở góc trên bên phải để làm mới danh sách nhân vật và vai vế.
 
 ## Kiểm thử kỹ thuật
 
-- Chạy test toàn bộ pipeline 4 ngôn ngữ (Anh / Trung / Nhật / Nga → lồng tiếng Việt 48kHz):
-  ```bash
-  HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_pipeline_e2e
-  ```
-- Chạy test server HTTP + WebSocket binary audio streaming:
-  ```bash
-  HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_server_ws
-  ```
-- Build lại ứng dụng native macOS sau khi sửa `native/VibeDubApp.swift`:
-  ```bash
-  bash native/build_app.sh
-  ```
+```bash
+# Kiểm thử toàn bộ tính năng v2 (bám 3 nhân vật, ghim giọng, tiếng Nhật Anh-Em, Cast API, độ trễ)
+HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v2_features
+
+# Kiểm thử 4 ngôn ngữ (Anh / Trung / Nhật / Nga -> lồng tiếng Việt 48kHz)
+HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_pipeline_e2e
+
+# Kiểm thử server HTTP + WebSocket binary audio streaming
+HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_server_ws
+
+# Build lại ứng dụng native macOS sau khi sửa native/VibeDubApp.swift
+bash native/build_app.sh
+```

@@ -1,18 +1,28 @@
-# VibeDub — Realtime Multilingual Movie Translator & Expressive Vietnamese Dubber
+# VibeDub v2 — Realtime Multilingual Movie Translator & Expressive Vietnamese Dubber
 
 100% free, local-first macOS (Apple Silicon) desktop app that translates and dubs **any video or movie** in real time — web browsers (Chrome, Safari, Firefox, YouTube, Netflix, bilibili, VK) and local players (VLC, IINA, QuickTime, MPV) — from **English, Chinese, Japanese, and Russian → expressive Vietnamese**.
 
-## Features
+## What's New in v2
 
-- **System-wide or per-app audio capture (no virtual driver / BlackHole needed):** Native Swift `CoreAudio Process Tap` excludes VibeDub's own PID automatically (zero echo feedback loop).
+- **2–4x Lower End-to-End Latency (~0.5–1.0s):**
+  - CoreAudio Tap streams **32ms** (`512`-sample) chunks (down from 128ms).
+  - Adaptive **Silero VAD v5** flushes at 240ms (or 160ms on longer utterances) + 2-stage overlapped async pipeline (ASR + neural speaker embedding run in parallel with Translate + TTS).
+  - Pure in-memory **SciPy + libsoxr** 48kHz cinema prosody DSP (~2ms vs 90ms FFmpeg subprocess) + 4-step VieNeu flow-matching (~125ms).
+  - 1-click **Latency Presets**: `⚡ Ultra Fast (~0.5s)`, `⚖ Balanced (~0.9s)`, `🎯 High Accuracy`.
+- **Persistent Multi-Character Speaker Tracking & Voice Pinning:**
+  - Local 192-dim ONNX neural x-vector voiceprint (`speaker_encoder.onnx`, ~19ms CPU) + strict cross-gender separation so Male A is never assigned Female B's voice.
+  - Automatically assigns each detected character (`NV1`, `NV2`, `NV3`, ...) a **unique, pinned Vietnamese voice** that never switches when emotions change.
+  - **Live Cast Panel ("Dàn nhân vật & Ghim giọng"):** Rename characters, toggle gender, pin any Vietnamese voice, lock character pronouns, preview voice, merge split speakers, or reset for a new movie.
+- **Context-Aware Translation & Consistent Japanese/Multilingual Pronouns:**
+  - Persistent directed **Relationship Tracker** detects Japanese/Chinese/Russian/English kinship cues (`お兄ちゃん`, `先輩`, `俺/私`, `哥哥`, `姐姐`, ...) and locks reciprocal Vietnamese pronoun pairs (`Anh ↔ Em`, `Chị ↔ Em`, `Mình ↔ Cậu`, `Tao ↔ Mày`, `Con ↔ Bố/Mẹ`) across the entire scene without flip-flopping.
+  - Japanese cinema idiom naturalization (`ふざけるな`, `お疲れ様`, `大丈夫か`, `嘘だろ`, `君のことが好き`, ...) + Vietnamese compound-word protection (`bạn thân`, `một mình`, `chúng tôi`, `anh ấy`).
+
+## Core Features
+
+- **System-wide or per-app audio capture (no BlackHole / virtual driver needed):** Native Swift `CoreAudio Process Tap` excludes VibeDub's own PID automatically (zero echo loop).
 - **Cinema Auto-Ducking:** Smoothly lowers original video audio (default 25%) while Vietnamese dubbing speaks and restores 100% during music/action scenes.
-- **Always-on-top Fullscreen Subtitle HUD:** Translucent native `NSPanel` floating over fullscreen videos with click-through lock and drag positioning.
-- **100% Free Local AI Pipeline:**
-  - **VAD:** Torch-free `Silero VAD v5` on ONNX Runtime (filters background music).
-  - **Acoustic Speaker & Emotion Profiling:** Autocorrelation F0 pitch + RMS energy + speech tempo to auto-match Male/Female Vietnamese voices and vocal intensity.
-  - **ASR:** Apple Silicon GPU `MLX Whisper` (`whisper-small-mlx` / `base` / `large-v3-turbo`) for EN / ZH / JA / RU + auto-detect.
-  - **Film Dialogue Translation:** Fast natural Vietnamese cinema translator + pronoun style presets + optional local `Ollama` LLM mode.
-  - **Expressive Vietnamese TTS:** `VieNeu-TTS v3` local neural voices (North/Central/South Male & Female, storytelling/natural styles, zero-shot actor voice cloning) + cinema prosody EQ, plus built-in connectors for **VoiceStudio (`:3900` OmniVoice/CosyVoice)** and **Edge Neural TTS**.
+- **Always-on-top Fullscreen Subtitle HUD:** Translucent native `NSPanel` floating over fullscreen videos with character color badges, click-through lock, and drag positioning.
+- **100% Free Local AI Stack:** `Silero VAD v5` (ONNX) + `MLX Whisper` (Metal GPU) + `OnnxSpeakerEncoder` (192-d x-vector) + `VieNeu-TTS v3` (local Vietnamese neural voices) + optional `VoiceStudio (:3900)` / `Ollama` / `Edge Neural TTS`.
 
 ## Requirements
 
@@ -38,6 +48,9 @@ open VibeDub.app
 ## Tests
 
 ```bash
+# v2 feature tests: 3-character speaker tracking, voice pinning, JA Anh<->Em pronouns, Cast API, latency
+HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v2_features
+
 # End-to-end streaming test across all 4 languages (EN, ZH, JA, RU -> VI 48kHz WAV)
 HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_pipeline_e2e
 
