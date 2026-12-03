@@ -1,0 +1,19 @@
+# Virtual environments & Python caches
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Compiled macOS app bundle (rebuilt via native/build_app.sh)
+VibeDub.app/
+
+# Local runtime state & logs
+.vibedub_config.json
+.vibedub_server.log
+
+# Local personal workspace files
+GEMINI.md
+prompt/
+
+# OS files
+.DS_Store

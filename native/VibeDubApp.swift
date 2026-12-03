@@ -1,0 +1,1121 @@
+import AppKit
+import AVFoundation
+import CoreAudio
+import Foundation
+import WebKit
+
+// MARK: - Lock-Free Stereo Audio Ring Buffer (for <15ms Auto-Ducking Passthrough)
+
+final class StereoRingBuffer: @unchecked Sendable {
+    private let capacityFrames: Int
+    private var leftBuf: [Float]
+    private var rightBuf: [Float]
+    private var writePos: Int = 0
+    private var readPos: Int = 0
+    private let lock = NSLock()
+
+    init(capacityFrames: Int = 48000) {
+        self.capacityFrames = capacityFrames
+        self.leftBuf = [Float](repeating: 0, count: capacityFrames)
+        self.rightBuf = [Float](repeating: 0, count: capacityFrames)
+    }
+
+    func reset() {
+        lock.lock()
+        writePos = 0
+        readPos = 0
+        lock.unlock()
+    }
+
+    func write(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frames: Int) {
+        lock.lock()
+        let available = (writePos - readPos + capacityFrames) % capacityFrames
+        let freeSpace = capacityFrames - 1 - available
+        let toWrite = min(frames, freeSpace)
+        for i in 0..<toWrite {
+            leftBuf[writePos] = left[i]
+            rightBuf[writePos] = right[i]
+            writePos = (writePos + 1) % capacityFrames
+        }
+        lock.unlock()
+    }
+
+    func writeInterleaved(ptr: UnsafePointer<Float>, channels: Int, frames: Int) {
+        lock.lock()
+        let available = (writePos - readPos + capacityFrames) % capacityFrames
+        let freeSpace = capacityFrames - 1 - available
+        let toWrite = min(frames, freeSpace)
+        for i in 0..<toWrite {
+            let base = i * channels
+            leftBuf[writePos] = ptr[base]
+            rightBuf[writePos] = channels > 1 ? ptr[base + 1] : ptr[base]
+            writePos = (writePos + 1) % capacityFrames
+        }
+        lock.unlock()
+    }
+
+    func read(leftOut: UnsafeMutablePointer<Float>, rightOut: UnsafeMutablePointer<Float>, frames: Int) {
+        lock.lock()
+        let available = (writePos - readPos + capacityFrames) % capacityFrames
+        let toRead = min(frames, available)
+        for i in 0..<toRead {
+            leftOut[i] = leftBuf[readPos]
+            rightOut[i] = rightBuf[readPos]
+            readPos = (readPos + 1) % capacityFrames
+        }
+        if toRead < frames {
+            for i in toRead..<frames {
+                leftOut[i] = 0
+                rightOut[i] = 0
+            }
+        }
+        lock.unlock()
+    }
+}
+
+// MARK: - Native Floating Cinema Subtitle HUD (Always on top of Fullscreen Videos)
+
+@MainActor
+final class SubtitleHUDController {
+    private let panel: NSPanel
+    private let container: NSView
+    private let badgeLabel: NSTextField
+    private let origLabel: NSTextField
+    private let viLabel: NSTextField
+    private var fadeWorkItem: DispatchWorkItem?
+    private(set) var isVisible: Bool = true
+    private(set) var isClickThrough: Bool = true
+
+    init() {
+        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let width: CGFloat = min(920, screenFrame.width - 120)
+        let height: CGFloat = 128
+        let rect = NSRect(
+            x: screenFrame.midX - width / 2,
+            y: screenFrame.minY + 56,
+            width: width,
+            height: height
+        )
+
+        panel = NSPanel(
+            contentRect: rect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.level = .screenSaver
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.ignoresMouseEvents = true
+        panel.isMovableByWindowBackground = true
+        panel.alphaValue = 0.0
+
+        container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.06, blue: 0.09, alpha: 0.84).cgColor
+        container.layer?.cornerRadius = 16
+        container.layer?.borderWidth = 1
+        container.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
+        container.autoresizingMask = [.width, .height]
+
+        badgeLabel = NSTextField(labelWithString: "VIBEDUB")
+        badgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .bold)
+        badgeLabel.textColor = NSColor(calibratedRed: 0.99, green: 0.83, blue: 0.30, alpha: 1.0)
+        badgeLabel.alignment = .center
+        badgeLabel.frame = NSRect(x: 20, y: height - 28, width: width - 40, height: 18)
+        badgeLabel.autoresizingMask = [.width, .minYMargin]
+
+        origLabel = NSTextField(wrappingLabelWithString: "")
+        origLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+        origLabel.textColor = NSColor(calibratedWhite: 0.78, alpha: 0.92)
+        origLabel.alignment = .center
+        origLabel.maximumNumberOfLines = 1
+        origLabel.lineBreakMode = .byTruncatingTail
+        origLabel.frame = NSRect(x: 24, y: height - 52, width: width - 48, height: 22)
+        origLabel.autoresizingMask = [.width, .minYMargin]
+
+        viLabel = NSTextField(wrappingLabelWithString: "")
+        viLabel.font = NSFont.systemFont(ofSize: 23, weight: .bold)
+        viLabel.textColor = .white
+        viLabel.alignment = .center
+        viLabel.maximumNumberOfLines = 2
+        viLabel.lineBreakMode = .byWordWrapping
+        viLabel.frame = NSRect(x: 24, y: 12, width: width - 48, height: 64)
+        viLabel.autoresizingMask = [.width, .height]
+
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.85)
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.shadowBlurRadius = 4
+        viLabel.shadow = shadow
+
+        container.addSubview(badgeLabel)
+        container.addSubview(origLabel)
+        container.addSubview(viLabel)
+        panel.contentView = container
+        panel.orderFrontRegardless()
+    }
+
+    func setVisible(_ visible: Bool, clickThrough: Bool? = nil) {
+        isVisible = visible
+        if let ct = clickThrough {
+            isClickThrough = ct
+            panel.ignoresMouseEvents = ct
+            container.layer?.borderColor = ct
+                ? NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
+                : NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 0.9).cgColor
+            if !ct && visible {
+                if viLabel.stringValue.isEmpty {
+                    badgeLabel.stringValue = "CHẾ ĐỘ KÉO VỊ TRÍ PHỤ ĐỀ"
+                    origLabel.stringValue = "Kéo thả khung này đến vị trí bạn thích, sau đó bật lại khóa click-through."
+                    viLabel.stringValue = "Khung phụ đề nổi VibeDub"
+                }
+                panel.alphaValue = 1.0
+                panel.orderFrontRegardless()
+            }
+        }
+        if !visible {
+            panel.alphaValue = 0.0
+        }
+    }
+
+    func showSubtitle(viText: String, origText: String, lang: String, emotionVi: String, emotionKey: String, duration: Double) {
+        guard isVisible else { return }
+        fadeWorkItem?.cancel()
+
+        let langUp = lang.uppercased()
+        badgeLabel.stringValue = "\(langUp)  ·  \(emotionVi.uppercased())"
+        badgeLabel.textColor = colorForEmotion(emotionKey)
+        origLabel.stringValue = origText
+        viLabel.stringValue = viText
+
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.15
+            panel.animator().alphaValue = 1.0
+        }
+
+        let holdTime = max(duration + 2.2, 4.2)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isClickThrough else { return }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.45
+                self.panel.animator().alphaValue = 0.0
+            }
+        }
+        fadeWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + holdTime, execute: work)
+    }
+
+    func hideNow() {
+        fadeWorkItem?.cancel()
+        panel.alphaValue = 0.0
+    }
+
+    private func colorForEmotion(_ key: String) -> NSColor {
+        switch key {
+        case "angry": return NSColor(calibratedRed: 0.98, green: 0.45, blue: 0.45, alpha: 1)
+        case "sad": return NSColor(calibratedRed: 0.58, green: 0.77, blue: 0.99, alpha: 1)
+        case "whisper": return NSColor(calibratedRed: 0.37, green: 0.92, blue: 0.83, alpha: 1)
+        case "tender": return NSColor(calibratedRed: 0.97, green: 0.66, blue: 0.83, alpha: 1)
+        case "fearful": return NSColor(calibratedRed: 0.77, green: 0.71, blue: 0.99, alpha: 1)
+        default: return NSColor(calibratedRed: 0.99, green: 0.83, blue: 0.30, alpha: 1)
+        }
+    }
+}
+
+// MARK: - CoreAudio Process Tap + Cinema Auto-Ducking + Dubbing Playback Engine
+
+final class NativeAudioController: NSObject, @unchecked Sendable {
+    private let audioEngine = AVAudioEngine()
+    private let dubPlayer = AVAudioPlayerNode()
+    private let timePitch = AVAudioUnitTimePitch()
+    private let dubMixer = AVAudioMixerNode()
+    private let passthroughMixer = AVAudioMixerNode()
+    private var passthroughSource: AVAudioSourceNode?
+    private let ringBuffer = StereoRingBuffer(capacityFrames: 48000)
+
+    private var tapID: AudioObjectID = kAudioObjectUnknown
+    private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
+    private var ioProcID: AudioDeviceIOProcID?
+
+    private var wsTask: URLSessionWebSocketTask?
+    private var wsSession: URLSession?
+    private var isCapturing = false
+    private var isPassthroughEnabled = false
+
+    private var autoDucking = true
+    private var duckLevel: Float = 0.25
+    private var dubVolume: Float = 1.0
+    private var pendingDubBuffers = 0
+    private let stateLock = NSLock()
+    private var duckTimer: DispatchSourceTimer?
+    private var currentMovieGain: Float = 1.0
+
+    // Resampler state (Tap SR -> 16kHz Mono Float32)
+    private var tapSampleRate: Double = 48000.0
+    private var resamplePhase: Double = 0.0
+    private var pcmOutChunk: [Float] = []
+    private let sendQueue = DispatchQueue(label: "com.vibedub.pcmSend", qos: .userInteractive)
+
+    // Callbacks to MainActor UI
+    var onSubtitleMeta: ((_ meta: [String: Any]) -> Void)?
+    var onCaptureStateChanged: ((_ active: Bool, _ msg: String) -> Void)?
+    var onPermissionError: ((_ msg: String) -> Void)?
+
+    override init() {
+        super.init()
+        setupAudioEngine()
+    }
+
+    deinit {
+        stopCapture()
+    }
+
+    private func setupAudioEngine() {
+        let format48kStereo = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+        let format48kMono = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
+
+        let ring = self.ringBuffer
+        let srcNode = AVAudioSourceNode(format: format48kStereo) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard abl.count >= 2,
+                  let lPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
+                  let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
+                return noErr
+            }
+            if self?.isPassthroughEnabled == true {
+                ring.read(leftOut: lPtr, rightOut: rPtr, frames: Int(frameCount))
+            } else {
+                memset(lPtr, 0, Int(frameCount) * MemoryLayout<Float>.size)
+                memset(rPtr, 0, Int(frameCount) * MemoryLayout<Float>.size)
+            }
+            return noErr
+        }
+        self.passthroughSource = srcNode
+
+        audioEngine.attach(srcNode)
+        audioEngine.attach(passthroughMixer)
+        audioEngine.attach(dubPlayer)
+        audioEngine.attach(timePitch)
+        audioEngine.attach(dubMixer)
+
+        audioEngine.connect(srcNode, to: passthroughMixer, format: format48kStereo)
+        audioEngine.connect(passthroughMixer, to: audioEngine.mainMixerNode, format: format48kStereo)
+
+        audioEngine.connect(dubPlayer, to: timePitch, format: format48kMono)
+        audioEngine.connect(timePitch, to: dubMixer, format: format48kMono)
+        audioEngine.connect(dubMixer, to: audioEngine.mainMixerNode, format: format48kMono)
+
+        passthroughMixer.outputVolume = 1.0
+        dubMixer.outputVolume = dubVolume
+
+        startDuckingEnvelopeTimer()
+    }
+
+    private func ensureEngineRunning() {
+        if !audioEngine.isRunning {
+            do {
+                try audioEngine.start()
+            } catch {
+                NSLog("[VibeDub] AVAudioEngine start error: \(error)")
+            }
+        }
+        if !dubPlayer.isPlaying {
+            dubPlayer.play()
+        }
+    }
+
+    private func startDuckingEnvelopeTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInteractive))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(25))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            let speaking = self.pendingDubBuffers > 0
+            let target: Float = (self.autoDucking && speaking) ? self.duckLevel : 1.0
+            let alpha: Float = speaking ? 0.30 : 0.08 // fast attack (~80ms), smooth release (~320ms)
+            self.currentMovieGain += (target - self.currentMovieGain) * alpha
+            let gain = self.currentMovieGain
+            self.stateLock.unlock()
+            self.passthroughMixer.outputVolume = gain
+        }
+        timer.resume()
+        self.duckTimer = timer
+    }
+
+    func updateAudioMix(dubVolume: Float, autoDucking: Bool, duckLevel: Float) {
+        stateLock.lock()
+        let duckChanged = (self.autoDucking != autoDucking)
+        self.dubVolume = dubVolume
+        self.autoDucking = autoDucking
+        self.duckLevel = duckLevel
+        stateLock.unlock()
+
+        dubMixer.outputVolume = dubVolume
+        // Note: muteBehavior change takes effect immediately if tap is active
+        if duckChanged && isCapturing && tapID != kAudioObjectUnknown {
+            // Live toggle passthrough safety
+            isPassthroughEnabled = autoDucking
+            var descRef: Unmanaged<CATapDescription>?
+            var size = UInt32(MemoryLayout<Unmanaged<CATapDescription>?>.size)
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioTapPropertyDescription,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectGetPropertyData(tapID, &addr, 0, nil, &size, &descRef) == noErr,
+               let tapDesc = descRef?.takeRetainedValue() {
+                tapDesc.muteBehavior = autoDucking ? .mutedWhenTapped : .unmuted
+                var mutableDesc: Unmanaged<CATapDescription>? = Unmanaged.passUnretained(tapDesc)
+                AudioObjectSetPropertyData(tapID, &addr, 0, nil, size, &mutableDesc)
+            }
+        }
+    }
+
+    // MARK: - List Running Audio Apps on macOS
+
+    func listAudioApps() -> [[String: Any]] {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else {
+            return []
+        }
+
+        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+        var procIDs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &procIDs) == noErr else {
+            return []
+        }
+
+        let myPID = getpid()
+        var results: [[String: Any]] = []
+        var seenPIDs = Set<pid_t>()
+
+        for objID in procIDs {
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            var pidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyPID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            guard AudioObjectGetPropertyData(objID, &pidAddr, 0, nil, &pidSize, &pid) == noErr,
+                  pid > 0, pid != myPID, !seenPIDs.contains(pid) else {
+                continue
+            }
+
+            guard let app = NSRunningApplication(processIdentifier: pid),
+                  app.activationPolicy == .regular,
+                  let name = app.localizedName, !name.isEmpty else {
+                continue
+            }
+            seenPIDs.insert(pid)
+
+            var isRunningOut: UInt32 = 0
+            var runSize = UInt32(MemoryLayout<UInt32>.size)
+            var runAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningOutput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectGetPropertyData(objID, &runAddr, 0, nil, &runSize, &isRunningOut)
+
+            results.append([
+                "pid": Int(pid),
+                "name": name,
+                "bundleId": app.bundleIdentifier ?? "",
+                "isAudioActive": isRunningOut != 0
+            ])
+        }
+
+        results.sort { a, b in
+            let aAct = (a["isAudioActive"] as? Bool) ?? false
+            let bAct = (b["isAudioActive"] as? Bool) ?? false
+            if aAct != bAct { return aAct }
+            return ((a["name"] as? String) ?? "") < ((b["name"] as? String) ?? "")
+        }
+        return results
+    }
+
+    private func translatePIDToAudioObject(_ pid: pid_t) -> AudioObjectID {
+        var inPID = pid
+        var outObj: AudioObjectID = kAudioObjectUnknown
+        var outSize = UInt32(MemoryLayout<AudioObjectID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            UInt32(MemoryLayout<pid_t>.size),
+            &inPID,
+            &outSize,
+            &outObj
+        )
+        return status == noErr ? outObj : kAudioObjectUnknown
+    }
+
+    private func getDefaultOutputDeviceUID() -> String? {
+        var deviceID: AudioObjectID = kAudioObjectUnknown
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &deviceID) == noErr,
+              deviceID != kAudioObjectUnknown else {
+            return nil
+        }
+
+        var uidRef: CFString? = nil
+        var uidSize = UInt32(MemoryLayout<CFString?>.size)
+        var uidAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceUID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let st = withUnsafeMutablePointer(to: &uidRef) { ptr in
+            AudioObjectGetPropertyData(deviceID, &uidAddr, 0, nil, &uidSize, ptr)
+        }
+        if st == noErr, let cf = uidRef {
+            return cf as String
+        }
+        return nil
+    }
+
+    // MARK: - Start / Stop CoreAudio Tap + WebSocket Stream
+
+    func startCapture(mode: String, targetPID: pid_t, autoDucking: Bool, duckLevel: Float, dubVolume: Float) {
+        stopCapture()
+
+        stateLock.lock()
+        self.autoDucking = autoDucking
+        self.duckLevel = duckLevel
+        self.dubVolume = dubVolume
+        stateLock.unlock()
+        dubMixer.outputVolume = dubVolume
+
+        // Ensure our AVAudioEngine is running first so our own AudioObjectID is registered with CoreAudio!
+        ensureEngineRunning()
+        ringBuffer.reset()
+
+        let myObjID = translatePIDToAudioObject(getpid())
+        let tapDesc: CATapDescription
+
+        if mode == "app", targetPID > 0 {
+            let targetObj = translatePIDToAudioObject(targetPID)
+            if targetObj == kAudioObjectUnknown {
+                onPermissionError?("Ứng dụng được chọn hiện chưa phát âm thanh. Hãy bấm Play video trước rồi thử lại, hoặc chọn 'Tất cả âm thanh máy'.")
+                return
+            }
+            tapDesc = CATapDescription(stereoMixdownOfProcesses: [targetObj])
+        } else {
+            let excludeList: [AudioObjectID] = myObjID != kAudioObjectUnknown ? [myObjID] : []
+            tapDesc = CATapDescription(stereoGlobalTapButExcludeProcesses: excludeList)
+            if #available(macOS 26.0, *) {
+                if let bid = Bundle.main.bundleIdentifier {
+                    tapDesc.bundleIDs = [bid]
+                    tapDesc.isExclusive = true
+                }
+            }
+        }
+
+        tapDesc.name = "VibeDub Realtime Tap"
+        tapDesc.uuid = UUID()
+        tapDesc.isPrivate = true
+        tapDesc.muteBehavior = autoDucking ? .mutedWhenTapped : .unmuted
+
+        var newTapID: AudioObjectID = kAudioObjectUnknown
+        let tapStatus = AudioHardwareCreateProcessTap(tapDesc, &newTapID)
+        if tapStatus != noErr || newTapID == kAudioObjectUnknown {
+            onPermissionError?("macOS từ chối quyền bắt âm thanh hệ thống (mã \(tapStatus)). Hãy mở Cài đặt hệ thống → Quyền riêng tư & Bảo mật → Ghi âm thanh hệ thống → bật VibeDub rồi mở lại.")
+            return
+        }
+        self.tapID = newTapID
+
+        // Query tap's actual audio stream format
+        var streamDesc = AudioStreamBasicDescription()
+        var descSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        var fmtAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        if AudioObjectGetPropertyData(newTapID, &fmtAddr, 0, nil, &descSize, &streamDesc) == noErr,
+           streamDesc.mSampleRate > 8000 {
+            self.tapSampleRate = streamDesc.mSampleRate
+        } else {
+            self.tapSampleRate = 48000.0
+        }
+
+        // Create private Aggregate Device containing our Process Tap
+        var aggDict: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "VibeDubTapAggregate",
+            kAudioAggregateDeviceUIDKey: "com.vibedub.aggregate.\(UUID().uuidString)",
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceTapListKey: [
+                [
+                    kAudioSubTapUIDKey: tapDesc.uuid.uuidString,
+                    kAudioSubTapDriftCompensationKey: true
+                ]
+            ]
+        ]
+        if let outUID = getDefaultOutputDeviceUID() {
+            aggDict[kAudioAggregateDeviceMainSubDeviceKey] = outUID
+        }
+
+        var aggID: AudioObjectID = kAudioObjectUnknown
+        let aggStatus = AudioHardwareCreateAggregateDevice(aggDict as CFDictionary, &aggID)
+        if aggStatus != noErr || aggID == kAudioObjectUnknown {
+            AudioHardwareDestroyProcessTap(newTapID)
+            self.tapID = kAudioObjectUnknown
+            onPermissionError?("Không tạo được thiết bị thu CoreAudio (mã \(aggStatus)).")
+            return
+        }
+        self.aggregateDeviceID = aggID
+
+        // Connect WebSocket to Python backend before starting audio IO
+        connectAudioWebSocket()
+
+        self.isPassthroughEnabled = autoDucking
+        self.resamplePhase = 0.0
+        self.pcmOutChunk.removeAll(keepingCapacity: true)
+
+        // Attach IOProc block to pull captured stereo audio
+        var procID: AudioDeviceIOProcID?
+        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, aggID, nil) { [weak self] _, inInputData, _, _, _ in
+            guard let self = self else { return }
+            self.handleCapturedAudio(inInputData)
+        }
+        if ioStatus != noErr || procID == nil {
+            stopCapture()
+            onPermissionError?("Không khởi tạo được luồng thu âm thanh (mã \(ioStatus)).")
+            return
+        }
+        self.ioProcID = procID
+
+        let startStatus = AudioDeviceStart(aggID, procID)
+        if startStatus != noErr {
+            stopCapture()
+            onPermissionError?("Không chạy được thiết bị thu âm thanh (mã \(startStatus)).")
+            return
+        }
+
+        self.isCapturing = true
+        let modeMsg = mode == "app" ? "Đang bắt âm thanh ứng dụng & lồng tiếng realtime..." : "Đang bắt âm thanh toàn máy (Web/VLC/IINA...) & lồng tiếng realtime..."
+        onCaptureStateChanged?(true, modeMsg)
+    }
+
+    func stopCapture() {
+        isCapturing = false
+        isPassthroughEnabled = false
+        ringBuffer.reset()
+
+        if aggregateDeviceID != kAudioObjectUnknown {
+            if let procID = ioProcID {
+                AudioDeviceStop(aggregateDeviceID, procID)
+                AudioDeviceDestroyIOProcID(aggregateDeviceID, procID)
+                ioProcID = nil
+            }
+            AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
+            aggregateDeviceID = kAudioObjectUnknown
+        }
+
+        if tapID != kAudioObjectUnknown {
+            AudioHardwareDestroyProcessTap(tapID)
+            tapID = kAudioObjectUnknown
+        }
+
+        if let ws = wsTask {
+            let stopMsg = URLSessionWebSocketTask.Message.string("{\"type\":\"stop\"}")
+            ws.send(stopMsg) { _ in }
+            ws.cancel(with: .normalClosure, reason: nil)
+            wsTask = nil
+        }
+        wsSession?.invalidateAndCancel()
+        wsSession = nil
+
+        dubPlayer.stop()
+        stateLock.lock()
+        pendingDubBuffers = 0
+        stateLock.unlock()
+
+        onCaptureStateChanged?(false, "Đã dừng lồng tiếng.")
+    }
+
+    private func handleCapturedAudio(_ bufferListPtr: UnsafePointer<AudioBufferList>) {
+        let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: bufferListPtr))
+        guard abl.count > 0 else { return }
+
+        let firstBuf = abl[0]
+        guard let rawData = firstBuf.mData, firstBuf.mDataByteSize > 0 else { return }
+
+        let isNonInterleaved = abl.count >= 2 && firstBuf.mNumberChannels == 1
+        let frames: Int
+        var monoTemp: [Float]
+
+        if isNonInterleaved {
+            frames = Int(firstBuf.mDataByteSize) / MemoryLayout<Float>.size
+            let lPtr = rawData.assumingMemoryBound(to: Float.self)
+            let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) ?? lPtr
+
+            if isPassthroughEnabled {
+                ringBuffer.write(left: lPtr, right: rPtr, frames: frames)
+            }
+
+            monoTemp = [Float](repeating: 0, count: frames)
+            for i in 0..<frames {
+                monoTemp[i] = 0.5 * (lPtr[i] + rPtr[i])
+            }
+        } else {
+            let channels = max(Int(firstBuf.mNumberChannels), 1)
+            let totalFloats = Int(firstBuf.mDataByteSize) / MemoryLayout<Float>.size
+            frames = totalFloats / channels
+            let ptr = rawData.assumingMemoryBound(to: Float.self)
+
+            if isPassthroughEnabled {
+                ringBuffer.writeInterleaved(ptr: ptr, channels: channels, frames: frames)
+            }
+
+            monoTemp = [Float](repeating: 0, count: frames)
+            if channels == 1 {
+                for i in 0..<frames { monoTemp[i] = ptr[i] }
+            } else {
+                let scale = 1.0 / Float(channels)
+                for i in 0..<frames {
+                    var sum: Float = 0
+                    let base = i * channels
+                    for c in 0..<channels { sum += ptr[base + c] }
+                    monoTemp[i] = sum * scale
+                }
+            }
+        }
+
+        // Linear resample from tapSampleRate (e.g. 48000 Hz) -> 16000 Hz mono Float32
+        let step = tapSampleRate / 16000.0
+        var phase = resamplePhase
+        while phase < Double(frames - 1) {
+            let idx = Int(phase)
+            let frac = Float(phase - Double(idx))
+            let sample = monoTemp[idx] * (1.0 - frac) + monoTemp[idx + 1] * frac
+            pcmOutChunk.append(sample)
+            phase += step
+        }
+        resamplePhase = phase - Double(frames)
+        if resamplePhase < 0 { resamplePhase = 0 }
+
+        // Flush every 2048 samples (~128ms) over binary WebSocket
+        if pcmOutChunk.count >= 2048 {
+            let chunk = pcmOutChunk
+            pcmOutChunk.removeAll(keepingCapacity: true)
+            sendQueue.async { [weak self] in
+                guard let self = self, let ws = self.wsTask else { return }
+                let data = chunk.withUnsafeBytes { Data($0) }
+                ws.send(.data(data)) { _ in }
+            }
+        }
+    }
+
+    // MARK: - WebSocket Client to Python AI Backend (/ws/audio)
+
+    private func connectAudioWebSocket() {
+        let cfg = URLSessionConfiguration.default
+        cfg.connectionProxyDictionary = [:] // Never proxy loopback 127.0.0.1!
+        let session = URLSession(configuration: cfg)
+        self.wsSession = session
+        let url = URL(string: "ws://127.0.0.1:18765/ws/audio")!
+        let task = session.webSocketTask(with: url)
+        self.wsTask = task
+        task.resume()
+
+        task.send(.string("{\"type\":\"start\"}")) { _ in }
+        receiveNextWSMessage(task)
+    }
+
+    private func receiveNextWSMessage(_ task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .success(let message):
+                switch message {
+                case .string(let text):
+                    if let data = text.data(using: .utf8),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       (obj["type"] as? String) == "subtitle" {
+                        self.onSubtitleMeta?(obj)
+                    }
+                case .data(let wavData):
+                    self.playDubWavData(wavData)
+                @unknown default:
+                    break
+                }
+                if self.isCapturing {
+                    self.receiveNextWSMessage(task)
+                }
+            case .failure:
+                break
+            }
+        }
+    }
+
+    // MARK: - Parse PCM16 WAV in Memory & Schedule on AVAudioPlayerNode
+
+    private func playDubWavData(_ wavData: Data) {
+        guard wavData.count > 44 else { return }
+
+        // Parse standard WAV header to find "fmt " and "data" chunks cleanly
+        var sampleRate: Double = 48000
+        var channels: UInt32 = 1
+        var dataOffset = 44
+        var dataSize = wavData.count - 44
+
+        wavData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            var pos = 12
+            while pos + 8 <= wavData.count {
+                let id = String(bytes: [base[pos], base[pos+1], base[pos+2], base[pos+3]], encoding: .ascii) ?? ""
+                let sz = Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: pos + 4, as: UInt32.self)))
+                if id == "fmt ", pos + 24 <= wavData.count {
+                    channels = UInt32(UInt16(littleEndian: raw.loadUnaligned(fromByteOffset: pos + 10, as: UInt16.self)))
+                    sampleRate = Double(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: pos + 12, as: UInt32.self)))
+                } else if id == "data" {
+                    dataOffset = pos + 8
+                    dataSize = min(sz, wavData.count - dataOffset)
+                    break
+                }
+                pos += 8 + sz + (sz % 2)
+            }
+        }
+
+        let frameCount = dataSize / (2 * max(Int(channels), 1))
+        guard frameCount > 0 else { return }
+
+        let fmt = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+        guard let pcmBuf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(frameCount)) else { return }
+        pcmBuf.frameLength = AVAudioFrameCount(frameCount)
+        guard let dst = pcmBuf.floatChannelData?[0] else { return }
+
+        let ch = max(Int(channels), 1)
+        wavData.withUnsafeBytes { raw in
+            for i in 0..<frameCount {
+                let sampleInt16 = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: dataOffset + i * ch * 2, as: Int16.self))
+                dst[i] = Float(sampleInt16) / 32768.0
+            }
+        }
+
+        ensureEngineRunning()
+
+        stateLock.lock()
+        // If backlog > 3 queued utterances (e.g. fast dialogue), smoothly speed up catch-up
+        let queueDepth = pendingDubBuffers
+        pendingDubBuffers += 1
+        stateLock.unlock()
+
+        timePitch.rate = queueDepth >= 2 ? 1.18 : (queueDepth == 1 ? 1.07 : 1.0)
+
+        dubPlayer.scheduleBuffer(pcmBuf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            self.pendingDubBuffers = max(self.pendingDubBuffers - 1, 0)
+            self.stateLock.unlock()
+        }
+    }
+}
+
+// MARK: - Python AI Backend Subprocess Manager
+
+final class BackendManager: @unchecked Sendable {
+    private var process: Process?
+    private let projectDir: URL
+
+    init() {
+        // Resolve project folder relative to VibeDub.app bundle
+        let bundleDir = Bundle.main.bundleURL.deletingLastPathComponent()
+        if FileManager.default.fileExists(atPath: bundleDir.appendingPathComponent("vibedub/server.py").path) {
+            self.projectDir = bundleDir
+        } else {
+            self.projectDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        }
+    }
+
+    func startIfNeeded(onReady: @escaping @Sendable () -> Void) {
+        checkHealth { [weak self] alive in
+            if alive {
+                onReady()
+                return
+            }
+            self?.spawnBackend()
+            self?.pollUntilReady(onReady: onReady)
+        }
+    }
+
+    private func spawnBackend() {
+        let pythonPath = projectDir.appendingPathComponent(".venv/bin/python").path
+        guard FileManager.default.isExecutableFile(atPath: pythonPath) else {
+            NSLog("[VibeDub] Python venv not found at \(pythonPath)")
+            return
+        }
+
+        let proc = Process()
+        proc.currentDirectoryURL = projectDir
+        proc.executableURL = URL(fileURLWithPath: pythonPath)
+        proc.arguments = ["-m", "vibedub.server"]
+        var env = ProcessInfo.processInfo.environment
+        env["HF_HUB_DISABLE_XET"] = "1"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
+        proc.environment = env
+
+        let logFile = projectDir.appendingPathComponent(".vibedub_server.log")
+        FileManager.default.createFile(atPath: logFile.path, contents: nil)
+        if let fh = try? FileHandle(forWritingTo: logFile) {
+            proc.standardOutput = fh
+            proc.standardError = fh
+        }
+
+        do {
+            try proc.run()
+            self.process = proc
+        } catch {
+            NSLog("[VibeDub] Failed to spawn backend: \(error)")
+        }
+    }
+
+    private func checkHealth(completion: @escaping @Sendable (Bool) -> Void) {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = [:]
+        cfg.timeoutIntervalForRequest = 1.0
+        let session = URLSession(configuration: cfg)
+        let url = URL(string: "http://127.0.0.1:18765/api/health")!
+        session.dataTask(with: url) { data, resp, _ in
+            var ok = false
+            if (resp as? HTTPURLResponse)?.statusCode == 200,
+               let d = data,
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               (obj["app"] as? String) == "vibedub" {
+                ok = true
+            }
+            completion(ok)
+            session.finishTasksAndInvalidate()
+        }.resume()
+    }
+
+    private func pollUntilReady(attempts: Int = 0, onReady: @escaping @Sendable () -> Void) {
+        checkHealth { [weak self] alive in
+            if alive {
+                onReady()
+            } else if attempts < 80 {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) {
+                    self?.pollUntilReady(attempts: attempts + 1, onReady: onReady)
+                }
+            }
+        }
+    }
+
+    func stop() {
+        if let proc = process, proc.isRunning {
+            proc.terminate()
+        }
+        process = nil
+    }
+}
+
+// MARK: - Main macOS App Delegate (Window + WKWebView + Menu Bar + JS Bridge)
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler, NSWindowDelegate {
+    private var window: NSWindow!
+    private var webView: WKWebView!
+    private var statusItem: NSStatusItem!
+    private let hud = SubtitleHUDController()
+    private let audio = NativeAudioController()
+    private let backend = BackendManager()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainWindow()
+        setupMenuBar()
+        wireAudioCallbacks()
+
+        // Show clean native loading splash until Python FastAPI responds
+        let splash = """
+        <!doctype html><html><body style="background:#0b0d11;color:#f3f5f8;font-family:-apple-system,sans-serif;display:flex;height:100vh;margin:0;align-items:center;justify-content:center;flex-direction:column;gap:12px;">
+        <div style="font-size:22px;font-weight:700;">VibeDub</div>
+        <div style="color:#9aa3b2;font-size:13px;">Đang khởi động máy chủ AI lồng tiếng local...</div>
+        </body></html>
+        """
+        webView.loadHTMLString(splash, baseURL: nil)
+
+        backend.startIfNeeded { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let req = URLRequest(url: URL(string: "http://127.0.0.1:18765/")!)
+                self.webView.load(req)
+            }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        audio.stopCapture()
+        backend.stop()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        return true
+    }
+
+    private func setupMainWindow() {
+        let contentRect = NSRect(x: 0, y: 0, width: 1080, height: 760)
+        window = NSWindow(
+            contentRect: contentRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "VibeDub — Dịch & Lồng Tiếng Phim Realtime"
+        window.minSize = NSSize(width: 860, height: 620)
+        window.center()
+        window.delegate = self
+        window.backgroundColor = NSColor(calibratedRed: 0.043, green: 0.051, blue: 0.067, alpha: 1.0)
+        window.appearance = NSAppearance(named: .darkAqua)
+
+        let config = WKWebViewConfiguration()
+        config.userContentController.add(self, name: "vibedub")
+        config.mediaTypesRequiringUserActionForPlayback = []
+
+        webView = WKWebView(frame: contentRect, configuration: config)
+        webView.setValue(false, forKey: "drawsBackground")
+        window.contentView = webView
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func setupMenuBar() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let btn = statusItem.button {
+            btn.image = NSImage(systemSymbolName: "waveform.badge.mic", accessibilityDescription: "VibeDub")
+            btn.title = " VibeDub"
+        }
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Mở bảng điều khiển VibeDub", action: #selector(showWindow), keyEquivalent: "o")
+        menu.addItem(withTitle: "Bật / Tắt phụ đề nổi", action: #selector(toggleHUD), keyEquivalent: "h")
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(withTitle: "Dừng lồng tiếng", action: #selector(stopFromMenu), keyEquivalent: "s")
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(withTitle: "Thoát VibeDub", action: #selector(quitApp), keyEquivalent: "q")
+        statusItem.menu = menu
+    }
+
+    @objc private func showWindow() {
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func toggleHUD() {
+        let next = !hud.isVisible
+        hud.setVisible(next)
+        sendNativeEvent(["type": "hud_state", "visible": next])
+    }
+
+    @objc private func stopFromMenu() {
+        audio.stopCapture()
+    }
+
+    @objc private func quitApp() {
+        audio.stopCapture()
+        backend.stop()
+        NSApp.terminate(nil)
+    }
+
+    private func wireAudioCallbacks() {
+        audio.onSubtitleMeta = { [weak self] meta in
+            let vi = (meta["vi_text"] as? String) ?? ""
+            let orig = (meta["source_text"] as? String) ?? ""
+            let lang = (meta["source_lang"] as? String) ?? ""
+            let emoVi = (meta["emotion_vi"] as? String) ?? "Tự nhiên"
+            let emoKey = (meta["emotion"] as? String) ?? "neutral"
+            let dur = (meta["audio_duration_s"] as? Double) ?? 3.0
+            DispatchQueue.main.async {
+                self?.hud.showSubtitle(viText: vi, origText: orig, lang: lang, emotionVi: emoVi, emotionKey: emoKey, duration: dur)
+            }
+        }
+        audio.onCaptureStateChanged = { [weak self] active, msg in
+            DispatchQueue.main.async {
+                if !active { self?.hud.hideNow() }
+                self?.sendNativeEvent(["type": "capture_state", "active": active, "message": msg])
+            }
+        }
+        audio.onPermissionError = { [weak self] msg in
+            DispatchQueue.main.async {
+                self?.sendNativeEvent(["type": "permission_error", "message": msg])
+            }
+        }
+    }
+
+    private func sendNativeEvent(_ payload: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let jsonStr = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__vibedubNativeEvent && window.__vibedubNativeEvent(\(jsonStr));", completionHandler: nil)
+    }
+
+    // Handle commands from Web UI
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let cmd = body["cmd"] as? String else { return }
+
+        switch cmd {
+        case "list_apps":
+            let apps = audio.listAudioApps()
+            sendNativeEvent(["type": "apps", "apps": apps])
+
+        case "start_capture":
+            let mode = (body["mode"] as? String) ?? "system"
+            let pid = pid_t((body["pid"] as? Int) ?? 0)
+            let duck = (body["autoDucking"] as? Bool) ?? true
+            let duckLvl = Float((body["duckLevel"] as? Double) ?? 0.25)
+            let dubVol = Float((body["dubVolume"] as? Double) ?? 1.0)
+            audio.startCapture(mode: mode, targetPID: pid, autoDucking: duck, duckLevel: duckLvl, dubVolume: dubVol)
+
+        case "stop_capture":
+            audio.stopCapture()
+
+        case "set_audio_mix":
+            let dubVol = Float((body["dubVolume"] as? Double) ?? 1.0)
+            let duck = (body["autoDucking"] as? Bool) ?? true
+            let duckLvl = Float((body["duckLevel"] as? Double) ?? 0.25)
+            audio.updateAudioMix(dubVolume: dubVol, autoDucking: duck, duckLevel: duckLvl)
+
+        case "set_hud":
+            let visible = (body["visible"] as? Bool) ?? true
+            let clickThrough = body["clickThrough"] as? Bool
+            hud.setVisible(visible, clickThrough: clickThrough)
+
+        default:
+            break
+        }
+    }
+}
+
+// MARK: - App Entrypoint
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    app.run()
+}

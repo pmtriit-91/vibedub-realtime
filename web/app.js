@@ -1,0 +1,517 @@
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  let state = {
+    ready: false,
+    active: false,
+    nativeConnected: false,
+    config: {},
+    voices: [],
+    apps: [],
+  };
+
+  let wsUI = null;
+  let browserAudioQueue = [];
+  let browserPlaying = false;
+
+  const isNativeApp = () => !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.vibedub);
+
+  function postNative(cmd, payload = {}) {
+    if (isNativeApp()) {
+      window.webkit.messageHandlers.vibedub.postMessage({ cmd, ...payload });
+    }
+  }
+
+  // Receive events from Swift native shell (app list, capture state, permission errors)
+  window.__vibedubNativeEvent = function (evt) {
+    if (!evt || !evt.type) return;
+    if (evt.type === "apps") {
+      state.apps = evt.apps || [];
+      renderSourceOptions();
+    } else if (evt.type === "capture_state") {
+      state.active = !!evt.active;
+      renderStartButton();
+      if (evt.message) $("statusMessage").textContent = evt.message;
+    } else if (evt.type === "permission_error") {
+      $("statusMessage").textContent = evt.message || "Cần cấp quyền ghi âm thanh hệ thống trong Cài đặt macOS.";
+      $("nativeHint").textContent = "Mở Cài đặt hệ thống → Quyền riêng tư & Bảo mật → Ghi âm thanh hệ thống → Bật VibeDub.";
+      $("nativeHint").className = "hint warn";
+      state.active = false;
+      renderStartButton();
+    } else if (evt.type === "hud_state") {
+      state.config.show_hud = !!evt.visible;
+      renderHudButton();
+    }
+  };
+
+  async function api(path, method = "GET", body = null) {
+    const opts = { method, headers: {} };
+    if (body !== null) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    return res.json();
+  }
+
+  async function patchConfig(patch) {
+    state.config = { ...state.config, ...patch };
+    try {
+      await api("/api/config", "POST", patch);
+    } catch (e) {
+      console.error("patchConfig error", e);
+    }
+    postNative("config", { config: state.config });
+  }
+
+  function renderSourceOptions() {
+    const sel = $("selectSource");
+    const currentVal = sel.value || "system";
+    sel.innerHTML = "";
+
+    const sysOpt = document.createElement("option");
+    sysOpt.value = "system";
+    sysOpt.textContent = "🔊 Tất cả âm thanh máy (Web, Chrome, Safari, VLC, IINA...)";
+    sel.appendChild(sysOpt);
+
+    if (state.apps.length > 0) {
+      const grp = document.createElement("optgroup");
+      grp.label = "Chọn riêng 1 ứng dụng đang mở";
+      for (const app of state.apps) {
+        const opt = document.createElement("option");
+        opt.value = `pid:${app.pid}`;
+        const liveDot = app.isAudioActive ? "🟢 " : "⚪ ";
+        opt.textContent = `${liveDot}${app.name}${app.isAudioActive ? " (đang phát)" : ""}`;
+        grp.appendChild(opt);
+      }
+      sel.appendChild(grp);
+    }
+
+    if ([...sel.options].some((o) => o.value === currentVal)) {
+      sel.value = currentVal;
+    }
+  }
+
+  function renderVoiceOptions(voices) {
+    if (!voices || voices.length === 0) return;
+    const sel = $("selectVoiceMode");
+    // Remove previously appended custom optgroup
+    const old = sel.querySelector("optgroup[data-vieneu]");
+    if (old) old.remove();
+
+    const grp = document.createElement("optgroup");
+    grp.label = `Tất cả ${voices.length} giọng VieNeu-TTS Local`;
+    grp.setAttribute("data-vieneu", "1");
+    for (const v of voices) {
+      const opt = document.createElement("option");
+      opt.value = v.id;
+      opt.textContent = v.label;
+      grp.appendChild(opt);
+    }
+    sel.appendChild(grp);
+    if (state.config.voice_mode) {
+      sel.value = state.config.voice_mode;
+    }
+  }
+
+  function renderStartButton() {
+    const btn = $("btnStartStop");
+    const dot = $("dotLive");
+    btn.disabled = !state.ready;
+
+    if (!state.ready) {
+      btn.classList.remove("running");
+      $("btnStartIcon").textContent = "⏳";
+      $("btnStartLabel").textContent = "Đang nạp AI...";
+      dot.className = "dot-live";
+    } else if (state.active) {
+      btn.classList.add("running");
+      $("btnStartIcon").textContent = "■";
+      $("btnStartLabel").textContent = "Dừng lồng tiếng";
+      dot.className = "dot-live active";
+    } else {
+      btn.classList.remove("running");
+      $("btnStartIcon").textContent = "▶";
+      $("btnStartLabel").textContent = "Bắt đầu lồng tiếng";
+      dot.className = "dot-live ready";
+    }
+  }
+
+  function renderHudButton() {
+    const btn = $("btnToggleHud");
+    const on = state.config.show_hud !== false;
+    btn.textContent = on ? "Phụ đề nổi: BẬT" : "Phụ đề nổi: TẮT";
+    btn.classList.toggle("off", !on);
+  }
+
+  function syncUIWithConfig(cfg) {
+    if (!cfg) return;
+    state.config = cfg;
+
+    // Language pills
+    document.querySelectorAll("#langPills .pill").forEach((b) => {
+      b.classList.toggle("active", b.dataset.lang === (cfg.source_lang || "auto"));
+    });
+
+    if (cfg.voice_mode) $("selectVoiceMode").value = cfg.voice_mode;
+    if (cfg.tts_engine) $("selectTTSEngine").value = cfg.tts_engine;
+    if (cfg.whisper_model) $("selectWhisperModel").value = cfg.whisper_model;
+    if (cfg.translator_engine) {
+      $("selectTranslator").value = cfg.translator_engine;
+      $("ollamaModelWrap").style.display = cfg.translator_engine === "ollama" ? "block" : "none";
+    }
+    if (cfg.pronoun_style) $("selectPronounStyle").value = cfg.pronoun_style;
+
+    $("rangeEmotion").value = cfg.emotion_intensity ?? 1.0;
+    $("valEmotion").textContent = `${Math.round((cfg.emotion_intensity ?? 1.0) * 100)}%`;
+
+    $("rangeDubVol").value = cfg.dub_volume ?? 1.0;
+    $("valDubVol").textContent = `${Math.round((cfg.dub_volume ?? 1.0) * 100)}%`;
+
+    $("rangeSpeed").value = cfg.speech_speed_base ?? 1.05;
+    $("valSpeed").textContent = `${Number(cfg.speech_speed_base ?? 1.05).toFixed(2)}x`;
+
+    $("chkDucking").checked = cfg.auto_ducking !== false;
+    $("rangeDuckLevel").value = cfg.duck_level ?? 0.25;
+    $("valDuckPct").textContent = `${Math.round((cfg.duck_level ?? 0.25) * 100)}%`;
+    $("duckSliderWrap").style.display = $("chkDucking").checked ? "block" : "none";
+
+    $("chkHudLock").checked = cfg.hud_click_through !== false;
+    renderHudButton();
+  }
+
+  function renderSubtitleEvent(evt, prependToList = true) {
+    const langName = { en: "ANH", zh: "TRUNG", ja: "NHẬT", ru: "NGA", vi: "VIỆT" }[evt.source_lang] || (evt.source_lang || "").toUpperCase();
+    const genderIcon = evt.gender === "male" ? "♂" : evt.gender === "female" ? "♀" : "•";
+
+    $("stageLang").textContent = `${langName} ${genderIcon}`;
+    const emoEl = $("stageEmotion");
+    emoEl.textContent = evt.emotion_vi || evt.emotion || "Tự nhiên";
+    emoEl.className = `emo-tag ${evt.emotion || "neutral"}`;
+    $("stageVoice").textContent = evt.voice_used || "";
+    $("stageVi").textContent = evt.vi_text || "";
+    $("stageOrig").textContent = evt.source_text || "";
+    $("statLatency").textContent = `Tổng ${evt.total_ms}ms (Nghe ${evt.asr_ms} · Dịch ${evt.translate_ms} · Giọng ${evt.tts_ms})`;
+
+    if (prependToList) {
+      const list = $("transcriptList");
+      const card = document.createElement("div");
+      card.className = "line-card";
+      card.innerHTML = `
+        <div class="line-top">
+          <div class="line-badges">
+            <span class="lang-tag">${langName} ${genderIcon}</span>
+            <span class="emo-tag ${evt.emotion || "neutral"}">${evt.emotion_vi || "Tự nhiên"}</span>
+            <span class="voice-tag">${evt.voice_used || ""}</span>
+          </div>
+          <span class="line-metrics">${evt.total_ms}ms</span>
+        </div>
+        <div class="line-vi"></div>
+        <div class="line-src"></div>
+      `;
+      card.querySelector(".line-vi").textContent = evt.vi_text || "";
+      card.querySelector(".line-src").textContent = evt.source_text || "";
+      list.prepend(card);
+      while (list.children.length > 60) {
+        list.removeChild(list.lastChild);
+      }
+    }
+
+    // Browser fallback audio playback (when opened directly in Chrome/Safari instead of VibeDub.app)
+    if (evt.wav_b64 && !isNativeApp()) {
+      browserAudioQueue.push(evt.wav_b64);
+      pumpBrowserAudio();
+    }
+  }
+
+  function pumpBrowserAudio() {
+    if (browserPlaying || browserAudioQueue.length === 0) return;
+    browserPlaying = true;
+    const b64 = browserAudioQueue.shift();
+    const audio = new Audio(`data:audio/wav;base64,${b64}`);
+    audio.onended = () => { browserPlaying = false; pumpBrowserAudio(); };
+    audio.onerror = () => { browserPlaying = false; pumpBrowserAudio(); };
+    audio.play().catch(() => { browserPlaying = false; pumpBrowserAudio(); });
+  }
+
+  function connectUIWebSocket() {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    wsUI = new WebSocket(`${proto}://${location.host}/ws/ui`);
+    wsUI.onmessage = (e) => {
+      const msg = JSON.parse(e.data);
+      if (msg.type === "init") {
+        state.ready = !!msg.ready;
+        state.active = !!msg.dubbing_active;
+        state.nativeConnected = !!msg.native_audio_connected;
+        $("statusMessage").textContent = msg.stage || (state.ready ? "Sẵn sàng lồng tiếng realtime!" : "Đang nạp AI...");
+        syncUIWithConfig(msg.config);
+        renderVoiceOptions(msg.voices);
+        renderStartButton();
+        updateNativeHint();
+        if (msg.history && msg.history.length > 0) {
+          $("transcriptList").innerHTML = "";
+          for (const item of msg.history) {
+            renderSubtitleEvent(item, true);
+          }
+        }
+      } else if (msg.type === "loading") {
+        state.ready = !!msg.ready;
+        $("statusMessage").textContent = msg.message || "";
+        if (msg.voices) renderVoiceOptions(msg.voices);
+        renderStartButton();
+      } else if (msg.type === "subtitle") {
+        renderSubtitleEvent(msg, true);
+      } else if (msg.type === "session") {
+        state.active = !!msg.active;
+        renderStartButton();
+        $("statusMessage").textContent = state.active
+          ? "Đang nghe & lồng tiếng realtime..."
+          : "Đã dừng. Bấm Bắt đầu bất kỳ lúc nào.";
+      } else if (msg.type === "native_audio") {
+        state.nativeConnected = !!msg.connected;
+        updateNativeHint();
+      } else if (msg.type === "meter") {
+        $("meterFill").style.width = `${Math.round((msg.rms || 0) * 100)}%`;
+        const vad = $("vadPill");
+        const speaking = (msg.vad || 0) >= 0.45;
+        vad.textContent = speaking ? "ĐANG NÓI" : "IM LẶNG";
+        vad.classList.toggle("speaking", speaking);
+      } else if (msg.type === "history_cleared") {
+        $("transcriptList").innerHTML = "";
+      } else if (msg.type === "error") {
+        $("statusMessage").textContent = msg.message || "Có lỗi xảy ra.";
+      }
+    };
+    wsUI.onclose = () => {
+      setTimeout(connectUIWebSocket, 1500);
+    };
+  }
+
+  function updateNativeHint() {
+    const h = $("nativeHint");
+    if (isNativeApp()) {
+      h.textContent = state.nativeConnected
+        ? "✓ Đã kết nối CoreAudio Process Tap (tự lọc echo 100%, không cần driver ảo)."
+        : "✓ Chạy trong VibeDub.app native — sẵn sàng bắt âm thanh mọi app.";
+      h.className = "hint ok";
+    } else {
+      h.textContent = "Mở bằng VibeDub.app để tự động bắt âm thanh hệ thống & hiện phụ đề nổi trên fullscreen.";
+      h.className = "hint warn";
+    }
+  }
+
+  async function refreshStatus() {
+    try {
+      const s = await api("/api/status");
+      const vs = s.voicestudio || {};
+      const vsHint = $("voicestudioHint");
+      if (vs.connected) {
+        vsHint.textContent = `✓ Đã phát hiện VoiceStudio đang chạy tại ${vs.url}`;
+        vsHint.className = "hint ok";
+      } else {
+        vsHint.textContent = "Chưa mở VoiceStudio (:3900). Mặc định dùng VieNeu-TTS v3 Turbo 48kHz có sẵn.";
+        vsHint.className = "hint";
+      }
+
+      const oSel = $("selectOllamaModel");
+      const models = s.ollama_models || [];
+      oSel.innerHTML = "";
+      if (models.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "gemma3:4b";
+        opt.textContent = "(Chưa chạy Ollama)";
+        oSel.appendChild(opt);
+      } else {
+        for (const m of models) {
+          const opt = document.createElement("option");
+          opt.value = m;
+          opt.textContent = m;
+          oSel.appendChild(opt);
+        }
+        if (s.config && models.includes(s.config.ollama_model)) {
+          oSel.value = s.config.ollama_model;
+        }
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  }
+
+  // Event Bindings
+  $("btnStartStop").addEventListener("click", async () => {
+    if (!state.ready) return;
+    if (state.active) {
+      postNative("stop_capture");
+      await api("/api/session/stop", "POST");
+    } else {
+      const srcVal = $("selectSource").value;
+      const isApp = srcVal.startsWith("pid:");
+      const pid = isApp ? parseInt(srcVal.slice(4), 10) : null;
+      await patchConfig({
+        capture_mode: isApp ? "app" : "system",
+        target_app_pid: pid,
+      });
+      if (isNativeApp()) {
+        postNative("start_capture", {
+          mode: isApp ? "app" : "system",
+          pid: pid || 0,
+          autoDucking: !!state.config.auto_ducking,
+          duckLevel: Number(state.config.duck_level ?? 0.25),
+          dubVolume: Number(state.config.dub_volume ?? 1.0),
+        });
+      } else {
+        await api("/api/session/start", "POST");
+      }
+    }
+  });
+
+  $("btnRefreshApps").addEventListener("click", () => {
+    postNative("list_apps");
+    refreshStatus();
+  });
+
+  $("btnToggleHud").addEventListener("click", async () => {
+    const next = !(state.config.show_hud !== false);
+    await patchConfig({ show_hud: next });
+    postNative("set_hud", { visible: next, clickThrough: state.config.hud_click_through !== false });
+    renderHudButton();
+  });
+
+  $("chkHudLock").addEventListener("change", async (e) => {
+    const locked = e.target.checked;
+    await patchConfig({ hud_click_through: locked });
+    postNative("set_hud", { visible: state.config.show_hud !== false, clickThrough: locked });
+  });
+
+  $("langPills").addEventListener("click", (e) => {
+    const btn = e.target.closest(".pill");
+    if (!btn) return;
+    patchConfig({ source_lang: btn.dataset.lang });
+    document.querySelectorAll("#langPills .pill").forEach((b) => b.classList.toggle("active", b === btn));
+  });
+
+  $("selectSource").addEventListener("change", (e) => {
+    const val = e.target.value;
+    const isApp = val.startsWith("pid:");
+    const pid = isApp ? parseInt(val.slice(4), 10) : null;
+    patchConfig({ capture_mode: isApp ? "app" : "system", target_app_pid: pid });
+    if (state.active && isNativeApp()) {
+      postNative("start_capture", {
+        mode: isApp ? "app" : "system",
+        pid: pid || 0,
+        autoDucking: !!state.config.auto_ducking,
+        duckLevel: Number(state.config.duck_level ?? 0.25),
+        dubVolume: Number(state.config.dub_volume ?? 1.0),
+      });
+    }
+  });
+
+  $("selectVoiceMode").addEventListener("change", (e) => patchConfig({ voice_mode: e.target.value }));
+  $("selectTTSEngine").addEventListener("change", (e) => patchConfig({ tts_engine: e.target.value }));
+  $("selectWhisperModel").addEventListener("change", (e) => patchConfig({ whisper_model: e.target.value }));
+  $("selectPronounStyle").addEventListener("change", (e) => patchConfig({ pronoun_style: e.target.value }));
+  $("selectOllamaModel").addEventListener("change", (e) => patchConfig({ ollama_model: e.target.value }));
+
+  $("selectTranslator").addEventListener("change", (e) => {
+    const v = e.target.value;
+    $("ollamaModelWrap").style.display = v === "ollama" ? "block" : "none";
+    patchConfig({ translator_engine: v });
+  });
+
+  $("rangeEmotion").addEventListener("input", (e) => {
+    $("valEmotion").textContent = `${Math.round(parseFloat(e.target.value) * 100)}%`;
+  });
+  $("rangeEmotion").addEventListener("change", (e) => patchConfig({ emotion_intensity: parseFloat(e.target.value) }));
+
+  $("rangeDubVol").addEventListener("input", (e) => {
+    $("valDubVol").textContent = `${Math.round(parseFloat(e.target.value) * 100)}%`;
+  });
+  $("rangeDubVol").addEventListener("change", (e) => {
+    const v = parseFloat(e.target.value);
+    patchConfig({ dub_volume: v });
+    postNative("set_audio_mix", { dubVolume: v, autoDucking: !!state.config.auto_ducking, duckLevel: Number(state.config.duck_level ?? 0.25) });
+  });
+
+  $("rangeSpeed").addEventListener("input", (e) => {
+    $("valSpeed").textContent = `${parseFloat(e.target.value).toFixed(2)}x`;
+  });
+  $("rangeSpeed").addEventListener("change", (e) => patchConfig({ speech_speed_base: parseFloat(e.target.value) }));
+
+  $("chkDucking").addEventListener("change", (e) => {
+    const on = e.target.checked;
+    $("duckSliderWrap").style.display = on ? "block" : "none";
+    patchConfig({ auto_ducking: on });
+    postNative("set_audio_mix", { dubVolume: Number(state.config.dub_volume ?? 1.0), autoDucking: on, duckLevel: Number(state.config.duck_level ?? 0.25) });
+  });
+
+  $("rangeDuckLevel").addEventListener("input", (e) => {
+    $("valDuckPct").textContent = `${Math.round(parseFloat(e.target.value) * 100)}%`;
+  });
+  $("rangeDuckLevel").addEventListener("change", (e) => {
+    const lvl = parseFloat(e.target.value);
+    patchConfig({ duck_level: lvl });
+    postNative("set_audio_mix", { dubVolume: Number(state.config.dub_volume ?? 1.0), autoDucking: !!state.config.auto_ducking, duckLevel: lvl });
+  });
+
+  $("btnClearHistory").addEventListener("click", () => api("/api/history/clear", "POST"));
+
+  // Preview expressive voice right in the app!
+  const testSamples = [
+    { emotion: "angry", gender: "female", text: "Đừng hòng bước ra khỏi đây! Sau tất cả những gì em đã làm cho anh!" },
+    { emotion: "tender", gender: "male", text: "Đừng sợ, có anh ở đây rồi, không ai có thể làm hại em được đâu." },
+    { emotion: "whisper", gender: "female", text: "Suỵt... im lặng nào, có ai đó đang ở ngay ngoài cửa đấy..." },
+    { emotion: "happy", gender: "male", text: "Tuyệt vời quá! Cuối cùng chúng ta cũng làm được rồi!" },
+  ];
+  let testIdx = 0;
+
+  $("btnTestVoice").addEventListener("click", async () => {
+    if (!state.ready) return;
+    const btn = $("btnTestVoice");
+    btn.disabled = true;
+    btn.textContent = "Đang tạo giọng...";
+    const sample = testSamples[testIdx % testSamples.length];
+    testIdx++;
+    try {
+      const resp = await fetch("/api/test-voice", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(sample),
+      });
+      if (resp.ok) {
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        audio.onended = () => URL.revokeObjectURL(url);
+        await audio.play();
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "♪ Nghe thử";
+    }
+  });
+
+  $("inputClipFile").addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file || !state.ready) return;
+    $("statusMessage").textContent = `Đang dịch & lồng tiếng thử file "${file.name}"...`;
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      const resp = await fetch("/api/dub-clip", { method: "POST", body: form });
+      const data = await resp.json();
+      if (data.ok && data.result) {
+        $("statusMessage").textContent = `Xong! Tổng thời gian xử lý: ${data.result.total_ms}ms`;
+      } else {
+        $("statusMessage").textContent = data.error || "Không xử lý được file.";
+      }
+    } catch (err) {
+      $("statusMessage").textContent = `Lỗi thử file: ${err}`;
+    }
+    e.target.value = "";
+  });
+
+  // Boot
+  connectUIWebSocket();
+  refreshStatus();
+  setTimeout(() => postNative("list_apps"), 400);
+})();
