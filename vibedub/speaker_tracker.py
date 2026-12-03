@@ -31,8 +31,8 @@ CAST_VOICE_POOLS: dict[str, dict[str, list[str]]] = {
         "female": ["Trúc Ly", "Mỹ Duyên", "Ái Hân", "Mai Anh", "Xuân Tiên"],
     },
     "vieneu_turbo": {
-        "male": ["Hải Đăng", "Thái Sơn", "Thiện Minh", "Quang Sơn", "Anh Khôi", "Minh Quân"],
-        "female": ["Trúc Ly", "Thục Đoan", "Ngọc Huyền", "Ngọc Trân", "Mỹ Duyên"],
+        "male": ["Hải Đăng", "Thái Sơn", "Thiện Minh", "Quang Sơn", "Minh Đức", "Đức Trí", "Adam", "Quốc Tuấn"],
+        "female": ["Trúc Ly", "Thục Đoan", "Ngọc Huyền", "Ngọc Trân", "Mỹ Duyên", "Mai Anh", "Thùy Dung", "Quỳnh Anh"],
     },
     "edge_tts": {
         "male": ["vi-VN-NamMinhNeural"],
@@ -223,9 +223,12 @@ class SpeakerTracker:
     def extract_embedding(self, audio_16k: np.ndarray, acoustic: AcousticProfile) -> np.ndarray:
         if not self._encoder_tried:
             self.warmup()
-        if self._encoder is not None and len(audio_16k) >= 1600:
+        if self._encoder is not None and len(audio_16k) > 0:
             try:
-                emb = self._encoder.embed(audio_16k, 16000)
+                wav = np.asarray(audio_16k, dtype=np.float32)
+                if len(wav) < 1600:
+                    wav = np.pad(wav, (0, 1600 - len(wav)), mode="constant")
+                emb = self._encoder.embed(wav, 16000)
                 return _l2_normalize(emb)
             except Exception:
                 pass
@@ -300,6 +303,25 @@ class SpeakerTracker:
         Identify which character spoke this utterance, or enroll a new character with a pinned voice.
         """
         emb = self.extract_embedding(audio_16k, acoustic)
+        return self.match_or_enroll(
+            emb=emb,
+            acoustic=acoustic,
+            tts_engine=tts_engine,
+            available_voices=available_voices,
+        )
+
+    def match_or_enroll(
+        self,
+        emb: np.ndarray,
+        acoustic: AcousticProfile,
+        tts_engine: str = "vieneu_nano",
+        available_voices: Optional[list[str]] = None,
+    ) -> SpeakerMatch:
+        """
+        Match a pre-extracted voiceprint embedding against existing characters or enroll a new one.
+        Separated from `extract_embedding` so the pipeline can run embedding extraction in parallel
+        with ASR while only mutating cast state AFTER ASR confirms real (non-hallucinated) speech.
+        """
         gender_guess, gender_strong = self._infer_strong_gender(acoustic)
         now = time.time()
 
@@ -341,11 +363,13 @@ class SpeakerTracker:
             is_short = acoustic.duration_s < 0.85
             effective_thresh = self.match_threshold - (0.10 if is_short else 0.0)
             at_capacity = len(self._characters) >= self.max_speakers
+            same_dim_exists = best_sid is not None
 
             can_spawn_new = (
                 (len(self._characters) == 0)
                 or (
                     not at_capacity
+                    and same_dim_exists
                     and best_score < effective_thresh
                     and (acoustic.duration_s >= 0.70 or (gender_strong and best_score < 0.35))
                 )
@@ -382,15 +406,21 @@ class SpeakerTracker:
                 is_new = True
                 sim_out = 1.0
             else:
-                assert best_sid is not None
+                if best_sid is None:
+                    # Safe fallback if embedding dimensions differed (e.g. transient encoder fallback)
+                    if gender_guess in ("male", "female"):
+                        same_g = [sid for sid in self._order if self._characters[sid].gender == gender_guess]
+                        best_sid = same_g[-1] if same_g else (self._last_speaker_id or self._order[0])
+                    else:
+                        best_sid = self._last_speaker_id if self._last_speaker_id in self._characters else self._order[0]
                 prof = self._characters[best_sid]
                 is_new = False
                 sim_out = round(max(best_raw_cos, 0.0), 3)
                 prof.utterance_count += 1
                 prof.last_seen = now
 
-                # Update centroid only on clean, confident utterances (prevents voiceprint drift)
-                if acoustic.duration_s >= 0.80 and best_score >= effective_thresh:
+                # Update centroid only on clean, confident, same-dimension utterances (prevents voiceprint drift)
+                if prof.centroid.shape == emb.shape and acoustic.duration_s >= 0.80 and best_score >= effective_thresh:
                     alpha = 0.20 if prof.utterance_count <= 4 else 0.10
                     prof.centroid = _l2_normalize((1.0 - alpha) * prof.centroid + alpha * emb)
 

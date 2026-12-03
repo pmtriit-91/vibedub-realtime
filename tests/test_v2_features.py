@@ -20,6 +20,7 @@ from vibedub.speaker_tracker import SpeakerTracker
 from vibedub.translator import (
     FilmTranslator,
     PronounPair,
+    RelationshipTracker,
     _enforce_consistent_pronouns,
 )
 from vibedub.tts_engine import _apply_cinema_prosody_fast
@@ -81,6 +82,56 @@ def test_pronoun_protection_and_consistency():
     print("  Unify test 3    :", s3)
     assert not re.search(r"\b(tôi|bạn|cậu|mình)\b", s3, re.IGNORECASE), f"Stray pronoun remained: {s3}"
     assert "Anh" in s3 and "em" in s3
+
+    # Possessive friend noun ("bạn của tôi", "Bạn tôi") must keep "bạn" while rewriting "tôi" -> "anh"
+    s4 = _enforce_consistent_pronouns("Anh ấy là bạn của tôi. Bạn tôi đang đến.", pair_ae)
+    print("  Possessive test :", s4)
+    assert "bạn của anh" in s4, f"Corrupted 'bạn của tôi': {s4}"
+    assert "Bạn anh đang đến" in s4, f"Corrupted 'Bạn tôi': {s4}"
+
+    # Inverted Anh/Em declarations from MT must flip to match speaker direction
+    s5 = _enforce_consistent_pronouns(
+        "Đừng sợ, chỉ cần có anh ở đây, không ai có thể làm tổn thương em được.", pair_ea, speaker_gender="female"
+    )
+    print("  Inverted F test :", s5)
+    assert "có em ở đây" in s5 and "tổn thương anh" in s5, f"Did not fix inverted female Anh/Em: {s5}"
+
+    s6 = _enforce_consistent_pronouns("Em xin lỗi anh rất nhiều.", pair_ae, speaker_gender="male")
+    print("  Inverted M test :", s6)
+    assert "Anh xin lỗi em" in s6, f"Did not fix inverted male Em/Anh: {s6}"
+
+    # Valid questions & 2nd-person clauses MUST NOT be falsely flipped!
+    assert _enforce_consistent_pronouns("Em đang làm gì thế?", pair_ae) == "Em đang làm gì thế?"
+    assert _enforce_consistent_pronouns("Anh có yêu em không?", pair_ea) == "Anh có yêu em không?"
+    assert _enforce_consistent_pronouns("Anh đã giúp em rất nhiều.", pair_ea) == "Anh đã giúp em rất nhiều."
+
+    # Explicit presets (Tao->Mày, Mình->Cậu) override MT-guessed Anh/Em declarations
+    pair_tm = PronounPair("tao", "mày", locked=False, source="preset")
+    pair_mc = PronounPair("mình", "cậu", locked=False, source="preset")
+    assert _enforce_consistent_pronouns("Anh sẽ bảo vệ em.", pair_tm) == "Tao sẽ bảo vệ mày."
+    assert _enforce_consistent_pronouns("Em thích anh từ lâu rồi.", pair_mc) == "Mình thích cậu từ lâu rồi."
+
+    # RelationshipTracker: F<->F must NEVER assign "anh" to a female speaker
+    rt_ff = RelationshipTracker()
+    p_ff1 = rt_ff.resolve("こんにちは", "ja", "auto", "spk_1", "female", "spk_2", "female")
+    p_ff2 = rt_ff.resolve("元気？", "ja", "auto", "spk_2", "female", "spk_1", "female")
+    assert p_ff1.self_p != "anh" and p_ff2.self_p != "anh", f"Female got 'anh' in JA auto: {p_ff1}, {p_ff2}"
+
+    rt_ff_c = RelationshipTracker()
+    p_ffc1 = rt_ff_c.resolve("Hi", "en", "casual_anh_em", "spk_1", "female", "spk_2", "female")
+    p_ffc2 = rt_ff_c.resolve("Hey", "en", "casual_anh_em", "spk_2", "female", "spk_1", "female")
+    assert p_ffc1.self_p != "anh" and p_ffc2.self_p != "anh", f"Female got 'anh' in casual_anh_em: {p_ffc1}, {p_ffc2}"
+
+    # RelationshipTracker: user pin -> reciprocal propagation -> unpin -> gender flip invalidation
+    rt_pin = RelationshipTracker()
+    rt_pin.resolve("Hello", "en", "auto", "spk_1", "male", "spk_2", "female")
+    rt_pin.apply_user_pin("spk_1", "tao", "mày")
+    p_rev = rt_pin.resolve("Hi", "en", "auto", "spk_2", "female", "spk_1", "male")
+    assert (p_rev.self_p, p_rev.addr_p) == ("tao", "mày"), f"Reciprocal did not update on pin: {p_rev}"
+    rt_pin.clear_user_pin("spk_1")
+    p_unpin = rt_pin.resolve("Hi again", "en", "auto", "spk_1", "male", "spk_2", "female")
+    assert (p_unpin.self_p, p_unpin.addr_p) == ("anh", "em"), f"Unpin failed to revert to auto: {p_unpin}"
+
     print("  PASSED!")
 
 
@@ -97,6 +148,8 @@ async def test_japanese_context_pronouns():
             ("spk_1", "NV1 (Nam)", "male", "spk_2", "female", "君のことがずっと好きだったんだ。", "anh", "em"),
             ("spk_1", "NV1 (Nam)", "male", "spk_2", "female", "ふざけるな！今すぐここを出て行け！", "anh", "em"),
             ("spk_2", "NV2 (Nữ)", "female", "spk_1", "male", "お疲れ様、今日も頑張ったね。", "em", "anh"),
+            ("spk_1", "NV1 (Nam)", "male", "spk_2", "female", "嘘だろ？本当にそんなことがあったのか？", "anh", "em"),
+            ("spk_2", "NV2 (Nữ)", "female", "spk_1", "male", "愛してるよ。", "em", "anh"),
         ]
 
         for sid, sname, sg, aid, ag, ja, exp_s, exp_a in dialogue:
@@ -123,6 +176,9 @@ async def test_japanese_context_pronouns():
             assert "chính mình" not in res.vi_text.lower(), f"Bad JA idiom translation: {res.vi_text}"
             assert "làm việc chăm chỉ" not in res.vi_text.lower(), f"Stiff お疲れ様 translation: {res.vi_text}"
             assert "anh trai" not in res.vi_text.lower(), f"Literal 'anh trai' vocative leaked: {res.vi_text}"
+            assert "lời nói dối" not in res.vi_text.lower(), f"Literal 嘘だろ leaked: {res.vi_text}"
+            if ja == "愛してるよ。" and sg == "female":
+                assert res.vi_text.lower().startswith("em yêu anh"), f"Female 愛してるよ flipped to male: {res.vi_text}"
     finally:
         await tr.close()
     print("  PASSED!")
@@ -155,6 +211,13 @@ async def test_multi_character_3_speakers_and_latency():
     warm = await pipe.warmup()
     print(f"  Warmup (ultra_fast): {warm}")
     assert warm["neural_speaker_encoder"] is True, "Expected neural ONNX speaker encoder to load"
+
+    # CRITICAL GUARD: Pure noise/tone (rejected by ASR) MUST NOT enroll ghost speakers!
+    rng = np.random.default_rng(42)
+    noise = (rng.normal(0, 0.08, int(16000 * 1.4)) + 0.1 * np.sin(2 * np.pi * 130 * np.linspace(0, 1.4, int(16000 * 1.4)))).astype(np.float32)
+    noise_res = await pipe.process_utterance(UtteranceChunk(audio=noise, duration_s=1.4))
+    assert noise_res is None, f"Expected noise clip to return None, got {noise_res}"
+    assert len(pipe.speakers.list_characters()) == 0, f"Ghost speaker enrolled from noise: {pipe.speakers.list_characters()}"
 
     # 3 distinct speakers interleaved across 6 lines with contrasting emotions!
     # Actor A (Male 1 - Daniel): angry then sad/tender
@@ -223,8 +286,20 @@ async def test_multi_character_3_speakers_and_latency():
     assert merged is not None and len(pipe.speakers.list_characters()) == 2
     assert pipe.speakers.merge_characters("spk_1", "spk_1") is None  # self-merge rejected
 
-    # Test engine voice reconciliation (vieneu_nano -> vieneu_turbo)
-    pipe.speakers.reconcile_voices_for_engine("vieneu_turbo")
+    # Test engine voice reconciliation (vieneu_nano -> vieneu_turbo -> vieneu_nano) & short-clip crash safety
+    tiny_ac = AcousticProfile(0.05, -20, -5, 10, 0.0, 0.0, 0.0, 3.0, "unknown", "neutral", 0.3)
+    short_match = pipe.speakers.identify(np.zeros(400, dtype=np.float32), tiny_ac, "vieneu_nano")
+    assert short_match is not None and short_match.profile.speaker_id in {c["speaker_id"] for c in pipe.speakers.list_characters()}
+
+    pipe.apply_config({"tts_engine": "vieneu_turbo"})
+    turbo_ids = set(pipe.tts.list_voice_ids("vieneu_turbo"))
+    for ch in pipe.speakers.list_characters():
+        assert ch["voice_id"] in turbo_ids, f"Invalid voice after switching to vieneu_turbo: {ch['voice_id']}"
+    pipe.apply_config({"tts_engine": "vieneu_nano"})
+    nano_ids = set(pipe.tts.list_voice_ids("vieneu_nano"))
+    for ch in pipe.speakers.list_characters():
+        assert ch["voice_id"] in nano_ids, f"Invalid voice after switching back to vieneu_nano: {ch['voice_id']}"
+
     # Test reset
     pipe.reset_cast()
     assert len(pipe.speakers.list_characters()) == 0
@@ -314,11 +389,20 @@ async def test_cast_http_endpoints():
             assert r_upd.json()["character"]["name"] == "Anh Nam"
             assert r_upd.json()["character"]["voice_id"] == "Adam"
 
-            # Test latency preset switch via /api/config
+            # Un-pin pronouns -> verify user_pin is cleared from relationships
+            r_unpin = await client.post(
+                f"http://127.0.0.1:{port}/api/cast/update",
+                json={"speaker_id": chars[0]["speaker_id"], "pronoun_self": "", "pronoun_addr": ""},
+            )
+            assert r_unpin.status_code == 200
+            assert all(rel["source"] != "user_pin" for rel in r_unpin.json()["relationships"])
+
+            # Test latency preset switch via /api/config & verify engine-specific voices returned
             r_cfg = await client.post(f"http://127.0.0.1:{port}/api/config", json={"latency_preset": "ultra_fast"})
             assert r_cfg.status_code == 200
             assert r_cfg.json()["config"]["min_silence_ms"] == 220
             assert r_cfg.json()["config"]["whisper_model"] == "mlx-community/whisper-base-mlx"
+            assert len(r_cfg.json().get("voices", [])) >= 10
 
             # Restore balanced default before finishing
             await client.post(f"http://127.0.0.1:{port}/api/config", json={"latency_preset": "balanced"})

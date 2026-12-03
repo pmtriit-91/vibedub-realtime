@@ -112,7 +112,7 @@ async def lifespan(app: FastAPI):
                 "ready": True,
                 "message": "Sẵn sàng lồng tiếng realtime (v2 Bám nhân vật & Ngữ cảnh)!",
                 "warmup": info,
-                "voices": state.pipeline.tts.list_voices(),
+                "voices": state.pipeline.tts.list_voices(state.config.tts_engine),
             })
         except Exception as e:
             await state.broadcast_ui({"type": "error", "message": f"Lỗi nạp AI: {e}"})
@@ -157,7 +157,7 @@ async def status():
         "dubbing_active": state.dubbing_active,
         "native_audio_connected": state.audio_client is not None,
         "config": state.config.to_dict(),
-        "voices": state.pipeline.tts.list_voices(),
+        "voices": state.pipeline.tts.list_voices(state.config.tts_engine),
         "voicestudio": voicestudio,
         "ollama_models": ollama_models,
         "emotions": EMOTION_LABELS_VI,
@@ -172,14 +172,15 @@ async def status():
 async def update_config(patch: dict):
     cfg = state.pipeline.apply_config(patch)
     state.save_config()
-    await state.broadcast_ui({"type": "config", "config": cfg.to_dict()})
+    voices = state.pipeline.tts.list_voices(cfg.tts_engine)
+    await state.broadcast_ui({"type": "config", "config": cfg.to_dict(), "voices": voices})
     await state.broadcast_cast()
     if state.audio_client is not None:
         try:
             await state.audio_client.send_text(json.dumps({"type": "config", "config": cfg.to_dict()}))
         except Exception:
             pass
-    return {"ok": True, "config": cfg.to_dict()}
+    return {"ok": True, "config": cfg.to_dict(), "voices": voices}
 
 
 @app.get("/api/cast")
@@ -188,7 +189,7 @@ async def get_cast():
         "ok": True,
         "characters": state.pipeline.speakers.list_characters(),
         "relationships": state.pipeline.translator.relationships.list_relationships(),
-        "voices": state.pipeline.tts.list_voices(),
+        "voices": state.pipeline.tts.list_voices(state.config.tts_engine),
     }
 
 
@@ -198,7 +199,10 @@ async def update_cast_character(body: dict):
     if not speaker_id:
         return JSONResponse({"ok": False, "error": "Thiếu speaker_id"}, status_code=400)
 
-    avail = state.pipeline.tts.list_voice_ids() if state.config.tts_engine.startswith("vieneu") else None
+    prev_char = state.pipeline.speakers.get_character(speaker_id)
+    prev_gender = prev_char.gender if prev_char is not None else None
+
+    avail = state.pipeline.tts.list_voice_ids(state.config.tts_engine)
     updated = state.pipeline.speakers.update_character(
         speaker_id=speaker_id,
         name=body.get("name"),
@@ -213,15 +217,25 @@ async def update_cast_character(body: dict):
     if updated is None:
         return JSONResponse({"ok": False, "error": f"Không tìm thấy nhân vật {speaker_id}"}, status_code=404)
 
-    # Sync relationship pin if user set explicit pronouns
+    # Invalidate auto/gender-inferred pronouns if user flipped character gender
+    if prev_gender is not None and updated.get("gender") != prev_gender:
+        state.pipeline.translator.relationships.clear_auto_for_speaker(speaker_id)
+
+    # Sync relationship pin (or clear pin when user resets to "Tự động")
     p_self = updated.get("pronoun_self") or ""
     p_addr = updated.get("pronoun_addr") or ""
     if p_self and p_addr:
-        state.pipeline.translator.relationships.set_pair(
-            speaker_id, "__any__", p_self, p_addr, locked=True, source="user_pin"
-        )
+        state.pipeline.translator.relationships.apply_user_pin(speaker_id, p_self, p_addr)
+    elif "pronoun_self" in body or "pronoun_addr" in body:
+        state.pipeline.translator.relationships.clear_user_pin(speaker_id)
+
     await state.broadcast_cast()
-    return {"ok": True, "character": updated, "characters": state.pipeline.speakers.list_characters()}
+    return {
+        "ok": True,
+        "character": updated,
+        "characters": state.pipeline.speakers.list_characters(),
+        "relationships": state.pipeline.translator.relationships.list_relationships(),
+    }
 
 
 @app.post("/api/cast/merge")
@@ -325,13 +339,18 @@ async def dub_clip(file: UploadFile = File(...)):
         in_path = tf.name
     try:
         import io
-        proc = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", in_path, "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1"],
-            capture_output=True,
-            check=True,
-            timeout=15.0,
-        )
-        audio, _ = sf.read(io.BytesIO(proc.stdout), dtype="float32")
+
+        def _decode_clip(path: str) -> np.ndarray:
+            proc = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", path, "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1"],
+                capture_output=True,
+                check=True,
+                timeout=15.0,
+            )
+            arr, _ = sf.read(io.BytesIO(proc.stdout), dtype="float32")
+            return np.asarray(arr, dtype=np.float32)
+
+        audio = await asyncio.to_thread(_decode_clip, in_path)
     finally:
         try:
             os.unlink(in_path)
@@ -410,7 +429,7 @@ async def ws_ui(ws: WebSocket):
             "dubbing_active": state.dubbing_active,
             "native_audio_connected": state.audio_client is not None,
             "config": state.config.to_dict(),
-            "voices": state.pipeline.tts.list_voices(),
+            "voices": state.pipeline.tts.list_voices(state.config.tts_engine),
             "cast": state.pipeline.speakers.list_characters(),
             "relationships": state.pipeline.translator.relationships.list_relationships(),
             "history": state.history[-30:],

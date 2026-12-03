@@ -185,7 +185,9 @@ class ExpressiveVietnameseTTS:
     def __init__(self) -> None:
         self._vieneu_turbo = None
         self._vieneu_nano = None
-        self._preset_voices: list[tuple[str, str]] = []
+        self._nano_voices: list[tuple[str, str]] = []
+        self._turbo_voices: list[tuple[str, str]] = []
+        self._active_engine: str = "vieneu_nano"
         self._ready = False
         self._voicestudio_client = httpx.AsyncClient(
             timeout=httpx.Timeout(10.0, connect=1.5),
@@ -212,6 +214,7 @@ class ExpressiveVietnameseTTS:
                 pass
 
     def warmup(self, engine: str = "vieneu_nano") -> float:
+        self._active_engine = engine
         if engine == "vieneu_turbo":
             return self.warmup_vieneu_turbo()
         return self.warmup_vieneu_nano()
@@ -220,9 +223,10 @@ class ExpressiveVietnameseTTS:
         from vieneu import Vieneu
 
         t0 = time.time()
+        self._active_engine = "vieneu_nano"
         if self._vieneu_nano is None:
             self._vieneu_nano = Vieneu(mode="v3nano")
-            self._preset_voices = self._vieneu_nano.list_preset_voices()
+            self._nano_voices = self._vieneu_nano.list_preset_voices()
             _ = self._vieneu_nano.infer("Xin chào.", voice="Anh Khôi", steps=4, sway=-0.5, apply_watermark=False)
         self._ready = True
         return time.time() - t0
@@ -231,9 +235,10 @@ class ExpressiveVietnameseTTS:
         from vieneu import Vieneu
 
         t0 = time.time()
+        self._active_engine = "vieneu_turbo"
         if self._vieneu_turbo is None:
             self._vieneu_turbo = Vieneu(mode="v3turbo", precision="int8", backend="onnx", threads=0)
-            self._preset_voices = self._vieneu_turbo.list_preset_voices()
+            self._turbo_voices = self._vieneu_turbo.list_preset_voices()
             _ = self._vieneu_turbo.infer("Xin chào.", voice="Hải Đăng", apply_watermark=False)
         self._ready = True
         return time.time() - t0
@@ -242,11 +247,35 @@ class ExpressiveVietnameseTTS:
         if self._vieneu_nano is None:
             self.warmup_vieneu_nano()
 
-    def list_voices(self) -> list[dict]:
-        return [{"label": lbl, "id": vid} for lbl, vid in self._preset_voices]
+    def _voices_for_engine(self, engine: Optional[str] = None) -> list[tuple[str, str]]:
+        eng = engine or self._active_engine
+        if eng == "vieneu_nano":
+            if self._nano_voices:
+                return self._nano_voices
+        elif eng == "vieneu_turbo":
+            if self._turbo_voices:
+                return self._turbo_voices
+        elif eng == "edge_tts":
+            return [
+                ("NamMinh Neural (Nam · Edge)", "vi-VN-NamMinhNeural"),
+                ("HoaiMy Neural (Nữ · Edge)", "vi-VN-HoaiMyNeural"),
+            ]
+        # Fallback to curated pool for engines not yet loaded in memory
+        from .speaker_tracker import CAST_VOICE_POOLS
 
-    def list_voice_ids(self) -> list[str]:
-        return [vid for _, vid in self._preset_voices]
+        pool = CAST_VOICE_POOLS.get(eng) or CAST_VOICE_POOLS["vieneu_nano"]
+        out: list[tuple[str, str]] = []
+        for vid in pool["male"]:
+            out.append((f"{vid} (Nam)", vid))
+        for vid in pool["female"]:
+            out.append((f"{vid} (Nữ)", vid))
+        return out
+
+    def list_voices(self, engine: Optional[str] = None) -> list[dict]:
+        return [{"label": lbl, "id": vid} for lbl, vid in self._voices_for_engine(engine)]
+
+    def list_voice_ids(self, engine: Optional[str] = None) -> list[str]:
+        return [vid for _, vid in self._voices_for_engine(engine)]
 
     async def check_voicestudio(self, base_url: str = "http://127.0.0.1:3900") -> dict:
         try:
@@ -264,7 +293,7 @@ class ExpressiveVietnameseTTS:
         return {"connected": False, "url": base_url}
 
     def _select_vieneu_voice(self, voice_mode: str, gender: str, pinned_voice: Optional[str] = None) -> str:
-        valid_ids = {vid for _, vid in (self._vieneu_turbo.list_preset_voices() if self._vieneu_turbo else self._preset_voices)}
+        valid_ids = set(self.list_voice_ids("vieneu_turbo"))
         # 1. Explicit single-voice override in settings
         if voice_mode in valid_ids:
             return voice_mode
@@ -283,7 +312,7 @@ class ExpressiveVietnameseTTS:
         return VIENEU_VOICE_MAP["male_north"] if gender == "male" else VIENEU_VOICE_MAP["female_north"]
 
     def _select_vieneu_nano_voice(self, voice_mode: str, gender: str, pinned_voice: Optional[str] = None) -> str:
-        nano_ids = {vid for _, vid in (self._vieneu_nano.list_preset_voices() if self._vieneu_nano else [])}
+        nano_ids = set(self.list_voice_ids("vieneu_nano"))
         if voice_mode in nano_ids:
             return voice_mode
         if voice_mode == "female_north":
@@ -419,13 +448,22 @@ class ExpressiveVietnameseTTS:
         emotion: str,
         target_speed: float = 1.05,
         pitch_offset_st: float = 0.0,
+        pinned_voice: Optional[str] = None,
     ) -> tuple[np.ndarray, int, str]:
         import edge_tts
 
-        is_male = (voice_mode in ("male_north", "male_south")) or (
-            voice_mode in ("auto_gender", "clone_actor") and gender == "male"
-        )
-        voice = "vi-VN-NamMinhNeural" if is_male else "vi-VN-HoaiMyNeural"
+        valid_edge = {"vi-VN-NamMinhNeural", "vi-VN-HoaiMyNeural"}
+        if voice_mode in valid_edge:
+            voice = voice_mode
+        elif voice_mode in ("male_north", "male_south"):
+            voice = "vi-VN-NamMinhNeural"
+        elif voice_mode in ("female_north", "female_south"):
+            voice = "vi-VN-HoaiMyNeural"
+        elif pinned_voice in valid_edge:
+            voice = pinned_voice
+        else:
+            voice = "vi-VN-NamMinhNeural" if gender == "male" else "vi-VN-HoaiMyNeural"
+        is_male = (voice == "vi-VN-NamMinhNeural")
         emo_map = {
             "angry":     (10,  4 if not is_male else -4, "+16%"),
             "excited":   (9,   6, "+10%"),
@@ -451,15 +489,20 @@ class ExpressiveVietnameseTTS:
         if not mp3_chunks:
             raise RuntimeError("Edge-TTS returned empty audio")
         mp3_bytes = b"".join(mp3_chunks)
-        proc = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-ar", "48000", "-ac", "1", "-f", "wav", "pipe:1"],
-            input=mp3_bytes,
-            capture_output=True,
-            check=True,
-            timeout=5.0,
-        )
-        audio, sr = sf.read(io.BytesIO(proc.stdout), dtype="float32")
-        return np.asarray(audio, dtype=np.float32), int(sr), voice
+
+        def _decode_mp3(data: bytes) -> tuple[np.ndarray, int]:
+            proc = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-ar", "48000", "-ac", "1", "-f", "wav", "pipe:1"],
+                input=data,
+                capture_output=True,
+                check=True,
+                timeout=5.0,
+            )
+            arr, sr_out = sf.read(io.BytesIO(proc.stdout), dtype="float32")
+            return np.asarray(arr, dtype=np.float32), int(sr_out)
+
+        audio, sr = await asyncio.to_thread(_decode_mp3, mp3_bytes)
+        return audio, sr, voice
 
     async def synthesize(
         self,
@@ -490,7 +533,7 @@ class ExpressiveVietnameseTTS:
                 )
             elif engine == "edge_tts":
                 raw_audio, sr, voice_used = await self._synthesize_edge_tts(
-                    vi_text, voice_mode, gender, emotion, target_speed, pitch_offset_st
+                    vi_text, voice_mode, gender, emotion, target_speed, pitch_offset_st, pinned_voice=pinned_voice
                 )
             elif engine == "vieneu_nano":
                 async with self._lock:

@@ -143,7 +143,8 @@ class RealtimeDubPipeline:
             max_speakers=self.config.max_speakers,
         )
         if self.config.tts_engine != prev_engine:
-            avail = self.tts.list_voice_ids() if self.config.tts_engine.startswith("vieneu") else None
+            self.tts._active_engine = self.config.tts_engine
+            avail = self.tts.list_voice_ids(self.config.tts_engine)
             self.speakers.reconcile_voices_for_engine(self.config.tts_engine, avail)
         return self.config
 
@@ -263,18 +264,13 @@ class RealtimeDubPipeline:
             sync *= 1.06
         return float(np.clip(base * sync, 0.90, 1.40))
 
-    def _profile_and_identify_sync(self, audio: np.ndarray) -> tuple[AcousticProfile, Optional[SpeakerMatch]]:
+    def _profile_and_embed_sync(self, audio: np.ndarray) -> tuple[AcousticProfile, Optional[np.ndarray]]:
+        """Read-only CPU feature extraction run concurrently with Metal GPU ASR (zero state mutation)."""
         acoustic = analyze_utterance(audio, 16000)
         if not self.config.speaker_tracking:
             return acoustic, None
-        avail = self.tts.list_voice_ids() if self.config.tts_engine.startswith("vieneu") else None
-        match = self.speakers.identify(
-            audio,
-            acoustic,
-            tts_engine=self.config.tts_engine,
-            available_voices=avail,
-        )
-        return acoustic, match
+        emb = self.speakers.extract_embedding(audio, acoustic)
+        return acoustic, emb
 
     async def _run_stage1(self, chunk: UtteranceChunk, backlog: int) -> Optional[_Stage1Item]:
         t_start = time.time()
@@ -297,14 +293,26 @@ class RealtimeDubPipeline:
                     self.config.whisper_model,
                 )
 
-        # Run GPU ASR concurrently with CPU Acoustic Analysis + Neural Speaker Embedding!
-        (acoustic, spk_match), asr_res = await asyncio.gather(
-            asyncio.to_thread(self._profile_and_identify_sync, audio),
+        # Run GPU ASR concurrently with read-only CPU Acoustic Analysis + Neural Speaker Embedding!
+        (acoustic, emb), asr_res = await asyncio.gather(
+            asyncio.to_thread(self._profile_and_embed_sync, audio),
             _do_asr(),
         )
 
+        # Gate BEFORE mutating SpeakerTracker: music/noise/hallucinations must NEVER enroll ghost characters
+        # or pollute real character voiceprints / addressee turn history!
         if not asr_res.text or asr_res.is_hallucination:
             return None
+
+        spk_match: Optional[SpeakerMatch] = None
+        if self.config.speaker_tracking and emb is not None:
+            avail = self.tts.list_voice_ids(self.config.tts_engine)
+            spk_match = self.speakers.match_or_enroll(
+                emb=emb,
+                acoustic=acoustic,
+                tts_engine=self.config.tts_engine,
+                available_voices=avail,
+            )
 
         self._last_src_prompt = asr_res.text
         self._last_src_lang = asr_res.language

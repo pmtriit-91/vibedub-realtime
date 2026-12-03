@@ -31,6 +31,7 @@
   let wsUI = null;
   let browserAudioQueue = [];
   let browserPlaying = false;
+  let castRenderPending = false;
 
   const isNativeApp = () => !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.vibedub);
 
@@ -77,6 +78,9 @@
       const resp = await api("/api/config", "POST", patch);
       if (resp && resp.config) {
         syncUIWithConfig(resp.config);
+      }
+      if (resp && resp.voices) {
+        renderVoiceOptions(resp.voices);
       }
     } catch (e) {
       console.error("patchConfig error", e);
@@ -135,17 +139,19 @@
     renderCastPanel();
   }
 
-  function renderCastPanel() {
+  function renderCastPanel(force = false) {
     const strip = $("castStrip");
     const countEl = $("castCount");
     const chars = state.cast || [];
     countEl.textContent = `${chars.length} nhân vật`;
 
-    // Avoid destroying an actively focused rename input
+    // Never destroy an actively focused rename input OR open <select> dropdown inside the Cast strip!
     const activeEl = document.activeElement;
-    if (activeEl && activeEl.classList && activeEl.classList.contains("cast-name-input")) {
+    if (!force && activeEl && strip.contains(activeEl) && (activeEl.tagName === "INPUT" || activeEl.tagName === "SELECT")) {
+      castRenderPending = true;
       return;
     }
+    castRenderPending = false;
 
     strip.innerHTML = "";
     if (chars.length === 0) {
@@ -174,6 +180,11 @@
       nameInput.className = "cast-name-input";
       nameInput.value = ch.name || ch.speaker_id;
       nameInput.title = "Bấm để đổi tên nhân vật";
+      nameInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          nameInput.blur();
+        }
+      });
       nameInput.addEventListener("change", () => {
         const nextName = nameInput.value.trim();
         if (nextName) {
@@ -225,7 +236,9 @@
       }
       voiceSel.value = ch.voice_id || "";
       voiceSel.addEventListener("change", () => {
-        api("/api/cast/update", "POST", { speaker_id: ch.speaker_id, voice_id: voiceSel.value });
+        const nextVoice = voiceSel.value;
+        voiceSel.blur();
+        api("/api/cast/update", "POST", { speaker_id: ch.speaker_id, voice_id: nextVoice });
       });
 
       const previewBtn = document.createElement("button");
@@ -282,6 +295,7 @@
       proSel.value = PRONOUN_OPTIONS.some((p) => p.val === curProVal) ? curProVal : "";
       proSel.addEventListener("change", () => {
         const v = proSel.value;
+        proSel.blur();
         const [pSelf, pAddr] = v ? v.split("|") : ["", ""];
         api("/api/cast/update", "POST", {
           speaker_id: ch.speaker_id,
@@ -309,10 +323,12 @@
           mergeSel.appendChild(opt);
         }
         mergeSel.addEventListener("change", () => {
-          if (mergeSel.value) {
+          const targetId = mergeSel.value;
+          if (targetId) {
+            mergeSel.blur();
             api("/api/cast/merge", "POST", {
               source_id: ch.speaker_id,
-              target_id: mergeSel.value,
+              target_id: targetId,
             });
           }
         });
@@ -540,6 +556,7 @@
         renderStartButton();
       } else if (msg.type === "config") {
         syncUIWithConfig(msg.config);
+        if (msg.voices) renderVoiceOptions(msg.voices);
       } else if (msg.type === "cast") {
         state.cast = msg.characters || [];
         state.relationships = msg.relationships || [];
@@ -813,6 +830,15 @@
       $("statusMessage").textContent = `Lỗi thử file: ${err}`;
     }
     e.target.value = "";
+  });
+
+  // Flush deferred Cast panel re-renders once user finishes interacting with inputs/selects
+  $("castStrip").addEventListener("focusout", () => {
+    setTimeout(() => {
+      if (castRenderPending) {
+        renderCastPanel(false);
+      }
+    }, 30);
   });
 
   // Boot

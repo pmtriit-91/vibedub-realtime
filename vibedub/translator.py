@@ -147,12 +147,46 @@ class RelationshipTracker:
         self._pairs[(speaker_id, addressee_id)] = pair
         if addressee_id != "__any__":
             r_self, r_addr = _reciprocal_of(self_p, addr_p)
+            rev_source = "user_pin_reciprocal" if source == "user_pin" else source
             existing_rev = self._pairs.get((addressee_id, speaker_id))
             if existing_rev is None or not existing_rev.locked or locked:
                 self._pairs[(addressee_id, speaker_id)] = PronounPair(
-                    self_p=r_self, addr_p=r_addr, locked=locked, source=source
+                    self_p=r_self, addr_p=r_addr, locked=locked, source=rev_source
                 )
         return pair
+
+    def apply_user_pin(self, speaker_id: str, self_p: str, addr_p: str) -> None:
+        """Apply a user pronoun pin to `__any__` AND all existing concrete pairs + reciprocals."""
+        self.set_pair(speaker_id, "__any__", self_p, addr_p, locked=True, source="user_pin")
+        partners = {
+            b for (a, b) in list(self._pairs.keys()) if a == speaker_id and b != "__any__"
+        } | {
+            a for (a, b) in list(self._pairs.keys()) if b == speaker_id and a != "__any__"
+        }
+        for other_id in partners:
+            self.set_pair(speaker_id, other_id, self_p, addr_p, locked=True, source="user_pin")
+
+    def clear_user_pin(self, speaker_id: str) -> None:
+        """Remove all user-pinned pronouns originating from `speaker_id` (and their reciprocals)."""
+        to_remove = [
+            (a, b)
+            for (a, b), pair in self._pairs.items()
+            if (a == speaker_id and pair.source == "user_pin")
+            or (b == speaker_id and pair.source == "user_pin_reciprocal")
+        ]
+        for k in to_remove:
+            self._pairs.pop(k, None)
+
+    def clear_auto_for_speaker(self, speaker_id: str) -> None:
+        """Invalidate auto/gender-inferred pairs involving `speaker_id` (e.g. after user flips gender)."""
+        to_remove = [
+            (a, b)
+            for (a, b), pair in self._pairs.items()
+            if (a == speaker_id or b == speaker_id)
+            and pair.source not in ("user_pin", "user_pin_reciprocal")
+        ]
+        for k in to_remove:
+            self._pairs.pop(k, None)
 
     def list_relationships(self) -> list[dict]:
         out: list[dict] = []
@@ -232,7 +266,12 @@ class RelationshipTracker:
         if manual_self and manual_addr:
             return self.set_pair(speaker_id, target_id, manual_self, manual_addr, locked=True, source="user_pin")
 
-        # 2. Explicit global genre/pronoun preset (gender-aware for Anh <-> Em!)
+        # If caller explicitly has no manual pin, drop any stale outgoing `user_pin` for this speaker
+        existing_cur = self._pairs.get(key)
+        if existing_cur is not None and existing_cur.source == "user_pin":
+            self.clear_user_pin(speaker_id)
+
+        # 2. Explicit global genre/pronoun preset (gender-aware for Anh <-> Em / Chị <-> Em!)
         if pronoun_style == "casual_anh_em":
             # Smart direction: Male -> Female is Anh/Em, Female -> Male is Em/Anh!
             if speaker_gender == "male" and addressee_gender != "male":
@@ -242,7 +281,11 @@ class RelationshipTracker:
             # If already established between same-gender pair (e.g. one is anh/chị, one is em), keep it!
             existing = self._pairs.get(key)
             if existing and existing.source in ("kinship_cue", "preset"):
-                return existing
+                # Guard against a female speaker ever having "anh" as self pronoun
+                if not (speaker_gender == "female" and existing.self_p == "anh"):
+                    return existing
+            if speaker_gender == "female" and addressee_gender == "female":
+                return self.set_pair(speaker_id, target_id, "chị", "em", locked=False, source="preset")
             if speaker_gender == "male":
                 return self.set_pair(speaker_id, target_id, "anh", "em", locked=False, source="preset")
             return self.set_pair(speaker_id, target_id, "em", "anh", locked=False, source="preset")
@@ -280,15 +323,18 @@ class RelationshipTracker:
         # Check if speaker already has a locked relationship with "__any__" (solo/early turn before addressee appeared)
         any_pair = self._pairs.get((speaker_id, "__any__"))
         if any_pair is not None and addressee_id is not None:
-            # Promote solo pair to concrete (speaker_id, addressee_id) pair
-            return self.set_pair(
-                speaker_id,
-                target_id,
-                any_pair.self_p,
-                any_pair.addr_p,
-                locked=any_pair.locked,
-                source=any_pair.source,
-            )
+            # Promote solo pair to concrete (speaker_id, addressee_id) pair unless it would force female="anh"
+            if not (speaker_gender == "female" and any_pair.self_p == "anh") and not (
+                addressee_gender == "female" and any_pair.addr_p == "anh"
+            ):
+                return self.set_pair(
+                    speaker_id,
+                    target_id,
+                    any_pair.self_p,
+                    any_pair.addr_p,
+                    locked=any_pair.locked,
+                    source=any_pair.source,
+                )
 
         # 5. Smart sticky default based on genders (for movie/anime dialogue, M<->F defaults to Anh<->Em!)
         if speaker_gender == "male" and addressee_gender == "female":
@@ -298,11 +344,13 @@ class RelationshipTracker:
 
         # Same-gender or solo first utterance: stick consistently to one natural pair
         if source_lang == "ja":
+            if speaker_gender == "female" and addressee_gender == "female":
+                return self.set_pair(speaker_id, target_id, "mình", "cậu", locked=False, source="auto")
             if speaker_gender == "male":
                 return self.set_pair(speaker_id, target_id, "anh", "em", locked=False, source="auto")
             return self.set_pair(speaker_id, target_id, "em", "anh", locked=False, source="auto")
 
-        return self.set_pair(speaker_id, target_id, "tôi", "cậu" if source_lang == "ja" else "bạn", locked=False, source="auto")
+        return self.set_pair(speaker_id, target_id, "tôi", "bạn", locked=False, source="auto")
 
 
 # Multilingual lexical emotion cues (EN / ZH / JA / RU / VI)
@@ -454,34 +502,36 @@ def _apply_japanese_film_fixes(source_text: str, vi_text: str, pair: PronounPair
     # 1. Exact/high-frequency Japanese idiom mistranslations by Google Translate
     ja_post_fixes: list[tuple[str, str, str]] = [
         # (source_ja_pattern, bad_vi_pattern, natural_vi_replacement)
-        (r"ふざけるな|ふざけんな", r"Đừng đùa giỡn với chính mình|Đừng ngu ngốc nữa|Đừng đùa với tôi", "Đừng có đùa nữa"),
-        (r"お疲れ様|おつかれさま", r"Cảm ơn bạn đã làm việc chăm chỉ|Cảm ơn vì sự chăm chỉ của bạn|Cảm ơn sự vất vả của bạn", f"{AP} vất vả rồi"),
-        (r"嘘だろ|嘘でしょ|うそだろ|うそでしょ", r"Đó là một lời nói dối|Nói dối phải không|Bạn đang nói dối", "Đùa chắc"),
-        (r"仕方ない|しょうがない", r"Không có cách nào khác|Không thể giúp được", "Hết cách rồi"),
-        (r"ただいま", r"Tôi đã trở lại|Tôi đã về nhà rồi", f"{SP} về rồi đây"),
-        (r"おかえり", r"Chào mừng trở lại|Chào mừng về nhà", f"Mừng {ap} về nhà"),
-        (r"行ってきます|いってきます", r"Tôi đi đây|Tôi sẽ đi", f"{SP} đi đây"),
-        (r"行ってらっしゃい|いってらっしゃい", r"Chúc bạn một ngày tốt lành|Hãy đi đi", f"{AP} đi cẩn thận nhé"),
-        (r"まさか", r"Bằng cách nào đó|Không có cách nào", "Không thể nào"),
-        (r"大丈夫か|大丈夫\?|大丈夫？", r"Bạn có ổn không|Bạn ổn chứ|Có ổn không", f"{AP} có sao không"),
-        (r"怖がらないで", r"Đừng sợ hãi", "Đừng sợ"),
+        (r"ふざけるな|ふざけんな", r"Đừng đùa giỡn với chính mình|Đừng ngu ngốc nữa|Đừng đùa với tôi", "đừng có đùa nữa"),
+        (r"お疲れ様|おつかれさま", r"Cảm ơn bạn đã làm việc chăm chỉ|Cảm ơn vì sự chăm chỉ của bạn|Cảm ơn sự vất vả của bạn", f"{ap} vất vả rồi"),
+        (r"嘘だろ|嘘でしょ|うそだろ|うそでしょ", r"Đó không phải là một lời nói dối sao|Đó là một lời nói dối|Nói dối phải không|Bạn đang nói dối", "đùa chắc"),
+        (r"仕方ない|しょうがない", r"Không có cách nào khác|Không thể giúp được", "hết cách rồi"),
+        (r"ただいま", r"Tôi đã trở lại|Tôi đã về nhà rồi", f"{sp} về rồi đây"),
+        (r"おかえり", r"Chào mừng trở lại|Chào mừng về nhà", f"mừng {ap} về nhà"),
+        (r"行ってきます|いってきます", r"Tôi đi đây|Tôi sẽ đi", f"{sp} đi đây"),
+        (r"行ってらっしゃい|いってらっしゃい", r"Chúc bạn một ngày tốt lành|Hãy đi đi", f"{ap} đi cẩn thận nhé"),
+        (r"まさか", r"Bằng cách nào đó|Không có cách nào", "không thể nào"),
+        (r"全然大丈夫", r"nó hoàn toàn ổn|hoàn toàn ổn", "không sao đâu"),
+        (r"大丈夫か|大丈夫\?|大丈夫？", r"Bạn có ổn không|Bạn ổn chứ|Có ổn không", f"{ap} có sao không"),
+        (r"怖がらないで", r"Đừng sợ hãi", "đừng sợ"),
         (r"怖かった", r"hơi sợ hãi|đã rất sợ hãi", "hơi sợ"),
         (r"そばにいる", r"sẽ ở bên cạnh bạn|ở bên cạnh bạn|ở ngay bên cạnh bạn", f"ở ngay bên {ap}"),
         (r"ずっと好きだった|好きだった", r"đã yêu bạn từ lâu rồi|luôn thích bạn|đã thích bạn từ lâu", f"thích {ap} từ lâu rồi"),
-        (r"何やってんだよ|何やってるの|何してるの", r"Bạn đang làm gì thế|Bạn đang làm gì vậy", f"{AP} đang làm gì thế"),
-        (r"ちょっと待って", r"Đợi một chút|Chờ một chút", "Đợi chút đã"),
-        (r"待って", r"Chờ đợi", "Đợi đã"),
-        (r"もう遅いから", r"Giờ cũng đã muộn rồi|Bây giờ đã muộn rồi", "Muộn rồi"),
+        (r"待たせた", r"phải chờ đợi", "đợi lâu"),
+        (r"何やってんだよ|何やってるの|何してるの", r"Bạn đang làm gì thế|Bạn đang làm gì vậy", f"{ap} đang làm gì thế"),
+        (r"ちょっと待って", r"Đợi một chút|Chờ một chút", "đợi chút đã"),
+        (r"待って", r"Chờ đợi", "đợi đã"),
+        (r"もう遅いから", r"Giờ cũng đã muộn rồi|Bây giờ đã muộn rồi", "muộn rồi"),
         (r"早く帰ろう|帰ろう", r"chúng ta hãy về nhà sớm nhé|hãy về nhà sớm nhé|chúng ta hãy về nhà", "mình về sớm thôi"),
         (r"一緒に行こう|一緒に行く", r"cũng sẽ đi với bạn|sẽ đi với bạn|hãy đi cùng nhau|cùng đi nhé", f"cũng đi cùng {ap}"),
         (r"わざとじゃなかった", r"không cố ý làm vậy|không cố ý", "không cố ý đâu"),
-        (r"気をつけて", r"Hãy cẩn thận", f"{AP} cẩn thận nhé"),
-        (r"うるさい|うるせえ", r"Ồn ào quá|Thật ồn ào", "Ồn quá đi"),
-        (r"出て行け|出ていけ", r"Hãy ra khỏi đây ngay|Ra khỏi đây ngay lập tức", "Cút khỏi đây ngay"),
+        (r"気をつけて", r"Hãy cẩn thận", f"{ap} cẩn thận nhé"),
+        (r"うるさい|うるせえ", r"Ồn ào quá|Thật ồn ào", "ồn quá đi"),
+        (r"出て行け|出ていけ", r"Hãy ra khỏi đây ngay|Ra khỏi đây ngay lập tức|Ra khỏi đây ngay", "cút khỏi đây ngay"),
     ]
     for ja_pat, vi_pat, rep in ja_post_fixes:
         if re.search(ja_pat, source_text):
-            t = re.sub(vi_pat, rep, t, flags=re.IGNORECASE)
+            t = re.sub(vi_pat, lambda m, r=rep: _match_case(m.group(0), r), t, flags=re.IGNORECASE)
 
     # 2. Clean literal Japanese kinship vocatives ("anh trai" -> "anh", "chị gái" -> "chị")
     if re.search(r"お兄ちゃん|お兄さん|兄さん|兄貴|にいちゃん", source_text):
@@ -517,23 +567,35 @@ _ADDR_PRONOUN_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-# Also normalize mis-flipped anh/em when Google Translate guessed the OPPOSITE direction for a locked pair!
-# Only triggered when pair is explicitly ("anh", "em") or ("em", "anh") or ("chị", "em") or ("em", "chị")
-_EXPLICIT_SELF_PHRASES = [
-    (r"\b(tôi|mình|tớ)\s+(sẽ|đã|đang|không|chỉ|muốn|cần|biết|hiểu|nghĩ|thấy|hơi|rất|cũng|xin lỗi|yêu|thích|nhớ|sợ)\b", "self"),
-]
+# Narrow, high-precision 1st-person declaration cues where Google Translate hardcodes Male/Female `anh`/`em`
+# (never matches questions or valid 2nd-person clauses like "Anh đã giúp em" / "Em đang làm gì thế?")
+_ANH_SELF_DECL_RE = re.compile(
+    r"(?:\b(?:có|như)\s+anh\s+(?:ở\s+đây|đây)\b|"
+    r"(?<!có\s)\banh\s+(?:yêu|thích|nhớ|xin\s+lỗi|sẽ\s+bảo\s+vệ|hứa\s+với|muốn\s+bảo\s+vệ)\b)",
+    flags=re.IGNORECASE,
+)
+_EM_SELF_DECL_RE = re.compile(
+    r"(?:\b(?:có|như)\s+em\s+(?:ở\s+đây|đây)\b|"
+    r"(?<!có\s)\bem\s+(?:yêu|thích|nhớ|xin\s+lỗi|sẽ\s+bảo\s+vệ|hứa\s+với|muốn\s+bảo\s+vệ)\b)",
+    flags=re.IGNORECASE,
+)
 
 
-def _enforce_consistent_pronouns(vi_text: str, pair: PronounPair) -> str:
+def _enforce_consistent_pronouns(
+    vi_text: str,
+    pair: PronounPair,
+    speaker_gender: Optional[str] = None,
+) -> str:
     """
     Enforce consistent Vietnamese pronouns `(pair.self_p, pair.addr_p)` throughout the translated line,
-    strictly protecting compound nouns (bạn bè, bạn thân, một mình, tự mình, chúng tôi, chúng ta, anh ấy...).
+    strictly protecting compound nouns (bạn bè, bạn thân, bạn của tôi, một mình, tự mình, chúng tôi,
+    anh ấy, anh trai, trẻ em...) and fixing Google Translate's inverted/mismatched `anh`/`em` guesses.
     """
     t = vi_text
     sp = pair.self_p
     ap = pair.addr_p
 
-    # Protect fixed Vietnamese idioms containing "bạn" / "mình" / "tôi" / "ta" via temporary placeholders
+    # Protect fixed Vietnamese idioms & 3rd-person compounds via temporary placeholders
     protected_patterns = [
         r"\bchúng\s+tôi\b",
         r"\bchúng\s+ta\b",
@@ -546,11 +608,14 @@ def _enforce_consistent_pronouns(vi_text: str, pair: PronounPair) -> str:
         r"\bcủa\s+riêng\s+mình\b",
         r"\bhết\s+sức\s+mình\b",
         r"\bmình\s+mẩy\b",
-        r"\bcác\s+bạn\b",
+        r"\bcác\s+(?:bạn|anh|chị|em)\b",
         r"\bngười\s+bạn\b",
-        r"\bbạn\s+(?:bè|thân|học|đời|trai|gái|đồng\s+hành|tốt|cũ|mới|cùng\s+lớp)\b",
+        r"\bbạn\s+(?:bè|thân|học|đời|trai|gái|đồng\s+hành|tốt|cũ|mới|cùng\s+lớp|cùng\s+phòng)\b",
         r"\b(?:kết|làm|tình)\s+bạn\b",
+        # Protect noun "bạn" (= friend) in "bạn của tôi" / "bạn tôi" while still allowing "tôi" -> sp!
+        r"\bbạn(?=\s+(?:của\s+)?(?:tôi|mình|tớ|anh|em|chị|tao|cậu|họ|chúng))",
         r"\b(?:cậu|anh|chị|em|cô|ông|bà)\s+(?:ấy|ta|này|kia|đó)\b",
+        r"\b(?:anh\s+trai|anh\s+em|anh\s+chị|chị\s+gái|chị\s+em|em\s+trai|em\s+gái|trẻ\s+em|đàn\s+anh|đàn\s+em|ông\s+anh|cô\s+em|anh\s+hùng|nước\s+anh|tiếng\s+anh)\b",
         r"\btôi\s+luyện\b",
     ]
     placeholders: dict[str, str] = {}
@@ -565,6 +630,37 @@ def _enforce_consistent_pronouns(vi_text: str, pair: PronounPair) -> str:
 
     # Also protect "mình" when used as inclusive "we" in "mình về thôi" / "mình đi thôi"
     t = re.sub(r"\bmình\s+(về|đi|ăn|chạy|trốn)\s+(?:sớm\s+)?(?:thôi|nhé|nha|đi)\b", _stash, t, flags=re.IGNORECASE)
+
+    # Align Google Translate's guessed `anh`/`em` when reversed or overriding an explicit preset/pin
+    is_question = "?" in t
+    has_anh = bool(re.search(r"\banh\b", t, flags=re.IGNORECASE))
+    has_em = bool(re.search(r"\bem\b", t, flags=re.IGNORECASE))
+
+    if not is_question:
+        if (sp, ap) == ("em", "anh") and has_anh and _ANH_SELF_DECL_RE.search(t) and not _EM_SELF_DECL_RE.search(t):
+            # Female (Em -> Anh), but translator hardcoded Male declaration "Anh yêu em" / "có anh ở đây... em"
+            t = re.sub(r"\banh\b", lambda m: "__SW_A_U__" if m.group(0)[0].isupper() else "__SW_A_L__", t, flags=re.IGNORECASE)
+            t = re.sub(r"\bem\b", lambda m: _match_case(m.group(0), "anh"), t, flags=re.IGNORECASE)
+            t = t.replace("__SW_A_U__", "Em").replace("__SW_A_L__", "em")
+        elif (sp, ap) == ("anh", "em") and has_em and _EM_SELF_DECL_RE.search(t) and not _ANH_SELF_DECL_RE.search(t):
+            # Male (Anh -> Em), but translator hardcoded Female declaration "Em xin lỗi anh" / "Em yêu anh"
+            t = re.sub(r"\bem\b", lambda m: "__SW_E_U__" if m.group(0)[0].isupper() else "__SW_E_L__", t, flags=re.IGNORECASE)
+            t = re.sub(r"\banh\b", lambda m: _match_case(m.group(0), "em"), t, flags=re.IGNORECASE)
+            t = t.replace("__SW_E_U__", "Anh").replace("__SW_E_L__", "anh")
+        elif (
+            (pair.source in ("user_pin", "preset") or (speaker_gender == "female" and sp != "anh"))
+            and sp not in ("anh", "em")
+            and ap not in ("anh", "em")
+        ):
+            # Explicit preset/pin (e.g. Tao->Mày, Mình->Cậu) OR female speaker wrongly given male "anh" by MT
+            if has_anh and _ANH_SELF_DECL_RE.search(t) and not _EM_SELF_DECL_RE.search(t):
+                t = re.sub(r"\banh\b", lambda m: _match_case(m.group(0), sp), t, flags=re.IGNORECASE)
+                if has_em:
+                    t = re.sub(r"\bem\b", lambda m: _match_case(m.group(0), ap), t, flags=re.IGNORECASE)
+            elif pair.source in ("user_pin", "preset") and has_em and _EM_SELF_DECL_RE.search(t) and not _ANH_SELF_DECL_RE.search(t):
+                t = re.sub(r"\bem\b", lambda m: _match_case(m.group(0), sp), t, flags=re.IGNORECASE)
+                if has_anh:
+                    t = re.sub(r"\banh\b", lambda m: _match_case(m.group(0), ap), t, flags=re.IGNORECASE)
 
     # Replace 1st-person pronouns -> pair.self_p
     t = _SELF_PRONOUN_RE.sub(lambda m: _match_case(m.group(0), sp), t)
@@ -590,6 +686,7 @@ def _naturalize_vietnamese_dialogue(
     source_text: str = "",
     source_lang: str = "auto",
     pair: Optional[PronounPair] = None,
+    speaker_gender: Optional[str] = None,
 ) -> str:
     """Polish raw translation into concise, natural spoken Vietnamese film dialogue with consistent pronouns."""
     t = vi_text.strip()
@@ -621,7 +718,7 @@ def _naturalize_vietnamese_dialogue(
         t = re.sub(pat, lambda m, r=rep: _match_case(m.group(0), r), t, flags=re.IGNORECASE)
 
     if pair is not None:
-        t = _enforce_consistent_pronouns(t, pair)
+        t = _enforce_consistent_pronouns(t, pair, speaker_gender=speaker_gender)
 
     # Clean accidental duplicate adverbs/particles (e.g. "cũng cũng" -> "cũng")
     t = re.sub(r"\b(cũng|rất|đã|sẽ|đang|hãy)\s+\1\b", r"\1", t, flags=re.IGNORECASE)
@@ -806,7 +903,7 @@ class FilmTranslator:
             vi_text = await self._translate_gtrans(clean_src, source_lang)
 
         vi_text = _naturalize_vietnamese_dialogue(
-            vi_text, source_text=clean_src, source_lang=source_lang, pair=pair
+            vi_text, source_text=clean_src, source_lang=source_lang, pair=pair, speaker_gender=eff_gender
         )
         emotion, inline_cue = _detect_emotion_and_cue(clean_src, vi_text, acoustic, llm_emo)
 

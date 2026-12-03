@@ -33,8 +33,8 @@ class StreamingVADSegmenter:
     Torch-free real-time movie-aware speech segmenter using Silero VAD v5 directly on ONNX Runtime.
     v2 Low-Latency Adaptive Engine:
     - Zero PyTorch RAM overhead, <0.3ms per 32ms frame.
-    - Adaptive end-of-speech pause: snappy 240ms default, tightening to ~160ms on longer utterances (>=1.8s)
-      to flush immediately at the first natural breath or clause break.
+    - Adaptive end-of-speech pause: snappy 280ms balanced default (220ms ultra_fast), tightening by 2 frames (~224ms)
+      on longer utterances (>=2.8s) to flush cleanly at the next natural pause without mid-clause chops.
     - Clean low-energy valley splitting for rapid monologues.
     """
 
