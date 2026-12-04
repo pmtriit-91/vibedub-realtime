@@ -131,28 +131,30 @@ def _compress_internal_pauses(audio: np.ndarray, sr: int, max_pause_s: float = 0
 
 
 def _ola_time_compress(audio: np.ndarray, sr: int, rate: float) -> np.ndarray:
-    """Fast (<1.5ms) pitch-preserving Synchronized Overlap-Add (WSOLA) speedup for tight lip/turn sync."""
+    """Fast (<1.5ms) pitch-preserving Synchronized Overlap-Add (WSOLA) speedup with exact COLA unity gain."""
     rate = float(np.clip(rate, 1.0, 1.25))
     if rate <= 1.02 or len(audio) < int(sr * 0.35):
         return audio
 
-    win_len = int(sr * 0.030)  # 30ms Hann window (~4-6 glottal cycles)
+    win_len = int(sr * 0.030)  # 30ms periodic Hann window (~4-6 glottal cycles)
     if win_len % 2 == 1:
         win_len += 1
-    ha_s = win_len // 2        # 15ms synthesis hop
+    ha_s = win_len // 2        # 15ms synthesis hop (exact 50% COLA: win[:ha_s] + win[ha_s:] == 1.0)
     ha_a = int(round(ha_s * rate))
     search = max(int(sr * 0.008), 8)  # ±8ms phase-alignment search prevents metallic comb filtering
 
-    win = np.hanning(win_len).astype(np.float32)
-    est_out_len = int(len(audio) / rate) + win_len * 2
+    # Periodic Hann guarantees win[n] + win[n + ha_s] == 1.0 identically (zero amplitude tremolo)
+    win = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(win_len, dtype=np.float32) / win_len)).astype(np.float32)
+    est_out_len = int(len(audio) / rate) + win_len * 3
     out = np.zeros(est_out_len, dtype=np.float32)
     norm = np.zeros(est_out_len, dtype=np.float32)
 
     in_pos = 0
     out_pos = 0
     n_in = len(audio)
+    last_actual_in = 0
 
-    while in_pos + win_len + search < n_in and out_pos + win_len < est_out_len:
+    while in_pos + win_len <= n_in and out_pos + win_len < est_out_len:
         best_off = 0
         if out_pos > 0:
             # Align pitch period with already-rendered overlap tail
@@ -162,10 +164,8 @@ def _ola_time_compress(audio: np.ndarray, sr: int, rate: float) -> np.ndarray:
                 lo = max(0, in_pos - search)
                 hi = min(n_in - win_len, in_pos + search)
                 if hi > lo:
-                    # Coarse 4-sample stride correlation (~0.3ms resolution)
-                    offsets = range(lo, hi + 1, 4)
                     best_corr = -1e9
-                    for cand in offsets:
+                    for cand in range(lo, hi + 1, 4):
                         seg = audio[cand : cand + ha_s]
                         c = float(np.dot(target_tail, seg))
                         if c > best_corr:
@@ -173,18 +173,38 @@ def _ola_time_compress(audio: np.ndarray, sr: int, rate: float) -> np.ndarray:
                             best_off = cand - in_pos
 
         actual_in = max(0, min(n_in - win_len, in_pos + best_off))
-        frame = audio[actual_in : actual_in + win_len] * win
-        out[out_pos : out_pos + win_len] += frame
-        norm[out_pos : out_pos + win_len] += win * win
+        last_actual_in = actual_in
+        if out_pos == 0:
+            w = win.copy()
+            w[:ha_s] = 1.0
+        else:
+            w = win
+        out[out_pos : out_pos + win_len] += audio[actual_in : actual_in + win_len] * w
+        norm[out_pos : out_pos + win_len] += w
 
         in_pos = actual_in + ha_a
         out_pos += ha_s
 
-    valid_len = out_pos + ha_s
+    if out_pos == 0:
+        return audio
+
+    # Seamless COLA completion + unconsumed tail append so final consonants/tones are never clipped
+    rem = audio[last_actual_in + ha_s :]
+    if len(rem) >= ha_s and out_pos + ha_s <= est_out_len:
+        tail_fit = min(len(rem), est_out_len - out_pos)
+        out[out_pos : out_pos + ha_s] += rem[:ha_s] * win[:ha_s]
+        norm[out_pos : out_pos + ha_s] += win[:ha_s]
+        if tail_fit > ha_s:
+            out[out_pos + ha_s : out_pos + tail_fit] = rem[ha_s:tail_fit]
+            norm[out_pos + ha_s : out_pos + tail_fit] = 1.0
+        valid_len = out_pos + tail_fit
+    else:
+        valid_len = out_pos + ha_s
+
     if valid_len <= win_len:
         return audio
     out = out[:valid_len]
-    norm = np.maximum(norm[:valid_len], 1e-4)
+    norm = np.maximum(norm[:valid_len], 0.25)
     return (out / norm).astype(np.float32)
 
 

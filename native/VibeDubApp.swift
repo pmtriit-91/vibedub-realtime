@@ -945,9 +945,9 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
             let waiting = dubQueue.count
             stateLock.unlock()
             if waiting >= 2 {
-                timePitch.rate = 1.34
+                timePitch.rate = 1.16
             } else if waiting == 1 {
-                timePitch.rate = 1.18
+                timePitch.rate = 1.07
             }
         }
     }
@@ -965,7 +965,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         stateLock.unlock()
 
         ensureEngineRunning()
-        timePitch.rate = remainingWaiting >= 2 ? 1.34 : (remainingWaiting == 1 ? 1.18 : 1.04)
+        timePitch.rate = remainingWaiting >= 2 ? 1.16 : (remainingWaiting == 1 ? 1.07 : 1.0)
 
         // Show subtitle HUD at the EXACT millisecond this audio buffer begins playing!
         if let meta = nextClip.meta {

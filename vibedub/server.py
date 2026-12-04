@@ -358,13 +358,38 @@ async def dub_clip(file: UploadFile = File(...)):
         except OSError:
             pass
 
-    chunk = UtteranceChunk(audio=np.asarray(audio, dtype=np.float32), duration_s=len(audio) / 16000.0)
-    utt = await state.pipeline.process_utterance(chunk, backlog=0)
-    if utt is None:
+    from .vad import StreamingVADSegmenter
+
+    audio_f32 = np.asarray(audio, dtype=np.float32)
+    if len(audio_f32) > int(16000 * 6.5):
+        clip_vad = StreamingVADSegmenter(
+            threshold=state.config.vad_threshold,
+            min_silence_ms=state.config.min_silence_ms,
+            min_utterance_s=state.config.min_utterance_s,
+            max_utterance_s=state.config.max_utterance_s,
+        )
+        chunks = clip_vad.feed(audio_f32)
+        tail_ch = clip_vad.flush()
+        if tail_ch is not None:
+            chunks.append(tail_ch)
+        if not chunks:
+            chunks = [UtteranceChunk(audio=audio_f32[: int(16000 * 15)], duration_s=min(len(audio_f32) / 16000.0, 15.0))]
+    else:
+        chunks = [UtteranceChunk(audio=audio_f32, duration_s=len(audio_f32) / 16000.0)]
+
+    all_utts: list[DubbedUtterance] = []
+    for ch in chunks[:20]:
+        utts = await state.pipeline.process_utterance_multi(ch, backlog=0)
+        all_utts.extend(utts)
+
+    if not all_utts:
         return JSONResponse({"ok": False, "error": "Không phát hiện lời thoại rõ ràng trong đoạn âm thanh."}, status_code=422)
-    meta = utt.to_meta_dict()
-    meta["wav_b64"] = base64.b64encode(utt.wav_bytes).decode("ascii")
-    await state.on_dubbed_utterance(utt)
+    for u in all_utts:
+        await state.on_dubbed_utterance(u)
+    last_utt = all_utts[-1]
+    meta = last_utt.to_meta_dict()
+    meta["wav_b64"] = base64.b64encode(last_utt.wav_bytes).decode("ascii")
+    meta["utterances_count"] = len(all_utts)
     return {"ok": True, "result": meta}
 
 

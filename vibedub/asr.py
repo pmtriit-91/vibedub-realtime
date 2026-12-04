@@ -37,7 +37,11 @@ _HALLUCINATION_RES = [re.compile(p, re.IGNORECASE) for p in _HALLUCINATION_PATTE
 # Ambiguous short words ('bye', 'thank you', 'you') are only hallucinations when Whisper confidence is weak
 _AMBIGUOUS_SHORT_RE = re.compile(r"^\s*(you|bye|thank you)\W*$", re.IGNORECASE)
 
-_SUPPORTED_LANGS = {"en", "zh", "ja", "ru", "vi", "ko", "fr", "de", "es"}
+# Foreign source languages eligible for translation & session auto-lock (target `vi` excluded to prevent VI->VI echo lock)
+_SUPPORTED_LANGS = {"en", "zh", "ja", "ru", "ko", "fr", "de", "es"}
+_SINITIC_LANGS = {"yue", "wuu", "nan"}
+_CYRILLIC_SLAVIC_LANGS = {"uk", "be", "bg", "sr", "mk"}
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
 
 
 def _is_repetitive_loop(text: str) -> bool:
@@ -233,26 +237,77 @@ class MLXWhisperASR:
                 avg_logprob = probe_logprob
                 no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
 
-        # Guard against Whisper `language=None` misclassifying accented English (e.g. Welsh/Scottish/phone audio)
-        # as unsupported minor languages like Welsh (`cy`), Breton (`br`), Nynorsk (`nn`), or Latin (`la`).
+        # Language-family-aware recovery when `language=None` returns a dialect or unsupported minor language:
+        # - Cantonese/Sinitic (`yue`) -> map directly to `zh` in 0ms without re-decoding
+        # - Cyrillic Slavic (`uk`, `be`, `bg`, `sr`, `mk`) -> re-decode as `ru` if session is Russian, else keep Cyrillic text as `ru` (never force English!)
+        # - Misdetected `vi` during foreign video -> recover via session foreign language; skip genuine clear Vietnamese so VI audio isn't double-dubbed
+        # - Accented English misclassified as Welsh/Breton/Nynorsk/Latin (`cy`, `br`, `nn`, `la`, ...) -> recover via session language or `en`
         raw_lang = (res.language or lang_arg or "en").lower()
         if lang_arg is None and raw_lang not in _SUPPORTED_LANGS and no_speech_prob < 0.60:
-            res_en = decode(
-                model,
-                mel,
-                DecodingOptions(
-                    task="transcribe",
-                    language="en",
-                    temperature=0.0,
-                    fp16=True,
-                    without_timestamps=True,
-                    prompt=clean_prompt,
-                ),
-            )
-            res = res_en
-            raw_lang = "en"
-            avg_logprob = float(getattr(res, "avg_logprob", -0.4))
-            no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
+            if raw_lang in _SINITIC_LANGS:
+                raw_lang = "zh"
+            elif raw_lang in _CYRILLIC_SLAVIC_LANGS:
+                if "ru" in self._lang_history:
+                    res = decode(
+                        model,
+                        mel,
+                        DecodingOptions(
+                            task="transcribe",
+                            language="ru",
+                            temperature=0.0,
+                            fp16=True,
+                            without_timestamps=True,
+                            prompt=clean_prompt,
+                        ),
+                    )
+                    avg_logprob = float(getattr(res, "avg_logprob", -0.4))
+                    no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
+                raw_lang = "ru" if _CYRILLIC_RE.search(res.text or "") or "ru" in self._lang_history else "en"
+            elif raw_lang == "vi":
+                if self._lang_history or avg_logprob < -0.52:
+                    recover_lang = self._dominant_auto_lang() or (self._lang_history[-1] if self._lang_history else "en")
+                    res = decode(
+                        model,
+                        mel,
+                        DecodingOptions(
+                            task="transcribe",
+                            language=recover_lang,
+                            temperature=0.0,
+                            fp16=True,
+                            without_timestamps=True,
+                            prompt=clean_prompt,
+                        ),
+                    )
+                    raw_lang = recover_lang
+                    avg_logprob = float(getattr(res, "avg_logprob", -0.4))
+                    no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
+                else:
+                    latency = time.time() - t0
+                    conf_vi = float(np.clip(np.exp(avg_logprob), 0.0, 1.0))
+                    return ASRResult(
+                        text="",
+                        language="vi",
+                        confidence=round(conf_vi, 2),
+                        latency_s=round(latency, 3),
+                        is_hallucination=True,
+                    )
+            else:
+                recover_lang = self._dominant_auto_lang() or (self._lang_history[-1] if self._lang_history else "en")
+                res = decode(
+                    model,
+                    mel,
+                    DecodingOptions(
+                        task="transcribe",
+                        language=recover_lang,
+                        temperature=0.0,
+                        fp16=True,
+                        without_timestamps=True,
+                        prompt=clean_prompt,
+                    ),
+                )
+                raw_lang = recover_lang
+                avg_logprob = float(getattr(res, "avg_logprob", -0.4))
+                no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
 
         latency = time.time() - t0
 

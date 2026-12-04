@@ -516,7 +516,10 @@
       }
     }
 
-    if (evt.wav_b64 && !isNativeApp()) {
+    if (evt.wav_b64 && !state.nativeConnected) {
+      while (browserAudioQueue.length >= 3) {
+        browserAudioQueue.shift();
+      }
       browserAudioQueue.push(evt.wav_b64);
       pumpBrowserAudio();
     }

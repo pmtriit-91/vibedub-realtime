@@ -112,6 +112,8 @@ class RealtimeDubPipeline:
         self._on_cast_change: Optional[Callable[[], Awaitable[None]]] = None
         self._seq = 0
         self._running = False
+        self._stage1_busy = False
+        self._stage2_busy = False
         self._last_src_prompt = ""
         self._last_src_lang = ""
         self._last_src_time = 0.0
@@ -121,6 +123,15 @@ class RealtimeDubPipeline:
     @property
     def is_ready(self) -> bool:
         return self._ready
+
+    @property
+    def is_busy(self) -> bool:
+        return (
+            self._stage1_busy
+            or self._stage2_busy
+            or not self._raw_queue.empty()
+            or not self._synth_queue.empty()
+        )
 
     @property
     def loading_stage(self) -> str:
@@ -507,19 +518,23 @@ class RealtimeDubPipeline:
         while self._running:
             try:
                 chunk = await self._raw_queue.get()
-                sub_chunks = await asyncio.to_thread(self._split_chunk_turns, chunk)
-                for idx, sub in enumerate(sub_chunks):
-                    if not self._running:
-                        break
-                    backlog = self._raw_queue.qsize() + max(len(sub_chunks) - 1 - idx, 0)
-                    item = await self._run_stage1(sub, backlog=backlog)
-                    if item is not None and self._running:
-                        if self._synth_queue.full():
-                            try:
-                                self._synth_queue.get_nowait()
-                            except asyncio.QueueEmpty:
-                                pass
-                        await self._synth_queue.put(item)
+                self._stage1_busy = True
+                try:
+                    sub_chunks = await asyncio.to_thread(self._split_chunk_turns, chunk)
+                    for idx, sub in enumerate(sub_chunks):
+                        if not self._running:
+                            break
+                        backlog = self._raw_queue.qsize() + max(len(sub_chunks) - 1 - idx, 0)
+                        item = await self._run_stage1(sub, backlog=backlog)
+                        if item is not None and self._running:
+                            if self._synth_queue.full():
+                                try:
+                                    self._synth_queue.get_nowait()
+                                except asyncio.QueueEmpty:
+                                    pass
+                            await self._synth_queue.put(item)
+                finally:
+                    self._stage1_busy = False
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -529,9 +544,13 @@ class RealtimeDubPipeline:
         while self._running:
             try:
                 item = await self._synth_queue.get()
-                result = await self._run_stage2(item)
-                if result is not None and self._on_result is not None and self._running:
-                    await self._on_result(result)
+                self._stage2_busy = True
+                try:
+                    result = await self._run_stage2(item)
+                    if result is not None and self._on_result is not None and self._running:
+                        await self._on_result(result)
+                finally:
+                    self._stage2_busy = False
             except asyncio.CancelledError:
                 break
             except Exception as exc:

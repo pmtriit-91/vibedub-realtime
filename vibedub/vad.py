@@ -51,7 +51,7 @@ class StreamingVADSegmenter:
         min_silence_ms: int = 300,
         min_utterance_s: float = 0.42,
         max_utterance_s: float = 4.9,
-        pre_roll_frames: int = 4,  # 128ms pre-roll
+        pre_roll_frames: int = 5,  # 160ms pre-roll protects soft initial consonants
     ) -> None:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 1
@@ -126,33 +126,40 @@ class StreamingVADSegmenter:
         self._peak_speech_rms = 0.02
         self._last_prob = 0.0
 
-    def _find_word_safe_split_index(self, min_frames: int) -> int:
+    def _find_word_safe_split_index(self, min_frames: int) -> tuple[int, float]:
         n = len(self._speech_frames)
-        # Search from ~0.90s (28 frames) up to n-12 (~380ms before end) so early comma/clause
-        # breath pauses are caught cleanly and tiny 1-word trailing orphans (<0.4s) are never left behind.
-        lo = max(min_frames, 28)
-        hi = max(lo + 1, n - 12)
+        # Search [~1.05s .. end-0.90s] so neither half becomes a <0.8s 1-2 word orphan ("To say.", "It has even begun.")
+        lo = max(min_frames, 33)
+        hi = n - 28
         if lo >= hi:
-            return max(min_frames, n - 6)
+            lo = max(min_frames, min(24, n // 3))
+            hi = max(lo + 1, n - max(min_frames, 16))
+        if lo >= hi:
+            mid = max(min_frames, n // 2)
+            return mid, 1.0
 
         probs = np.asarray(self._frame_probs[lo:hi], dtype=np.float32)
         rms = np.asarray(self._frame_rms[lo:hi], dtype=np.float32)
         norm_rms = np.clip(rms / max(self._peak_speech_rms, 0.015), 0.0, 1.0)
-        # Weight Silero LSTM speech prob higher + 5-frame (~160ms) smooth so 1-frame intra-word
-        # stop consonants (/p/, /t/, /k/ in "explaining", "ghosting") are never sliced mid-word!
-        activity = 0.70 * probs + 0.30 * norm_rms
+        activity = 0.72 * probs + 0.28 * norm_rms
 
+        # 3-frame max dilation + 5-frame smooth prevents 32-64ms intra-word unvoiced consonants
+        # (/st/ in "ghost", /k/ in "psychology", /v/ in "Thriving") from looking like breath pauses!
         if len(activity) >= 5:
+            dilated = np.maximum.reduce([activity[:-2], activity[1:-1], activity[2:]])
+            dilated = np.pad(dilated, (1, 1), mode="edge")
             kernel = np.array([0.15, 0.20, 0.30, 0.20, 0.15], dtype=np.float32)
-            smooth_act = np.convolve(activity, kernel, mode="same")
+            smooth_act = 0.65 * np.convolve(activity, kernel, mode="same") + 0.35 * dilated
         elif len(activity) >= 3:
             kernel = np.array([0.25, 0.50, 0.25], dtype=np.float32)
             smooth_act = np.convolve(activity, kernel, mode="same")
         else:
             smooth_act = activity
 
-        pos_bias = np.linspace(0.06, 0.0, len(smooth_act), dtype=np.float32)
-        return lo + int(np.argmin(smooth_act + pos_bias))
+        rel_pos = np.linspace(0.0, 1.0, len(smooth_act), dtype=np.float32)
+        center_bias = 0.03 * np.abs(rel_pos - 0.55)
+        best_rel = int(np.argmin(smooth_act + center_bias))
+        return lo + best_rel, float(smooth_act[best_rel])
 
     def feed(self, pcm_f32: np.ndarray) -> list[UtteranceChunk]:
         if pcm_f32.size == 0:
@@ -166,6 +173,7 @@ class StreamingVADSegmenter:
         utterances: list[UtteranceChunk] = []
         base_silence_limit = max(int(round(self.min_silence_ms / 32.0)), 5)
         max_frames = max(int(round(self.max_utterance_s / 0.032)), 30)
+        hard_max_frames = max_frames + 50  # +1.60s grace window avoids mid-word cuts when a clause pause is imminent
         min_frames = max(int(round(self.min_utterance_s / 0.032)), 7)
 
         for i in range(n_frames):
@@ -209,11 +217,13 @@ class StreamingVADSegmenter:
 
                 # Progressive pause tightening so long turns split cleanly at natural clause breaths
                 active_len = len(self._speech_frames) - self._silence_frames
-                if active_len >= 96 and rms < self._peak_speech_rms * 0.24:  # >= 3.07s: 96ms quiet breath pause
+                if len(self._speech_frames) >= max_frames:
+                    silence_limit = 3
+                elif active_len >= 96 and rms < self._peak_speech_rms * 0.24:  # >= 3.07s: 96ms quiet breath pause
                     silence_limit = 3
                 elif active_len >= 96:
                     silence_limit = 4
-                elif active_len >= 66:  # >= 2.11s: ~192ms comma pause
+                elif active_len >= 68:  # >= 2.18s: ~160-192ms comma pause
                     silence_limit = max(min(base_silence_limit - 3, 6), 5)
                 else:
                     silence_limit = base_silence_limit
@@ -239,25 +249,28 @@ class StreamingVADSegmenter:
                     self._reset_onnx_state()
 
                 elif len(self._speech_frames) >= max_frames:
-                    split_idx = self._find_word_safe_split_index(min_frames)
-                    chunk_audio = np.concatenate(self._speech_frames[:split_idx])
-                    utterances.append(
-                        UtteranceChunk(
-                            audio=chunk_audio,
-                            duration_s=len(chunk_audio) / float(self.SAMPLE_RATE),
-                            is_forced_split=True,
+                    split_idx, valley_act = self._find_word_safe_split_index(min_frames)
+                    # Only split at soft max_frames if a genuine clause valley (<0.36) exists;
+                    # otherwise let the grace window catch the upcoming breath up to hard_max_frames!
+                    if valley_act <= 0.36 or len(self._speech_frames) >= hard_max_frames:
+                        chunk_audio = np.concatenate(self._speech_frames[:split_idx])
+                        utterances.append(
+                            UtteranceChunk(
+                                audio=chunk_audio,
+                                duration_s=len(chunk_audio) / float(self.SAMPLE_RATE),
+                                is_forced_split=True,
+                            )
                         )
-                    )
-                    # Retain 1 frame (32ms) pre-roll overlap so initial consonants stay intact without syllable duplication
-                    rem_start = max(split_idx - 1, 0)
-                    self._speech_frames = self._speech_frames[rem_start:]
-                    self._frame_rms = self._frame_rms[rem_start:]
-                    self._frame_probs = self._frame_probs[rem_start:]
-                    self._silence_frames = 0
-                    self._peak_speech_rms = max(
-                        float(np.max(self._frame_rms)) if self._frame_rms else 0.02,
-                        0.015,
-                    )
+                        # Retain 2 frames (64ms) pre-roll at the quiet valley so initial consonants stay intact
+                        rem_start = max(split_idx - 2, 0)
+                        self._speech_frames = self._speech_frames[rem_start:]
+                        self._frame_rms = self._frame_rms[rem_start:]
+                        self._frame_probs = self._frame_probs[rem_start:]
+                        self._silence_frames = 0
+                        self._peak_speech_rms = max(
+                            float(np.max(self._frame_rms)) if self._frame_rms else 0.02,
+                            0.015,
+                        )
 
         return utterances
 

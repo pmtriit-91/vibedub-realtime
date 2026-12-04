@@ -348,8 +348,45 @@ class SpeakerTracker:
                 and gl != gr and f0_sep and neural_opp
             )
             both_long = ac_l.duration_s >= 1.35 and ac_r.duration_s >= 1.35
+            same_gender_pitch_split = (
+                ac_l.duration_s >= 0.78
+                and ac_r.duration_s >= 0.78
+                and ac_l.f0_median_hz > 0
+                and ac_r.f0_median_hz > 0
+                and abs(ac_l.f0_median_hz - ac_r.f0_median_hz) >= 36.0
+                and cos_lr < 0.20
+            )
+            known_cast_split = False
+            with self._lock:
+                if len(self._characters) >= 2 and ac_l.duration_s >= 0.72 and ac_r.duration_s >= 0.72 and cos_lr < 0.44:
+                    sims_l = [
+                        (sid, float(np.dot(emb_l, self._characters[sid].centroid)))
+                        for sid in self._order
+                        if self._characters[sid].centroid.shape == emb_l.shape
+                    ]
+                    sims_r = [
+                        (sid, float(np.dot(emb_r, self._characters[sid].centroid)))
+                        for sid in self._order
+                        if self._characters[sid].centroid.shape == emb_r.shape
+                    ]
+                    if len(sims_l) >= 2 and len(sims_r) >= 2:
+                        sims_l.sort(key=lambda t: t[1], reverse=True)
+                        sims_r.sort(key=lambda t: t[1], reverse=True)
+                        if (
+                            sims_l[0][0] != sims_r[0][0]
+                            and sims_l[0][1] >= 0.58
+                            and sims_r[0][1] >= 0.58
+                            and (sims_l[0][1] - sims_l[1][1]) >= 0.14
+                            and (sims_r[0][1] - sims_r[1][1]) >= 0.14
+                        ):
+                            known_cast_split = True
 
-            if ((opp_gender and cos_lr < 0.42) or (both_long and cos_lr < 0.25)) and cos_lr < lowest_cos:
+            if (
+                (opp_gender and cos_lr < 0.42)
+                or (both_long and cos_lr < 0.25)
+                or same_gender_pitch_split
+                or known_cast_split
+            ) and cos_lr < lowest_cos:
                 lowest_cos = cos_lr
                 best_split_k = k
 

@@ -212,6 +212,15 @@ def test_5_rapid_turn_split_and_zero_gender_crossover():
     solo = make_clip("Daniel", "Phil, I have a very important question for you today.", 180, 0.0)
     solo_parts = st.split_turn_changes(solo)
     assert len(solo_parts) == 1, f"Single speaker sentence falsely split into {len(solo_parts)} parts!"
+
+    # Rapid <120ms handoff between TWO ENROLLED SAME-GENDER (Male1 -> Male2) characters (<1.2s each)
+    m2_intro = make_clip("Reed (English (US))", "Hold on, someone is coming up the stairs right now.", 180, 0.0)
+    _ = st.identify(m2_intro, analyze_utterance(m2_intro, 16000), tts_engine="vieneu_nano")
+    m1_short = make_clip("Daniel", "Wait right here!", 185, 0.0)
+    m2_short = make_clip("Reed (English (US))", "Got it, let's move!", 185, 0.0)
+    same_g_rapid = np.concatenate([m1_short, np.zeros(int(16000 * 0.09), dtype=np.float32), m2_short])
+    sg_parts = st.split_turn_changes(same_g_rapid)
+    assert len(sg_parts) == 2, f"Expected 2 split turns on enrolled Male1->Male2 rapid handoff, got {len(sg_parts)}"
     print("  PASSED!")
 
 
@@ -261,27 +270,67 @@ async def test_6_english_slang_idioms_reflexive_and_modular_tts():
                 assert res.emotion == "neutral", f"'nghiên cứu' triggered false emotion: {res.emotion}"
             if "Thanks for joining" in src:
                 assert res.emotion != "sad", f"Polite sign-off falsely marked 'sad': {res.emotion}"
+
+        # Vocative endearment ("em yêu"/"anh yêu") & ZH/RU pronoun inversion regression checks
+        tr.clear_history(clear_relationships=True)
+        en_darling = await tr.translate(
+            "Don't worry, honey, I'm right here with you.",
+            "en", speaker_id="spk_m", speaker_gender="male", addressee_id="spk_f", addressee_gender="female",
+        )
+        print(f"  EN vocative M->F: {en_darling.vi_text}")
+        assert "anh yêu" not in en_darling.vi_text.lower(), f"Male called female 'anh yêu': {en_darling.vi_text}"
+        assert "em ở ngay đây" not in en_darling.vi_text.lower(), f"Male self-referred as 'em': {en_darling.vi_text}"
+
+        zh_q = await tr.translate(
+            "傻瓜，我怎么可能丢下你不管呢？",
+            "zh", speaker_id="spk_m", speaker_gender="male", addressee_id="spk_f", addressee_gender="female",
+        )
+        print(f"  ZH modal Q M->F : {zh_q.vi_text}")
+        assert not re.search(r"\bsao\s+em\s+có\s+thể\s+bỏ\s+anh\b", zh_q.vi_text, re.IGNORECASE), (
+            f"Inverted ZH pronouns on male question: {zh_q.vi_text}"
+        )
+
+        ru_voc = await tr.translate(
+            "Не бойся, родная, я рядом. Держи меня за руку и бежим!",
+            "ru", speaker_id="spk_m", speaker_gender="male", addressee_id="spk_f", addressee_gender="female",
+        )
+        print(f"  RU vocative M->F: {ru_voc.vi_text}")
+        assert "anh yêu" not in ru_voc.vi_text.lower() and "em ở gần đây" not in ru_voc.vi_text.lower(), (
+            f"Inverted RU vocative/pronoun: {ru_voc.vi_text}"
+        )
+
+        ru_fem = await tr.translate(
+            "Любимый, пожалуйста, вернись ко мне живым.",
+            "ru", speaker_id="spk_f", speaker_gender="female", addressee_id="spk_m", addressee_gender="male",
+        )
+        print(f"  RU vocative F->M: {ru_fem.vi_text}")
+        assert "em yêu" not in ru_fem.vi_text.lower() and "với anh" not in ru_fem.vi_text.lower(), (
+            f"Inverted RU female->male pronoun: {ru_fem.vi_text}"
+        )
     finally:
         await tr.close()
 
-    # Verify WSOLA duration fit & modular custom TTS backend hook
+    # Verify WSOLA duration fit, unity-gain RMS preservation (no edge spike volume crush!) & modular TTS hook
     tts = ExpressiveVietnameseTTS()
 
     async def _dummy_free_backend(text: str, **kwargs):
         sr = 24000
         t = np.linspace(0, 2.8, int(sr * 2.8), dtype=np.float32)
-        # Voiced harmonic wave with an internal 300ms pause in the middle
+        # Continuous voiced harmonic wave with non-zero boundary amplitude + internal 300ms pause
         wav = (0.25 * np.sin(2 * np.pi * 180.0 * t)).astype(np.float32)
         wav[int(sr * 1.1) : int(sr * 1.45)] = 0.0
         return wav, sr, "CustomFreeVoice"
 
     tts.register_backend("custom_free", _dummy_free_backend, voices=[("Custom Free 1", "cf_1")])
     assert tts.list_voice_ids("custom_free") == ["cf_1"]
-    syn = await tts.synthesize("Xin chào các bạn.", engine="custom_free", max_duration_s=2.1)
-    print(f"  Modular TTS hook + WSOLA fit: engine={syn.engine_used}, voice={syn.voice_used}, dur={syn.duration_s}s (budget=2.1s)")
+    syn = await tts.synthesize("Xin chào các bạn.", engine="custom_free", max_duration_s=1.9)
+    syn_arr, _ = sf.read(io.BytesIO(syn.wav_bytes), dtype="float32")
+    mid_rms = float(np.sqrt(np.mean(syn_arr[len(syn_arr) // 4 : 3 * len(syn_arr) // 4] ** 2)))
+    print(f"  Modular TTS hook + WSOLA fit: engine={syn.engine_used}, voice={syn.voice_used}, dur={syn.duration_s}s, mid_rms={mid_rms:.4f}")
     assert syn.voice_used == "CustomFreeVoice"
     assert syn.sample_rate == 48000
-    assert syn.duration_s <= 2.20, f"WSOLA time-sync exceeded budget: {syn.duration_s}s"
+    assert syn.duration_s <= 2.05, f"WSOLA time-sync exceeded budget: {syn.duration_s}s"
+    assert mid_rms >= 0.12, f"WSOLA boundary spike crushed speech RMS to {mid_rms:.4f}!"
     await tts.close()
     print("  PASSED!")
 

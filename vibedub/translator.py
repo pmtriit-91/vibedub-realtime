@@ -445,8 +445,19 @@ class RelationshipTracker:
                 )
 
         # 4. Stick to already established pair between these two characters (ZERO flip-flopping!)
+        #    Guard: never stick to a gender-contradicting auto/cue pair if speaker's gender was updated
         if existing is not None:
-            return existing
+            gender_contradiction = (
+                existing.source != "user_pin"
+                and (
+                    (speaker_gender == "female" and existing.self_p == "anh")
+                    or (speaker_gender == "male" and existing.self_p == "chị")
+                    or (speaker_gender == "male" and addressee_gender == "female" and (existing.self_p, existing.addr_p) == ("em", "anh"))
+                    or (speaker_gender == "female" and addressee_gender == "male" and (existing.self_p, existing.addr_p) == ("anh", "em"))
+                )
+            )
+            if not gender_contradiction:
+                return existing
 
         # 5. Male <-> Female interaction locks onto `Anh <-> Em`
         if speaker_gender == "male" and addressee_gender == "female":
@@ -496,11 +507,11 @@ _EMOTION_LEXICON: dict[str, list[str]] = {
         "chết tiệt", "im đi", "cút ngay", "cút đi", "khốn nạn", "đồ điên", "đừng hòng", "biến đi", "đừng có đùa",
     ],
     "fearful": [
-        "help me", "somebody help", "run!", "watch out", "be careful", "oh no", "please don't", "monster", "so scared", "i'm scared", "afraid of",
-        "救命", "快跑", "小心", "别过来", "不要啊", "好害怕", "糟了",
+        "help me", "somebody help", "run!", "watch out", "be careful", "oh no", "please don't", "monster", "so scared", "i'm scared", "afraid of", "terrified",
+        "救命", "快跑", "小心", "别过来", "不要啊", "好害怕", "糟了", "吓死",
         "助けて", "逃げて", "危ない", "やめて", "怖い", "怖かった", "やばい",
         "помогите", "бежим", "осторожно", "боюсь", "не надо", "страшно",
-        "cứu với", "cứu tôi", "cứu em", "chạy mau", "chạy đi", "cẩn thận", "đừng lại gần", "sợ quá",
+        "cứu với", "cứu tôi", "cứu em", "chạy mau", "chạy đi", "cẩn thận", "đừng lại gần", "sợ quá", "sợ chết khiếp",
     ],
     "whisper": [
         "shh", "be quiet", "hush", "keep quiet", "don't make a sound", "keep your voice down",
@@ -705,12 +716,10 @@ def _apply_english_film_fixes(source_text: str, vi_text: str) -> str:
     # Polish residual literal NMT phrases on social/conversational English
     en_post_fixes: list[tuple[str, str]] = [
         (r"\bcắt đứt liên lạc mà không báo trước\b", "ngó lơ cắt liên lạc"),
-        (r"\bphớt lờ mà không (?:cần )?giải thích\b", "ngó lơ"),
-        (r"\bbị phớt lờ mà không (?:có lời |cần )?giải thích\b", "bị ngó lơ"),
-        (r"\bbị bỏ qua mà không (?:có lời |cần )?giải thích\b", "bị ngó lơ"),
-        (r"\bbị bạn bè phớt lờ mà không (?:cần )?giải thích\b", "bị bạn bè ngó lơ"),
-        (r"\bbỏ qua (ai đó|bạn|họ|anh ấy|cô ấy) mà không giải thích(?!\s+(?:lý\s+do|tại\s+sao))\b", r"ngó lơ \1"),
-        (r"\bphớt lờ (ai đó|bạn|họ|anh ấy|cô ấy) mà không giải thích(?!\s+(?:lý\s+do|tại\s+sao))\b", r"ngó lơ \1"),
+        (r"\bphớt lờ mà không (?:cần |có lời )?giải thích\b", "ngó lơ"),
+        (r"\bbị (?:phớt lờ|bỏ qua)(\s+\w+){0,2}\s+mà không (?:có lời |cần )?giải thích\b", r"bị ngó lơ\1"),
+        (r"\bbị bạn bè phớt lờ mà không (?:cần |có lời )?giải thích\b", "bị bạn bè ngó lơ"),
+        (r"\b(?:bỏ qua|phớt lờ) (ai đó|bạn|họ|anh ấy|cô ấy) mà không (?:cần |có lời )?(?:giải thích|báo trước)(?!\s+(?:lý\s+do|tại\s+sao))\b", r"ngó lơ \1"),
         (r"\bcắt đứt liên lạc\b", "ngó lơ cắt liên lạc"),
         (r"\bbị ma ám\b", "bị ngó lơ"),
         (r"\bbóng ma\b", "việc ngó lơ"),
@@ -720,6 +729,8 @@ def _apply_english_film_fixes(source_text: str, vi_text: str) -> str:
     if re.search(r"\bghost(?:ing|ed|s)?\b|\brubbish\b", source_text, re.IGNORECASE):
         for pat, rep in en_post_fixes:
             t = re.sub(pat, lambda m, r=rep: _match_case(m.group(0), m.expand(r)), t, flags=re.IGNORECASE)
+    if re.search(r"\b(?:feel|feels|felt)\s+(?:shamed,\s*)?exposed\b", source_text, re.IGNORECASE):
+        t = re.sub(r"\b(?:bị lộ|lộ liễu)\b", lambda m: _match_case(m.group(0), "trơ trọi"), t, flags=re.IGNORECASE)
     return t
 
 
@@ -737,16 +748,46 @@ _ADDR_PRONOUN_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+# Require `yêu` to take an explicit object (never match vocative `"anh yêu,"` / `"em yêu ơi,"`!)
 _ANH_SELF_DECL_RE = re.compile(
     r"(?:\b(?:có|như)\s+anh\s+(?:ở\s+đây|đây)\b|"
-    r"(?<!có\s)\banh\s+(?:yêu|thích|nhớ|xin\s+lỗi|sẽ\s+bảo\s+vệ|hứa\s+với|muốn\s+bảo\s+vệ)\b)",
+    r"\banh\s+(?:ở\s+ngay\s+đây|ở\s+gần\s+đây|luôn\s+ở\s+bên)\b|"
+    r"(?<!có\s)\banh\s+yêu\s+(?:em|bạn|cậu|cô|mày|ngươi)\b|"
+    r"(?<!có\s)\banh\s+(?:thích|nhớ|xin\s+lỗi|sẽ\s+bảo\s+vệ|hứa\s+với|muốn\s+bảo\s+vệ)\b)",
     flags=re.IGNORECASE,
 )
 _EM_SELF_DECL_RE = re.compile(
     r"(?:\b(?:có|như)\s+em\s+(?:ở\s+đây|đây)\b|"
-    r"(?<!có\s)\bem\s+(?:yêu|thích|nhớ|xin\s+lỗi|sẽ\s+bảo\s+vệ|hứa\s+với|muốn\s+bảo\s+vệ)\b)",
+    r"\bem\s+(?:ở\s+ngay\s+đây|ở\s+gần\s+đây|luôn\s+ở\s+bên)\b|"
+    r"(?<!có\s)\bem\s+yêu\s+(?:anh|chị|bạn|cậu|mày|ngươi)\b|"
+    r"(?<!có\s)\bem\s+(?:thích|nhớ|xin\s+lỗi|sẽ\s+bảo\s+vệ|hứa\s+với|muốn\s+bảo\s+vệ)\b)",
     flags=re.IGNORECASE,
 )
+_VOCATIVE_DARLING_RE = re.compile(
+    r"\b(anh|em)\s+yêu(\s+(?:ơi|à|nhé))?(?=\s*[,\.\!\?…;:]|$)",
+    flags=re.IGNORECASE,
+)
+
+
+def _source_pronoun_info(source_text: str, source_lang: str) -> tuple[Optional[int], Optional[int]]:
+    """Return first char index of singular 1st-person and 2nd-person pronouns in source_text."""
+    if not source_text:
+        return None, None
+    if source_lang == "zh":
+        m1 = re.search(r"我(?![们們])", source_text)
+        m2 = re.search(r"[你妳您](?![们們])", source_text)
+    elif source_lang == "ru":
+        m1 = re.search(r"(?<!\w)(?:я|меня|мне|мной|мною)(?!\w)", source_text, re.IGNORECASE)
+        m2 = re.search(r"(?<!\w)(?:ты|тебя|тебе|тобой|тобою)(?!\w)", source_text, re.IGNORECASE)
+    elif source_lang == "en":
+        m1 = re.search(r"\b(?:i|i'm|i've|i'll|i'd|me|myself)\b", source_text, re.IGNORECASE)
+        m2 = re.search(r"\b(?:you|you're|you've|you'll|you'd|yourself)\b", source_text, re.IGNORECASE)
+    elif source_lang == "ja":
+        m1 = re.search(r"(?:私|わたし|あたし|俺|おれ|僕|ぼく)(?!たち|達|ら)", source_text)
+        m2 = re.search(r"(?:あなた|君|きみ|お前|おまえ|あんた)(?!たち|達|ら)", source_text)
+    else:
+        return None, None
+    return (m1.start() if m1 else None), (m2.start() if m2 else None)
 
 
 def _enforce_consistent_pronouns(
@@ -754,6 +795,8 @@ def _enforce_consistent_pronouns(
     pair: PronounPair,
     speaker_gender: Optional[str] = None,
     keep_impersonal_you: bool = False,
+    source_text: str = "",
+    source_lang: str = "auto",
 ) -> str:
     t = vi_text
     sp = pair.self_p
@@ -789,6 +832,15 @@ def _enforce_consistent_pronouns(
         placeholders[tok] = m.group(0)
         return tok
 
+    def _stash_vocative_darling(m: re.Match) -> str:
+        target_voc = ap if ap in ("anh", "em", "chị", "cậu", "mình") else m.group(1)
+        tail = m.group(2) or ""
+        tok = f"__VP{len(placeholders)}__"
+        placeholders[tok] = f"{_match_case(m.group(1), target_voc)} yêu{tail}"
+        return tok
+
+    t = _VOCATIVE_DARLING_RE.sub(_stash_vocative_darling, t)
+
     for pat in protected_patterns:
         t = re.sub(pat, _stash, t, flags=re.IGNORECASE)
 
@@ -797,29 +849,55 @@ def _enforce_consistent_pronouns(
     is_question = "?" in t
     has_anh = bool(re.search(r"\banh\b", t, flags=re.IGNORECASE))
     has_em = bool(re.search(r"\bem\b", t, flags=re.IGNORECASE))
+    p1_idx, p2_idx = _source_pronoun_info(source_text, source_lang)
+    src_1st_before_2nd = p1_idx is not None and p2_idx is not None and p1_idx < p2_idx
+    src_only_1st = (
+        source_lang in ("en", "zh", "ru")
+        and p1_idx is not None
+        and p2_idx is None
+        and not re.search(r"\b(sorry|thank|thanks|forgive)\b|对不起|谢谢|прости|извини|спасибо", source_text, re.IGNORECASE)
+    )
 
-    if not is_question:
-        if (sp, ap) == ("em", "anh") and has_anh and _ANH_SELF_DECL_RE.search(t) and not _EM_SELF_DECL_RE.search(t):
+    if (sp, ap) in (("em", "anh"), ("anh", "em")):
+        wrong_sp = ap  # e.g. MT wrote `em` for a male `anh->em` speaker, or `anh` for a female `em->anh` speaker
+        modal_inv = bool(
+            src_1st_before_2nd
+            and has_anh
+            and has_em
+            and re.search(
+                rf"\b(?:sao|làm\s+sao|tại\s+sao|vì\s+sao)?\s*{wrong_sp}\s+(?:có\s+thể|lại\s+có\s+thể|không\s+thể|sẽ|đã|đang|muốn|nỡ|dám)\b",
+                t,
+                flags=re.IGNORECASE,
+            )
+        )
+        decl_inv = (not is_question or src_1st_before_2nd) and (
+            ((sp, ap) == ("em", "anh") and has_anh and _ANH_SELF_DECL_RE.search(t) and not _EM_SELF_DECL_RE.search(t))
+            or ((sp, ap) == ("anh", "em") and has_em and _EM_SELF_DECL_RE.search(t) and not _ANH_SELF_DECL_RE.search(t))
+        )
+        if modal_inv or decl_inv:
             t = re.sub(r"\banh\b", lambda m: "__SW_A_U__" if m.group(0)[0].isupper() else "__SW_A_L__", t, flags=re.IGNORECASE)
             t = re.sub(r"\bem\b", lambda m: _match_case(m.group(0), "anh"), t, flags=re.IGNORECASE)
             t = t.replace("__SW_A_U__", "Em").replace("__SW_A_L__", "em")
-        elif (sp, ap) == ("anh", "em") and has_em and _EM_SELF_DECL_RE.search(t) and not _ANH_SELF_DECL_RE.search(t):
-            t = re.sub(r"\bem\b", lambda m: "__SW_E_U__" if m.group(0)[0].isupper() else "__SW_E_L__", t, flags=re.IGNORECASE)
-            t = re.sub(r"\banh\b", lambda m: _match_case(m.group(0), "em"), t, flags=re.IGNORECASE)
-            t = t.replace("__SW_E_U__", "Anh").replace("__SW_E_L__", "anh")
-        elif (
-            (pair.source in ("user_pin", "preset") or (speaker_gender == "female" and sp != "anh"))
-            and sp not in ("anh", "em")
-            and ap not in ("anh", "em")
-        ):
-            if has_anh and _ANH_SELF_DECL_RE.search(t) and not _EM_SELF_DECL_RE.search(t):
-                t = re.sub(r"\banh\b", lambda m: _match_case(m.group(0), sp), t, flags=re.IGNORECASE)
-                if has_em:
-                    t = re.sub(r"\bem\b", lambda m: _match_case(m.group(0), ap), t, flags=re.IGNORECASE)
-            elif pair.source in ("user_pin", "preset") and has_em and _EM_SELF_DECL_RE.search(t) and not _ANH_SELF_DECL_RE.search(t):
-                t = re.sub(r"\bem\b", lambda m: _match_case(m.group(0), sp), t, flags=re.IGNORECASE)
-                if has_anh:
-                    t = re.sub(r"\banh\b", lambda m: _match_case(m.group(0), ap), t, flags=re.IGNORECASE)
+        elif src_only_1st:
+            # Source has ONLY 1st-person (`ко мне` / `меня` / `我` / `me`) and zero 2nd-person, yet MT output `ap`!
+            if (sp, ap) == ("em", "anh") and has_anh and not has_em:
+                t = re.sub(r"\banh\b", lambda m: _match_case(m.group(0), "em"), t, flags=re.IGNORECASE)
+            elif (sp, ap) == ("anh", "em") and has_em and not has_anh:
+                t = re.sub(r"\bem\b", lambda m: _match_case(m.group(0), "anh"), t, flags=re.IGNORECASE)
+    elif (
+        not is_question
+        and (pair.source in ("user_pin", "preset") or (speaker_gender == "female" and sp != "anh"))
+        and sp not in ("anh", "em")
+        and ap not in ("anh", "em")
+    ):
+        if has_anh and _ANH_SELF_DECL_RE.search(t) and not _EM_SELF_DECL_RE.search(t):
+            t = re.sub(r"\banh\b", lambda m: _match_case(m.group(0), sp), t, flags=re.IGNORECASE)
+            if has_em:
+                t = re.sub(r"\bem\b", lambda m: _match_case(m.group(0), ap), t, flags=re.IGNORECASE)
+        elif pair.source in ("user_pin", "preset") and has_em and _EM_SELF_DECL_RE.search(t) and not _ANH_SELF_DECL_RE.search(t):
+            t = re.sub(r"\bem\b", lambda m: _match_case(m.group(0), sp), t, flags=re.IGNORECASE)
+            if has_anh:
+                t = re.sub(r"\banh\b", lambda m: _match_case(m.group(0), ap), t, flags=re.IGNORECASE)
 
     t = _SELF_PRONOUN_RE.sub(lambda m: _match_case(m.group(0), sp), t)
     t = _ADDR_PRONOUN_RE.sub(lambda m: _match_case(m.group(0), ap), t)
@@ -848,10 +926,23 @@ def _naturalize_vietnamese_dialogue(
     if not t:
         return ""
 
+    # Normalize Google Translate all-words Title-Case artifacts on short lines ("Anh Yêu Em." -> "Anh yêu em.")
+    words_alpha = [re.sub(r"[^\w]", "", w) for w in t.split()]
+    words_alpha = [w for w in words_alpha if w and w[0].isalpha()]
+    if 2 <= len(words_alpha) <= 6 and all(w[0].isupper() for w in words_alpha) and not re.search(r"[A-Z]{2,}", source_text):
+        t = t[0].upper() + t[1:].lower()
+
     if source_lang == "ja" and pair is not None:
         t = _apply_japanese_film_fixes(source_text, t, pair)
     elif source_lang == "en":
         t = _apply_english_film_fixes(source_text, t)
+    elif source_lang == "zh" and pair is not None:
+        if re.search(r"哥哥|大哥|师兄|學長|学长", source_text):
+            t = re.sub(r",?\s*\banh trai\b", " anh", t, flags=re.IGNORECASE)
+            t = re.sub(r"^\s*Anh trai\b", "Anh", t)
+        if re.search(r"姐姐|大姐|师姐|學姐|学姐", source_text):
+            t = re.sub(r",?\s*\bchị gái\b", " chị", t, flags=re.IGNORECASE)
+            t = re.sub(r"^\s*Chị gái\b", "Chị", t)
 
     replacements = [
         (r"\bĐiều đó có nghĩa là gì\b", "Nghĩa là sao"),
@@ -882,6 +973,8 @@ def _naturalize_vietnamese_dialogue(
             pair,
             speaker_gender=speaker_gender,
             keep_impersonal_you=impersonal_you,
+            source_text=source_text,
+            source_lang=source_lang,
         )
 
     t = re.sub(r"\b(cũng|rất|đã|sẽ|đang|hãy)\s+\1\b", r"\1", t, flags=re.IGNORECASE)

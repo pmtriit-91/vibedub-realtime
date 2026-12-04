@@ -68,6 +68,7 @@ async def run_e2e():
 
     print("\n=== 2. Running Streaming 4-Language E2E Test (EN / ZH / JA / RU -> Emotional VI) ===")
     for expected_lang, voice, src_text in TEST_CASES:
+        prev_count = len(results)
         done_event.clear()
         pcm = synthesize_source_clip(voice, src_text)
 
@@ -78,28 +79,40 @@ async def run_e2e():
         t_feed_done = time.time()
 
         await asyncio.wait_for(done_event.wait(), timeout=20.0)
-        utt = results[-1]
+        # Drain any trailing multi-clause sub-chunk (e.g. "Тихо, | слышишь? Кто-то идет за нами.")
+        while pipe.is_busy:
+            await asyncio.sleep(0.04)
+
+        turn_utts = results[prev_count:]
+        assert len(turn_utts) >= 1
+        combined_src = " ".join(u.source_text for u in turn_utts)
+        combined_vi = " ".join(u.vi_text for u in turn_utts)
+        utt = turn_utts[0]
         wall_ms = int((time.time() - t_feed_done) * 1000)
 
-        # Validate output WAV audio
+        # Validate output WAV audio across all emitted clauses
+        for u in turn_utts:
+            wav_audio, wav_sr = sf.read(io.BytesIO(u.wav_bytes), dtype="float32")
+            rms = float(np.sqrt(np.mean(wav_audio * wav_audio)))
+            assert u.source_lang == expected_lang, f"Expected lang {expected_lang}, got {u.source_lang}"
+            assert not FOREIGN_RE.search(u.vi_text), f"Foreign script leaked into Vietnamese: {u.vi_text}"
+            assert wav_sr == 48000, f"Expected 48000Hz WAV, got {wav_sr}"
+            assert rms > 0.04, f"Generated audio is too quiet/crushed (rms={rms})"
+            assert u.audio_duration_s > 0.45, f"Generated audio too short ({u.audio_duration_s}s)"
+
         wav_audio, wav_sr = sf.read(io.BytesIO(utt.wav_bytes), dtype="float32")
         rms = float(np.sqrt(np.mean(wav_audio * wav_audio)))
 
         print(
-            f"\n[{expected_lang.upper()} -> VI] detected={utt.source_lang} | gender={utt.gender} | "
+            f"\n[{expected_lang.upper()} -> VI ({len(turn_utts)} seg)] detected={utt.source_lang} | gender={utt.gender} | "
             f"emotion={utt.emotion} ({utt.emotion_vi}) | voice={utt.voice_used}\n"
-            f"  SRC: {utt.source_text}\n"
-            f"  VI : {utt.vi_text}\n"
+            f"  SRC: {combined_src}\n"
+            f"  VI : {combined_vi}\n"
             f"  WAV: {wav_sr}Hz, dur={utt.audio_duration_s}s, rms={rms:.4f}, size={len(utt.wav_bytes)}B\n"
             f"  LAT: total={utt.total_ms}ms (ASR={utt.asr_ms}ms, Translate={utt.translate_ms}ms, TTS={utt.tts_ms}ms, wall={wall_ms}ms)"
         )
 
-        assert utt.source_lang == expected_lang, f"Expected lang {expected_lang}, got {utt.source_lang}"
-        assert len(utt.vi_text) >= 4, "Vietnamese translation too short"
-        assert not FOREIGN_RE.search(utt.vi_text), f"Foreign script leaked into Vietnamese: {utt.vi_text}"
-        assert wav_sr == 48000, f"Expected 48000Hz WAV, got {wav_sr}"
-        assert rms > 0.01, f"Generated audio is silent (rms={rms})"
-        assert utt.audio_duration_s > 0.5, f"Generated audio too short ({utt.audio_duration_s}s)"
+        assert len(combined_vi) >= 8, f"Vietnamese translation too short: {combined_vi}"
 
     await pipe.close()
     print("\nALL 4 LANGUAGES (EN, ZH, JA, RU) PASSED E2E STREAMING DUBBING VERIFICATION!")
