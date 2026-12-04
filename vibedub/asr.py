@@ -22,16 +22,20 @@ class ASRResult:
     is_hallucination: bool = False
 
 
-# Common Whisper silence/BGM hallucinations across EN, ZH, JA, RU, VI
+# Always-hallucination subtitle watermarks & silence loops across EN, ZH, JA, RU, VI
 _HALLUCINATION_PATTERNS = [
-    r"^\s*(thank you( very much)?( for watching)?|thanks for watching|please subscribe|like and subscribe|subtitles? by|captions? by|amara\.org|music|applause|laughter|you|bye|the end)\W*$",
+    r"^\s*(thank you( very much)? for watching|thanks for watching|please subscribe|like and subscribe|subtitles? by|captions? by|amara\.org|music|applause|laughter|the end)\W*$",
     r"^\s*(ご視聴ありがとうございました|チャンネル登録お願いします|チャンネル登録よろしく|字幕|おやすみなさい|お疲れ様でした|最後までご視聴|ん+|あ+|えー+|はぁ+)\W*$",
     r"^\s*(谢谢观看|感谢收看|请订阅|字幕由|优优独播剧场|中文字幕|谢谢大家|请不吝点赞|字幕组|请点赞)\W*$",
     r"^\s*(спасибо за просмотр|подписывайтесь на канал|продолжение следует|субтитры создавал|субтитры сделал|редактор субтитров)\W*$",
     r"^\s*(cảm ơn các bạn đã xem|hãy đăng ký kênh|phụ đề bởi)\W*$",
+    r"^\s*(the|a|an|um+|uh+|er+|erm+|hmm+)\s*[\.\,\…]?\s*$",
     r"^\s*[\.\,\!\?\-\_\~\s♪♫\[\]\(\)「」『』、。！？…]+$",
 ]
 _HALLUCINATION_RES = [re.compile(p, re.IGNORECASE) for p in _HALLUCINATION_PATTERNS]
+
+# Ambiguous short words ('bye', 'thank you', 'you') are only hallucinations when Whisper confidence is weak
+_AMBIGUOUS_SHORT_RE = re.compile(r"^\s*(you|bye|thank you)\W*$", re.IGNORECASE)
 
 _SUPPORTED_LANGS = {"en", "zh", "ja", "ru", "vi", "ko", "fr", "de", "es"}
 
@@ -65,16 +69,32 @@ def _is_hallucination(text: str, no_speech_prob: float, compression_ratio: float
     for rx in _HALLUCINATION_RES:
         if rx.match(cleaned):
             return True
+    if _AMBIGUOUS_SHORT_RE.match(cleaned) and (no_speech_prob > 0.22 or avg_logprob < -0.78):
+        return True
     return False
+
+
+def _trim_prompt_clean(prompt: Optional[str], max_chars: int = 64) -> Optional[str]:
+    if not prompt:
+        return None
+    s = prompt.strip()
+    if len(s) <= max_chars:
+        return s
+    tail = s[-max_chars:]
+    space_idx = tail.find(" ")
+    if 0 < space_idx < 20:
+        tail = tail[space_idx + 1 :]
+    return tail.strip() or None
 
 
 class MLXWhisperASR:
     """
     v3 Ultra-Fast Apple Silicon MLX Whisper ASR:
-    - Dominant-Language Auto-Lock: in `auto` mode, once a movie establishes a clear dominant language
-      (>=3 high-confidence consecutive turns in e.g. `ja`), locks `language` on short clips (<2.0s)
-      so short replies like 'うん' / 'なに？' never mis-detect as Chinese/English AND decode runs ~35% faster!
-    - Periodically re-verifies language on longer utterances (>=2.2s) so switching videos adapts automatically.
+    - Session Dominant-Language Auto-Lock across ALL clip lengths once >=3 confident turns agree,
+      eliminating redundant `detect_language` forward passes on every sentence.
+    - Instant Language-Switch Recovery: if `avg_logprob < -0.82` while auto-locked (e.g. user switches
+      from an English video to a Japanese/Chinese/Russian video), immediately unlocks and re-decodes
+      the exact same mel spectrogram with full auto-detection!
     """
 
     def __init__(self, model_repo: str = "mlx-community/whisper-small-mlx") -> None:
@@ -91,9 +111,9 @@ class MLXWhisperASR:
     def reset_language_lock(self) -> None:
         self._lang_history.clear()
 
-    def _dominant_auto_lang(self, clip_dur_s: float) -> Optional[str]:
-        """Return dominant session language for short clips once >=3 of last 4 confident turns agree."""
-        if clip_dur_s >= 2.2 or len(self._lang_history) < 3:
+    def _dominant_auto_lang(self) -> Optional[str]:
+        """Return dominant session language once >=3 confident turns agree."""
+        if len(self._lang_history) < 3:
             return None
         counts = Counter(self._lang_history)
         top_lang, top_cnt = counts.most_common(1)[0]
@@ -160,11 +180,14 @@ class MLXWhisperASR:
             gain = min(0.35 / peak, 6.0)
             audio = np.clip(audio * gain, -1.0, 1.0)
 
-        # Resolve language: explicit user choice > short-clip dominant session lock > full auto-detect
+        auto_locked = False
         if source_lang and source_lang != "auto":
             lang_arg: Optional[str] = source_lang
         else:
-            lang_arg = self._dominant_auto_lang(clip_dur_s)
+            lang_arg = self._dominant_auto_lang()
+            auto_locked = lang_arg is not None
+
+        clean_prompt = _trim_prompt_clean(initial_prompt, 64)
 
         t0 = time.time()
         mel = log_mel_spectrogram(audio, n_mels=model.dims.n_mels)
@@ -176,25 +199,71 @@ class MLXWhisperASR:
             temperature=0.0,
             fp16=True,
             without_timestamps=True,
-            prompt=initial_prompt[-90:] if initial_prompt else None,
+            prompt=clean_prompt,
         )
         res = decode(model, mel, opts)
+
+        # If auto-locked language yielded very poor logprob on real speech, check whether user switched video language.
+        # NEVER clear `_lang_history` unless `language=None` genuinely detects a DIFFERENT supported language with
+        # much higher logprob (prevents short fragments or British/Welsh accents from breaking the session lock!).
+        avg_logprob = float(getattr(res, "avg_logprob", -0.4))
+        no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
+        if auto_locked and avg_logprob < -0.92 and no_speech_prob < 0.55 and clip_dur_s >= 1.2:
+            res_probe = decode(
+                model,
+                mel,
+                DecodingOptions(
+                    task="transcribe",
+                    language=None,
+                    temperature=0.0,
+                    fp16=True,
+                    without_timestamps=True,
+                ),
+            )
+            probe_lang = (res_probe.language or "").lower()
+            probe_logprob = float(getattr(res_probe, "avg_logprob", -2.0))
+            if (
+                probe_lang in _SUPPORTED_LANGS
+                and probe_lang != lang_arg
+                and probe_logprob > avg_logprob + 0.20
+            ):
+                self._lang_history.clear()
+                res = res_probe
+                lang_arg = None
+                avg_logprob = probe_logprob
+                no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
+
+        # Guard against Whisper `language=None` misclassifying accented English (e.g. Welsh/Scottish/phone audio)
+        # as unsupported minor languages like Welsh (`cy`), Breton (`br`), Nynorsk (`nn`), or Latin (`la`).
+        raw_lang = (res.language or lang_arg or "en").lower()
+        if lang_arg is None and raw_lang not in _SUPPORTED_LANGS and no_speech_prob < 0.60:
+            res_en = decode(
+                model,
+                mel,
+                DecodingOptions(
+                    task="transcribe",
+                    language="en",
+                    temperature=0.0,
+                    fp16=True,
+                    without_timestamps=True,
+                    prompt=clean_prompt,
+                ),
+            )
+            res = res_en
+            raw_lang = "en"
+            avg_logprob = float(getattr(res, "avg_logprob", -0.4))
+            no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
+
         latency = time.time() - t0
 
         text = (res.text or "").strip()
-        lang = (res.language or lang_arg or "en").lower()
-        if lang not in _SUPPORTED_LANGS:
-            lang = "en"
+        lang = raw_lang if raw_lang in _SUPPORTED_LANGS else "en"
 
-        no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
         comp_ratio = float(getattr(res, "compression_ratio", 1.0))
-        avg_logprob = float(getattr(res, "avg_logprob", -0.4))
-
         hallucinated = _is_hallucination(text, no_speech_prob, comp_ratio, avg_logprob)
         confidence = float(np.clip(np.exp(avg_logprob), 0.0, 1.0))
 
-        # Record confident detections on longer clips to maintain dominant-language auto-lock
-        if not hallucinated and source_lang == "auto" and clip_dur_s >= 1.2 and confidence >= 0.50:
+        if not hallucinated and source_lang == "auto" and clip_dur_s >= 1.1 and confidence >= 0.52:
             self._lang_history.append(lang)
 
         return ASRResult(

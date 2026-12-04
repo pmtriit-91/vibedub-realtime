@@ -103,8 +103,8 @@ class RealtimeDubPipeline:
         self.translator = FilmTranslator()
         self.tts = ExpressiveVietnameseTTS()
 
-        self._raw_queue: asyncio.Queue[UtteranceChunk] = asyncio.Queue(maxsize=2)
-        self._synth_queue: asyncio.Queue[_Stage1Item] = asyncio.Queue(maxsize=2)
+        self._raw_queue: asyncio.Queue[UtteranceChunk] = asyncio.Queue(maxsize=3)
+        self._synth_queue: asyncio.Queue[_Stage1Item] = asyncio.Queue(maxsize=3)
         self._asr_lock = asyncio.Lock()
         self._asr_task: Optional[asyncio.Task] = None
         self._synth_task: Optional[asyncio.Task] = None
@@ -164,7 +164,10 @@ class RealtimeDubPipeline:
         spk_t = await asyncio.to_thread(self.speakers.warmup)
 
         await _emit("Đang nạp giọng lồng tiếng Việt biểu cảm (VieNeu-TTS Realtime Local)...")
-        tts_t = await asyncio.to_thread(self.tts.warmup, self.config.tts_engine)
+        tts_t, _ = await asyncio.gather(
+            asyncio.to_thread(self.tts.warmup, self.config.tts_engine),
+            self.translator.warmup(),
+        )
 
         self._ready = True
         await _emit("Sẵn sàng lồng tiếng realtime (v2 Bám nhân vật & Ngữ cảnh)!")
@@ -255,18 +258,25 @@ class RealtimeDubPipeline:
         if not self.config.auto_time_sync:
             return base
         words = max(len(vi_text.split()), 1)
-        est_vi_dur = words / 3.55
-        ratio = est_vi_dur / max(acoustic.duration_s, 0.85)
-        sync = 1.0
-        if ratio > 1.12:
-            sync = min(1.0 + (ratio - 1.0) * 0.48, 1.28)
-        elif ratio < 0.72:
-            sync = max(0.94, ratio + 0.22)
+        if words <= 3 and backlog == 0:
+            return 0.96
+        body = vi_text[:-1] if len(vi_text) > 1 else ""
+        n_pauses = body.count(",") + body.count(";") + body.count(".") + body.count("?") + body.count("!")
+        # Calibrated to VieNeu v3 Nano actual pace (~3.05 words/s + ~0.22s per internal comma/clause pause)
+        est_vi_dur = (words / 3.05) + (n_pauses * 0.22)
+        target_budget = max(acoustic.duration_s * 0.90, 0.72)
+        ratio = est_vi_dur / target_budget
+        if ratio > 1.02:
+            desired = max(base, min(ratio, 1.44))
+        elif ratio < 0.68:
+            desired = max(0.95, base * 0.94)
+        else:
+            desired = base
         if backlog >= 2:
-            sync *= 1.14
+            desired *= 1.12
         elif backlog == 1:
-            sync *= 1.06
-        return float(np.clip(base * sync, 0.90, 1.40))
+            desired *= 1.05
+        return float(np.clip(desired, 0.92, 1.46))
 
     def _profile_and_embed_sync(self, audio: np.ndarray) -> tuple[AcousticProfile, Optional[np.ndarray]]:
         """Read-only CPU feature extraction run concurrently with Metal GPU ASR (zero state mutation)."""
@@ -280,10 +290,10 @@ class RealtimeDubPipeline:
         t_start = time.time()
         audio = chunk.audio
 
-        # Only pass previous prompt when recent (<10s) and language is consistent
+        # Only pass previous prompt when recent (<8s), confident, and language is consistent
         now = time.time()
         prompt_to_use: Optional[str] = None
-        if self._last_src_prompt and (now - self._last_src_time) < 10.0:
+        if self._last_src_prompt and (now - self._last_src_time) < 8.0:
             if self.config.source_lang == "auto" or self.config.source_lang == self._last_src_lang:
                 prompt_to_use = self._last_src_prompt
 
@@ -318,7 +328,7 @@ class RealtimeDubPipeline:
                 available_voices=avail,
             )
 
-        self._last_src_prompt = asr_res.text
+        self._last_src_prompt = asr_res.text if asr_res.confidence >= 0.58 else ""
         self._last_src_lang = asr_res.language
         self._last_src_time = time.time()
 
@@ -412,6 +422,10 @@ class RealtimeDubPipeline:
         if age_s > 1.8:
             total_backlog = max(total_backlog, 2)
         target_speed = self._compute_sync_speed(tr_res.vi_text, acoustic_for_tts, total_backlog)
+        max_dur_budget: Optional[float] = None
+        if self.config.auto_time_sync:
+            slack = 0.88 if total_backlog >= 2 else (0.92 if total_backlog == 1 else 0.96)
+            max_dur_budget = max(acoustic_for_tts.duration_s * slack, 0.58)
         tts_res = await self.tts.synthesize(
             vi_text=tr_res.vi_text,
             emotion=tr_res.emotion,
@@ -428,6 +442,7 @@ class RealtimeDubPipeline:
             pinned_voice=pinned_voice,
             pitch_offset_st=pitch_offset_st,
             nano_steps=self.config.tts_nano_steps,
+            max_duration_s=max_dur_budget,
         )
 
         self._seq += 1
@@ -458,6 +473,30 @@ class RealtimeDubPipeline:
             pronoun_pair=tr_res.pronoun_pair,
         )
 
+    def _split_chunk_turns(self, chunk: UtteranceChunk) -> list[UtteranceChunk]:
+        if not self.config.speaker_tracking or chunk.duration_s < 1.25:
+            return [chunk]
+        sub_wavs = self.speakers.split_turn_changes(chunk.audio)
+        if len(sub_wavs) <= 1:
+            return [chunk]
+        return [
+            UtteranceChunk(audio=w, duration_s=len(w) / 16000.0, is_forced_split=chunk.is_forced_split)
+            for w in sub_wavs
+            if len(w) >= int(16000 * 0.40)
+        ] or [chunk]
+
+    async def process_utterance_multi(self, chunk: UtteranceChunk, backlog: int = 0) -> list[DubbedUtterance]:
+        sub_chunks = await asyncio.to_thread(self._split_chunk_turns, chunk)
+        outputs: list[DubbedUtterance] = []
+        for idx, sub in enumerate(sub_chunks):
+            eff_backlog = backlog + max(len(sub_chunks) - 1 - idx, 0)
+            stage1 = await self._run_stage1(sub, backlog=eff_backlog)
+            if stage1 is not None:
+                utt = await self._run_stage2(stage1)
+                if utt is not None:
+                    outputs.append(utt)
+        return outputs
+
     async def process_utterance(self, chunk: UtteranceChunk, backlog: int = 0) -> Optional[DubbedUtterance]:
         stage1 = await self._run_stage1(chunk, backlog=backlog)
         if stage1 is None:
@@ -468,15 +507,19 @@ class RealtimeDubPipeline:
         while self._running:
             try:
                 chunk = await self._raw_queue.get()
-                backlog = self._raw_queue.qsize()
-                item = await self._run_stage1(chunk, backlog=backlog)
-                if item is not None and self._running:
-                    if self._synth_queue.full():
-                        try:
-                            self._synth_queue.get_nowait()
-                        except asyncio.QueueEmpty:
-                            pass
-                    await self._synth_queue.put(item)
+                sub_chunks = await asyncio.to_thread(self._split_chunk_turns, chunk)
+                for idx, sub in enumerate(sub_chunks):
+                    if not self._running:
+                        break
+                    backlog = self._raw_queue.qsize() + max(len(sub_chunks) - 1 - idx, 0)
+                    item = await self._run_stage1(sub, backlog=backlog)
+                    if item is not None and self._running:
+                        if self._synth_queue.full():
+                            try:
+                                self._synth_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                pass
+                        await self._synth_queue.put(item)
             except asyncio.CancelledError:
                 break
             except Exception as exc:

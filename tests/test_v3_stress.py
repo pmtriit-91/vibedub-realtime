@@ -184,11 +184,115 @@ def test_4_bgm_vad_flush_and_config_migration():
     print("  PASSED!")
 
 
+def test_5_rapid_turn_split_and_zero_gender_crossover():
+    print("\n=== v3 Stress 5: Rapid <120ms Female<->Male Turn Split & Zero Gender Crossover ===")
+    st = SpeakerTracker(match_threshold=0.55, max_speakers=6)
+    st.warmup()
+
+    # Simulate rapid podcast/movie greeting with only 100ms gap (<300ms VAD silence threshold):
+    # Female: "Hi Phil!" + 100ms dip + Male: "Hi Becca!"
+    fem_hi = make_clip("Kyoko", "Hi Phil, how are you?", 185, 0.0)
+    male_hi = make_clip("Daniel", "Hi Becca, good to see you!", 185, 0.0)
+    gap_100ms = np.zeros(int(16000 * 0.10), dtype=np.float32)
+    merged_turn = np.concatenate([fem_hi, gap_100ms, male_hi])
+
+    parts = st.split_turn_changes(merged_turn)
+    print(f"  Merged rapid turn ({len(merged_turn)/16000:.2f}s) split into {len(parts)} sub-turns: {[round(len(p)/16000, 2) for p in parts]}")
+    assert len(parts) == 2, f"Expected 2 split turns on rapid Female->Male handoff, got {len(parts)}"
+
+    m1 = st.identify(parts[0], analyze_utterance(parts[0], 16000), tts_engine="vieneu_nano")
+    m2 = st.identify(parts[1], analyze_utterance(parts[1], 16000), tts_engine="vieneu_nano")
+    print(f"  Turn 1 -> {m1.profile.name} ({m1.profile.gender}, {m1.profile.voice_id})")
+    print(f"  Turn 2 -> {m2.profile.name} ({m2.profile.gender}, {m2.profile.voice_id})")
+    assert m1.profile.gender == "female", f"Expected female on Turn 1, got {m1.profile.gender}"
+    assert m2.profile.gender == "male", f"Expected male on Turn 2, got {m2.profile.gender}"
+    assert m1.profile.speaker_id != m2.profile.speaker_id
+
+    # Single-speaker sentence with natural internal pauses MUST NOT false-split
+    solo = make_clip("Daniel", "Phil, I have a very important question for you today.", 180, 0.0)
+    solo_parts = st.split_turn_changes(solo)
+    assert len(solo_parts) == 1, f"Single speaker sentence falsely split into {len(solo_parts)} parts!"
+    print("  PASSED!")
+
+
+async def test_6_english_slang_idioms_reflexive_and_modular_tts():
+    print("\n=== v3 Stress 6: English Slang ('Ghosting'), Reflexive 'Mình', Word-Boundary Emotions & Modular TTS ===")
+    from vibedub.tts_engine import ExpressiveVietnameseTTS, _apply_cinema_prosody_fast
+
+    tr = FilmTranslator()
+    try:
+        # Establish Male <-> Female hosts (Phil & Becca) and verify zero mid-scene pronoun flip-flopping
+        r1 = await tr.translate(
+            "Phil, I have a question for you. Have you ever ignored someone's message?",
+            "en", speaker_id="spk_1", speaker_name="Becca", speaker_gender="female",
+            addressee_id="spk_2", addressee_name="Phil", addressee_gender="male",
+        )
+        r2 = await tr.translate(
+            "I don't think so, I can't remember. What about you?",
+            "en", speaker_id="spk_2", speaker_name="Phil", speaker_gender="male",
+            addressee_id="spk_1", addressee_name="Becca", addressee_gender="female",
+        )
+        # Word-boundary emotion check: "someone's" must NOT trigger muffled `whisper`!
+        assert r1.emotion == "neutral", f"False emotion '{r1.emotion}' on 'someone\\'s message'"
+        assert r1.pronoun_pair == "Em → Anh" and r2.pronoun_pair == "Anh → Em"
+
+        # Slang & idiom checks from real BBC broadcast
+        cases = [
+            ("Ignoring someone without explaining why is called ghosting.", r"bóng ma|ma ám|ngó lơ ai đó lý do"),
+            ("with ghosting, which means ignoring someone without explaining why.", r"ngó lơ ai đó lý do|bóng ma"),
+            ("When is the most common time to be ghosted?", r"bóng ma|ma ám"),
+            ("But you can be ghosted by your friends too.", r"bóng ma|ma ám|\banh\s+cũng\b"),
+            ("is ignoring someone ever okay.", r"bao giờ cũng được"),
+            ("Being ghosted feels pretty rubbish.", r"rác rưởi|ma ám"),
+            ("Putting yourself directly in their path.", r"đặt\s+(?:tôi|em|anh)\s+vào\s+con\s+đường"),
+            ("Researchers have been investigating the psychology of ghosting.", r"bóng ma|ma ám"),
+            ("Thanks for joining us and goodbye. Bye.", r"__NEVER__"),
+        ]
+        for src, forbidden_pat in cases:
+            res = await tr.translate(
+                src, "en", speaker_id="spk_1", speaker_name="Becca", speaker_gender="female",
+                addressee_id="spk_2", addressee_name="Phil", addressee_gender="male",
+            )
+            print(f"  EN: {src}\n  VI ({res.emotion}, {int(res.latency_s*1000)}ms): {res.vi_text}")
+            assert not re.search(forbidden_pat, res.vi_text, re.IGNORECASE), (
+                f"Forbidden mistranslation /{forbidden_pat}/ found in: {res.vi_text}"
+            )
+            if "Researchers" in src:
+                assert res.emotion == "neutral", f"'nghiên cứu' triggered false emotion: {res.emotion}"
+            if "Thanks for joining" in src:
+                assert res.emotion != "sad", f"Polite sign-off falsely marked 'sad': {res.emotion}"
+    finally:
+        await tr.close()
+
+    # Verify WSOLA duration fit & modular custom TTS backend hook
+    tts = ExpressiveVietnameseTTS()
+
+    async def _dummy_free_backend(text: str, **kwargs):
+        sr = 24000
+        t = np.linspace(0, 2.8, int(sr * 2.8), dtype=np.float32)
+        # Voiced harmonic wave with an internal 300ms pause in the middle
+        wav = (0.25 * np.sin(2 * np.pi * 180.0 * t)).astype(np.float32)
+        wav[int(sr * 1.1) : int(sr * 1.45)] = 0.0
+        return wav, sr, "CustomFreeVoice"
+
+    tts.register_backend("custom_free", _dummy_free_backend, voices=[("Custom Free 1", "cf_1")])
+    assert tts.list_voice_ids("custom_free") == ["cf_1"]
+    syn = await tts.synthesize("Xin chào các bạn.", engine="custom_free", max_duration_s=2.1)
+    print(f"  Modular TTS hook + WSOLA fit: engine={syn.engine_used}, voice={syn.voice_used}, dur={syn.duration_s}s (budget=2.1s)")
+    assert syn.voice_used == "CustomFreeVoice"
+    assert syn.sample_rate == 48000
+    assert syn.duration_s <= 2.20, f"WSOLA time-sync exceeded budget: {syn.duration_s}s"
+    await tts.close()
+    print("  PASSED!")
+
+
 async def main():
     test_1_single_speaker_never_flips_under_bgm_and_emotions()
     test_2_three_speakers_clean_separation_and_return()
     await test_3_japanese_8_turn_natural_context_and_pronouns()
     test_4_bgm_vad_flush_and_config_migration()
+    test_5_rapid_turn_split_and_zero_gender_crossover()
+    await test_6_english_slang_idioms_reflexive_and_modular_tts()
     print("\n============================================================")
     print("ALL VIBEDUB v3 REAL-WORLD STRESS TESTS PASSED 100%!")
     print("============================================================")

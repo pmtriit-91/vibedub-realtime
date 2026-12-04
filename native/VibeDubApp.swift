@@ -926,8 +926,8 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         stateLock.lock()
         let meta = latestPendingMeta
         latestPendingMeta = nil
-        // Hard anti-pileup cap: never allow >2 unplayed clips waiting behind the active clip!
-        if dubQueue.count >= 2 {
+        // Hard anti-pileup cap: never allow >3 unplayed clips waiting behind the active clip!
+        if dubQueue.count >= 3 {
             dubQueue.removeFirst()
         }
         dubQueue.append(QueuedDubClip(meta: meta, buffer: pcmBuf))

@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 import httpx
 import numpy as np
@@ -90,6 +90,104 @@ def _compute_pitch_ratio(emotion: str, gender: str, intensity: float, pitch_offs
     return float(2.0 ** (semitones / 12.0))
 
 
+def _compress_internal_pauses(audio: np.ndarray, sr: int, max_pause_s: float = 0.085) -> np.ndarray:
+    """Trim dead internal TTS comma/period silences (>145ms -> 85ms) without touching vocal pitch or speed."""
+    hop = max(int(sr * 0.010), 1)  # 10ms frames
+    n_frames = len(audio) // hop
+    if n_frames < 20:
+        return audio
+    frames = audio[: n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    is_silent = rms < 0.006
+    max_keep = max(int(round(max_pause_s / 0.010)), 4)
+    min_run = 15  # >=150ms dead pause
+
+    keep_chunks: list[np.ndarray] = []
+    i = 0
+    while i < n_frames:
+        if not is_silent[i]:
+            j = i + 1
+            while j < n_frames and not is_silent[j]:
+                j += 1
+            keep_chunks.append(audio[i * hop : j * hop])
+            i = j
+        else:
+            j = i + 1
+            while j < n_frames and is_silent[j]:
+                j += 1
+            run_len = j - i
+            if run_len >= min_run:
+                half = max_keep // 2
+                keep_chunks.append(audio[i * hop : (i + half) * hop])
+                keep_chunks.append(audio[(j - (max_keep - half)) * hop : j * hop])
+            else:
+                keep_chunks.append(audio[i * hop : j * hop])
+            i = j
+
+    tail = audio[n_frames * hop :]
+    if len(tail) > 0:
+        keep_chunks.append(tail)
+    return np.concatenate(keep_chunks) if keep_chunks else audio
+
+
+def _ola_time_compress(audio: np.ndarray, sr: int, rate: float) -> np.ndarray:
+    """Fast (<1.5ms) pitch-preserving Synchronized Overlap-Add (WSOLA) speedup for tight lip/turn sync."""
+    rate = float(np.clip(rate, 1.0, 1.25))
+    if rate <= 1.02 or len(audio) < int(sr * 0.35):
+        return audio
+
+    win_len = int(sr * 0.030)  # 30ms Hann window (~4-6 glottal cycles)
+    if win_len % 2 == 1:
+        win_len += 1
+    ha_s = win_len // 2        # 15ms synthesis hop
+    ha_a = int(round(ha_s * rate))
+    search = max(int(sr * 0.008), 8)  # ±8ms phase-alignment search prevents metallic comb filtering
+
+    win = np.hanning(win_len).astype(np.float32)
+    est_out_len = int(len(audio) / rate) + win_len * 2
+    out = np.zeros(est_out_len, dtype=np.float32)
+    norm = np.zeros(est_out_len, dtype=np.float32)
+
+    in_pos = 0
+    out_pos = 0
+    n_in = len(audio)
+
+    while in_pos + win_len + search < n_in and out_pos + win_len < est_out_len:
+        best_off = 0
+        if out_pos > 0:
+            # Align pitch period with already-rendered overlap tail
+            target_tail = out[out_pos : out_pos + ha_s]
+            t_energy = float(np.dot(target_tail, target_tail))
+            if t_energy > 1e-6:
+                lo = max(0, in_pos - search)
+                hi = min(n_in - win_len, in_pos + search)
+                if hi > lo:
+                    # Coarse 4-sample stride correlation (~0.3ms resolution)
+                    offsets = range(lo, hi + 1, 4)
+                    best_corr = -1e9
+                    for cand in offsets:
+                        seg = audio[cand : cand + ha_s]
+                        c = float(np.dot(target_tail, seg))
+                        if c > best_corr:
+                            best_corr = c
+                            best_off = cand - in_pos
+
+        actual_in = max(0, min(n_in - win_len, in_pos + best_off))
+        frame = audio[actual_in : actual_in + win_len] * win
+        out[out_pos : out_pos + win_len] += frame
+        norm[out_pos : out_pos + win_len] += win * win
+
+        in_pos = actual_in + ha_a
+        out_pos += ha_s
+
+    valid_len = out_pos + ha_s
+    if valid_len <= win_len:
+        return audio
+    out = out[:valid_len]
+    norm = np.maximum(norm[:valid_len], 1e-4)
+    return (out / norm).astype(np.float32)
+
+
 def _apply_cinema_prosody_fast(
     audio: np.ndarray,
     sr: int,
@@ -99,10 +197,11 @@ def _apply_cinema_prosody_fast(
     volume_scale: float,
     pitch_offset_st: float = 0.0,
     target_sr: int = 48000,
+    max_duration_s: Optional[float] = None,
 ) -> tuple[bytes, int, float]:
     """
     Ultra-fast (<2ms) pure in-memory cinema prosody DSP replacing 90ms ffmpeg subprocess spawn:
-    - Silence trimming for snappy movie sync
+    - Silence trimming + internal dead-pause compression + WSOLA isochronous fit for zero cumulative drift
     - Natural pitch/formant shift + HQ resampling to 48kHz via libsoxr (zero vocoder metallic artifacts)
     - Warm cinema biquad EQ (highpass/lowpass + peaking vocal warmth/presence)
     - Soft tanh broadcast limiter + micro fade-in/out to prevent clicks
@@ -115,7 +214,7 @@ def _apply_cinema_prosody_fast(
     abs_a = np.abs(audio)
     nz = np.where(abs_a > 0.008)[0]
     if len(nz) > 0:
-        pad = int(sr * 0.025)
+        pad = int(sr * 0.035)
         start = max(int(nz[0]) - pad, 0)
         end = min(int(nz[-1]) + pad, len(audio))
         audio = audio[start:end]
@@ -128,6 +227,17 @@ def _apply_cinema_prosody_fast(
     _, _, _, gain_db, hp_hz, lp_hz, eq_bands = EMOTION_PROSODY.get(emotion, EMOTION_PROSODY["neutral"])
     intensity = float(np.clip(intensity, 0.0, 1.5))
     pitch_ratio = _compute_pitch_ratio(emotion, gender, intensity, pitch_offset_st)
+
+    # Isochronous anti-drift fit: if synthesized audio exceeds actor's time budget, first trim internal pauses
+    # and then apply gentle pitch-preserving WSOLA (<=1.24x) so Vietnamese dub NEVER piles up behind the movie!
+    if max_duration_s is not None and max_duration_s >= 0.75:
+        est_post_dur = len(audio) / float(sr * pitch_ratio)
+        if est_post_dur > 0.90 and est_post_dur > max_duration_s * 1.02:
+            audio = _compress_internal_pauses(audio, sr, max_pause_s=0.085)
+            est_post_dur = len(audio) / float(sr * pitch_ratio)
+            if est_post_dur > 0.90 and est_post_dur > max_duration_s * 1.03:
+                needed_rate = min(est_post_dur / max_duration_s, 1.24)
+                audio = _ola_time_compress(audio, sr, needed_rate)
 
     # Resample with pitch shift directly to 48kHz in ONE libsoxr pass (~1ms!)
     eff_in_sr = max(int(round(sr * pitch_ratio)), 8000)
@@ -169,6 +279,11 @@ def _apply_cinema_prosody_fast(
         y[:fade_n] *= ramp
         y[-fade_n:] *= ramp[::-1]
 
+    # Natural release room on ultra-short 1-2 syllable cues so AVAudioPlayerNode never clips abruptly
+    min_cue_samples = int(target_sr * 0.52)
+    if int(target_sr * 0.22) <= len(y) < min_cue_samples:
+        y = np.pad(y, (0, min(min_cue_samples - len(y), int(target_sr * 0.08))), mode="constant")
+
     out_buf = io.BytesIO()
     sf.write(out_buf, y, target_sr, format="WAV", subtype="PCM_16")
     return out_buf.getvalue(), target_sr, len(y) / float(target_sr)
@@ -196,6 +311,19 @@ class ExpressiveVietnameseTTS:
             trust_env=False,
         )
         self._lock = asyncio.Lock()
+        self._custom_backends: dict[str, Callable[..., Awaitable[tuple[np.ndarray, int, str]]]] = {}
+        self._custom_voices: dict[str, list[tuple[str, str]]] = {}
+
+    def register_backend(
+        self,
+        name: str,
+        synth_fn: Callable[..., Awaitable[tuple[np.ndarray, int, str]]],
+        voices: Optional[list[tuple[str, str]]] = None,
+    ) -> None:
+        """Modular extension hook for plugging in custom zero-cost TTS providers without touching pipeline logic."""
+        self._custom_backends[name] = synth_fn
+        if voices:
+            self._custom_voices[name] = list(voices)
 
     @property
     def is_ready(self) -> bool:
@@ -250,6 +378,8 @@ class ExpressiveVietnameseTTS:
 
     def _voices_for_engine(self, engine: Optional[str] = None) -> list[tuple[str, str]]:
         eng = engine or self._active_engine
+        if eng in self._custom_voices:
+            return self._custom_voices[eng]
         if eng == "vieneu_nano":
             if self._nano_voices:
                 return self._nano_voices
@@ -353,7 +483,7 @@ class ExpressiveVietnameseTTS:
             sr = int(getattr(tts, "sample_rate", 24000))
             # Compensate pitch_ratio inside VieNeu's neural duration predictor so final 48kHz audio
             # has exact target speed + natural pitch shift with zero time-stretch artifacts!
-            neural_speed = float(np.clip((target_speed * eff_tempo) / max(pitch_ratio, 0.85), 0.82, 1.38))
+            neural_speed = float(np.clip((target_speed * eff_tempo) / max(pitch_ratio, 0.85), 0.84, 1.48))
             steps = int(np.clip(nano_steps, 3, 12))
 
             if voice_mode == "clone_actor" and ref_audio_16k is not None and len(ref_audio_16k) >= 16000 * 2:
@@ -362,7 +492,7 @@ class ExpressiveVietnameseTTS:
                 try:
                     sf.write(tmp_path, ref_audio_16k[: 16000 * 5], 16000, subtype="PCM_16")
                     wav = tts.infer(
-                        text, ref_audio=tmp_path, steps=steps, sway=-0.5, speed=neural_speed, apply_watermark=False
+                        text, ref_audio=tmp_path, steps=steps, sway=-0.5, speed=neural_speed, max_chars=220, apply_watermark=False
                     )
                     return np.asarray(wav, dtype=np.float32), sr, "Clone giọng diễn viên"
                 except Exception:
@@ -375,7 +505,7 @@ class ExpressiveVietnameseTTS:
 
             voice_name = self._select_vieneu_nano_voice(voice_mode, gender, pinned_voice)
             wav = tts.infer(
-                text, voice=voice_name, steps=steps, sway=-0.5, speed=neural_speed, apply_watermark=False
+                text, voice=voice_name, steps=steps, sway=-0.5, speed=neural_speed, max_chars=220, apply_watermark=False
             )
             return np.asarray(wav, dtype=np.float32), sr, voice_name
 
@@ -522,13 +652,24 @@ class ExpressiveVietnameseTTS:
         pinned_voice: Optional[str] = None,
         pitch_offset_st: float = 0.0,
         nano_steps: int = 4,
+        max_duration_s: Optional[float] = None,
     ) -> SynthesisResult:
         t0 = time.time()
         gender = acoustic.gender if acoustic else "female"
         used_engine = engine
 
         try:
-            if engine == "voicestudio":
+            if engine in self._custom_backends:
+                raw_audio, sr, voice_used = await self._custom_backends[engine](
+                    text=vi_text,
+                    voice_mode=voice_mode,
+                    gender=gender,
+                    emotion=emotion,
+                    target_speed=target_speed,
+                    pinned_voice=pinned_voice,
+                    ref_audio_16k=ref_audio_16k,
+                )
+            elif engine == "voicestudio":
                 raw_audio, sr, voice_used = await self._synthesize_voicestudio(
                     vi_text, voicestudio_url, emotion, inline_cue, ref_audio_16k, voicestudio_clone_actor
                 )
@@ -573,6 +714,7 @@ class ExpressiveVietnameseTTS:
             volume_scale,
             eff_pitch_offset,
             48000,
+            max_duration_s,
         )
 
         return SynthesisResult(

@@ -20,18 +20,27 @@ class AcousticProfile:
 
 
 def _estimate_f0_frames(audio: np.ndarray, sr: int = 16000) -> tuple[np.ndarray, float]:
-    """Fast autocorrelation-based F0 tracker for voiced speech frames (75 Hz - 380 Hz)."""
-    frame_len = int(sr * 0.032)  # 32ms
+    """
+    Window-normalized McLeod Pitch Method (MPM) F0 tracker for voiced speech frames (75 Hz - 360 Hz).
+    Compensates Hann window lag decay and selects the shortest-lag prominent peak (>=0.82x max)
+    to avoid both octave-doubling on male voices and subharmonic halving on female voices.
+    """
+    frame_len = int(sr * 0.036)  # 36ms
     hop = int(sr * 0.016)        # 16ms
     if len(audio) < frame_len:
         return np.array([], dtype=np.float32), 0.0
 
-    min_lag = int(sr / 380.0)    # ~42 samples
+    min_lag = int(sr / 360.0)    # ~44 samples
     max_lag = int(sr / 75.0)     # ~213 samples
+
+    nfft = 1 << (frame_len * 2 - 1).bit_length()
+    window = np.hanning(frame_len).astype(np.float32)
+    w_spec = np.fft.rfft(window, n=nfft)
+    w_ac = np.fft.irfft(w_spec * np.conj(w_spec), n=nfft)[: max_lag + 2]
+    w_ac = np.maximum(w_ac / max(float(w_ac[0]), 1e-9), 0.20)
 
     f0s: list[float] = []
     total_active = 0
-    window = np.hanning(frame_len).astype(np.float32)
 
     for start in range(0, len(audio) - frame_len, hop):
         frame = audio[start : start + frame_len]
@@ -40,28 +49,32 @@ def _estimate_f0_frames(audio: np.ndarray, sr: int = 16000) -> tuple[np.ndarray,
             continue
         total_active += 1
         x = (frame - np.mean(frame)) * window
-        # Fast FFT autocorrelation
-        nfft = 1 << (frame_len * 2 - 1).bit_length()
         spec = np.fft.rfft(x, n=nfft)
-        ac = np.fft.irfft(spec * np.conj(spec), n=nfft)[: max_lag + 1]
+        ac = np.fft.irfft(spec * np.conj(spec), n=nfft)[: max_lag + 2]
         if ac[0] <= 1e-8:
             continue
-        ac_norm = ac / ac[0]
+        ac_norm = np.clip((ac / ac[0]) / w_ac, -1.0, 1.0)
         segment = ac_norm[min_lag : max_lag + 1]
-        if len(segment) == 0:
+        if len(segment) < 3:
             continue
-        peak_idx = int(np.argmax(segment))
-        peak_val = float(segment[peak_idx])
-        if peak_val >= 0.42:
-            lag = min_lag + peak_idx
-            # Parabolic interpolation around peak
-            if 0 < lag < len(ac_norm) - 1:
-                y0, y1, y2 = ac_norm[lag - 1], ac_norm[lag], ac_norm[lag + 1]
-                denom = (y0 - 2 * y1 + y2)
+        max_val = float(np.max(segment))
+        if max_val >= 0.46:
+            thresh = 0.82 * max_val
+            chosen_idx = int(np.argmax(segment))
+            for k in range(1, len(segment) - 1):
+                if segment[k] >= thresh and segment[k] >= segment[k - 1] and segment[k] >= segment[k + 1]:
+                    chosen_idx = k
+                    break
+            lag = float(min_lag + chosen_idx)
+            idx_i = int(round(lag))
+            if 0 < idx_i < len(ac_norm) - 1:
+                y0, y1, y2 = float(ac_norm[idx_i - 1]), float(ac_norm[idx_i]), float(ac_norm[idx_i + 1])
+                denom = (y0 - 2.0 * y1 + y2)
                 if abs(denom) > 1e-9:
-                    lag = lag + 0.5 * (y0 - y2) / denom
+                    delta = float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5))
+                    lag = idx_i + delta
             f0 = sr / max(lag, 1.0)
-            if 75.0 <= f0 <= 380.0:
+            if 75.0 <= f0 <= 360.0:
                 f0s.append(float(f0))
 
     voiced_ratio = len(f0s) / max(total_active, 1)

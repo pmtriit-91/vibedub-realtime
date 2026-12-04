@@ -4,7 +4,7 @@ from dataclasses import dataclass, asdict
 from typing import Literal, Optional
 
 
-CONFIG_SCHEMA_VERSION = 3
+CONFIG_SCHEMA_VERSION = 4
 
 SourceLang = Literal["auto", "en", "zh", "ja", "ru"]
 VoiceMode = Literal["auto_gender", "female_north", "female_south", "male_north", "male_south", "clone_actor"]
@@ -41,19 +41,19 @@ LATENCY_PRESETS: dict[str, dict] = {
     "ultra_fast": {
         "whisper_model": "mlx-community/whisper-small-mlx",
         "min_silence_ms": 250,
-        "max_utterance_s": 3.5,
+        "max_utterance_s": 4.0,
         "tts_nano_steps": 3,
     },
     "balanced": {
         "whisper_model": "mlx-community/whisper-small-mlx",
         "min_silence_ms": 300,
-        "max_utterance_s": 3.8,
+        "max_utterance_s": 4.9,
         "tts_nano_steps": 4,
     },
     "high_accuracy": {
         "whisper_model": "mlx-community/whisper-large-v3-turbo",
         "min_silence_ms": 350,
-        "max_utterance_s": 4.5,
+        "max_utterance_s": 5.4,
         "tts_nano_steps": 5,
     },
 }
@@ -101,7 +101,7 @@ class DubConfig:
     # VAD tuning (v3 BGM-resilient clause-safe defaults)
     vad_threshold: float = 0.48
     min_silence_ms: int = 300
-    max_utterance_s: float = 3.8
+    max_utterance_s: float = 4.9
     min_utterance_s: float = 0.42
 
     # Overlay HUD settings
@@ -129,7 +129,7 @@ class DubConfig:
     def migrate_from_disk(self, saved: dict) -> "DubConfig":
         """Load saved user preferences while migrating broken v1/v2 thresholds & models cleanly."""
         old_ver = int(saved.get("schema_version") or 0)
-        if old_ver < CONFIG_SCHEMA_VERSION:
+        if old_ver < 3:
             # Drop stale v1/v2 tuning values that caused voice flipping, sentence chopping & poor JA ASR
             for stale_key in (
                 "speaker_match_threshold",
@@ -144,6 +144,9 @@ class DubConfig:
                 "speech_speed_base",
             ):
                 saved.pop(stale_key, None)
+        elif old_ver < CONFIG_SCHEMA_VERSION:
+            if float(saved.get("max_utterance_s", 4.8)) <= 3.9:
+                saved.pop("max_utterance_s", None)
         self.update(saved)
         self.schema_version = CONFIG_SCHEMA_VERSION
         return self

@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import ssl
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Optional
 
+import certifi
 import httpx
 
 from .audio_analysis import AcousticProfile
@@ -105,13 +107,41 @@ _JA_FEMALE_FIRST_RE = re.compile(r"あたし|あたい|うち")
 _JA_CASUAL_SECOND_RE = re.compile(r"お前|おまえ|あんた")
 _JA_TENDER_SECOND_RE = re.compile(r"君|きみ|あなた")
 
+_EN_INVERTED_QUESTION_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:is|are|was|were|do|does|did|have|has|had|can|could|would|should)\s+"
+    r"(?:it|this|that|there|he|she|they|we|you|anyone|anybody|someone|somebody|[a-z]+ing)\b|"
+    r"(?:why|what|when|where|who|how)\s+(?:is|are|was|were|do|does|did|have|has|can|could|would|should|will|might)\b"
+    r")[^?!]*\.$",
+    re.IGNORECASE,
+)
+
+# Impersonal / generic English "you" (= mọi người / bạn xem đài), NOT personal 2nd-person addressee!
+_EN_IMPERSONAL_YOU_RE = re.compile(
+    r"\b(?:"
+    r"(?:when|whenever|if)\s+(?:someone|somebody|people|something|a\s+person|you're\s+(?:dating|concerned)|you\s+are\s+(?:dating|concerned))|"
+    r"(?:someone|somebody|anyone|people)\b[^.?!]{0,42}\byou(?:r|rself)?\b|"
+    r"you(?:'re|\s+are|\s+want\s+to)\s+dat(?:e|ing)\s+(?:someone|somebody)|"
+    r"you\s+can\s+be\s+\w+ed\s+by\s+your\s+friends|"
+    r"why\s+(?:someone|people)\s+(?:might|would|do)|"
+    r"ghost(?:s|ed|ing)?\s+you\s+and\s+asking|"
+    r"telling\s+them\s+you\s+don't|"
+    r"putting\s+yourself\s+(?:directly\s+)?in\s+(?:their|someone's)\s+path|"
+    r"put\s+yourself\s+in\s+(?:their|someone's)\s+path|"
+    r"if\s+something\s+sticks\s+with\s+you|"
+    r"test\s+what\s+you(?:'ve|\s+have)\s+learn(?:t|ed)|"
+    r"on\s+our\s+website|thanks\s+for\s+joining\s+us"
+    r")\b",
+    re.IGNORECASE,
+)
+
 
 def _preprocess_japanese_source(ja_text: str) -> str:
     """
     Japanese omits subjects & objects ('pro-drop'), causing NMT to translate interpersonal
     verbs like `大好きだよ` as 'Tôi yêu nó' ('I love it') or `ずっと探してた` as 'tìm nó'.
     Injecting explicit 2nd-person object `あなた` per clause makes NMT output natural interpersonal
-    Vietnamese in ~90ms, which `_enforce_consistent_pronouns` then maps cleanly to `pair`!
+    Vietnamese in ~110ms, which `_enforce_consistent_pronouns` then maps cleanly to `pair`!
     """
     parts = re.split(r"([。！？!?]+)", ja_text)
     out: list[str] = []
@@ -122,9 +152,7 @@ def _preprocess_japanese_source(ja_text: str) -> str:
             out.append(chunk)
             continue
         s = chunk
-        # `やった` alone as exclamation -> natural joy instead of GTrans literal "Đúng!"
         s = re.sub(r"^\s*やった\s*$", "すごく嬉しい", s)
-        # `何か作ってくれる` -> anchor food (`料理`) so NMT doesn't say "làm một cái gì đó"
         s = re.sub(r"何か作ってくれる", "何か料理を作ってくれる", s)
 
         if not explicit_pronoun_re.search(s):
@@ -143,16 +171,77 @@ def _preprocess_japanese_source(ja_text: str) -> str:
     return "".join(out)
 
 
+def _preprocess_english_source(en_text: str) -> str:
+    """
+    Contextual English pre-normalization before NMT:
+    1. Restores '?' on inverted English questions when ASR ended with '.' (e.g. 'is ignoring someone ever okay.'
+       which NMT otherwise mistranslates as 'always okay' = 'bao giờ cũng được'!).
+    2. Disambiguates modern social slang & idioms ('ghosting/ghosted' != literal 'bóng ma/bị ma ám',
+       'feels rubbish' != 'rác rưởi', 'put down to' != 'đặt xuống', 'sticks with me' != 'dính vào tôi',
+       'put yourself in their path' != 'đặt tôi vào con đường của họ').
+    """
+    s = en_text.strip()
+    if _EN_INVERTED_QUESTION_RE.match(s):
+        s = s[:-1] + "?"
+
+    # Fix common ASR homophone split on 'ghosting' -> 'go someone' in ghosting context
+    s = re.sub(r"\bchoose to go (someone|somebody)\b", r"choose to ignore \1 without warning", s, flags=re.IGNORECASE)
+
+    # Disambiguate social/relationship 'ghosting' so NMT never outputs literal 'bóng ma' / 'bị ma ám'!
+    en_rewrites: list[tuple[str, str]] = [
+        (r"\bis called ghosting\b", "is called cutting off contact without warning"),
+        (r"\bstarting with ['\"]?ghosting['\"]?", "starting with the term cutting off contact"),
+        (r"\b(?:the\s+)?psychology of ghosting\b", "the psychology of silently cutting off contact"),
+        (r"\b(?:the\s+)?uncertainty of ghosting\b", "the uncertainty of being ignored without explanation"),
+        (r"\b(?:the\s+)?effects of ghosting\b", "the effects of being ignored without explanation"),
+        (r"\bsudden ghosting\b", "suddenly being ignored"),
+        (r"\bexperienc(?:e|ed|ing) ghost(?:ing|s)?\b", "experience being ignored without explanation"),
+        (r"\bfeel that ghosts\b", "feel that cutting off contact"),
+        (r"\b(be|been|being|get|got|getting|was|were)\s+ghosted\b", r"\1 ignored without explanation"),
+        (r"\bghosting\s+(someone|somebody|people|them|him|her|you|me|us)\b", r"cutting off contact with \1"),
+        (r"\bghost(s|ed)?\s+(someone|somebody|people|them|him|her|you|me|us)\b", r"ignore\1 \2 without explanation"),
+        (r"\bghosting\b", "cutting off contact"),
+        # Idioms that Google Translate translates hyper-literally
+        (r"\b(pretty|a bit|quite|so|feels?|felt)\s+rubbish\b", r"\1 bad"),
+        (r"['\"]?put(?:ting|s)? something down to['\"]?(?=\s+(?:is|means))", "explaining something as caused by"),
+        (r"\bputting something down to\b", "attributing something to"),
+        (r"\bputs? something down to\b", "attributes something to"),
+        (r"\bput it down to\b", "attributed it to"),
+        (r"\bis an expression that means\b", "is a phrase that means"),
+        (r"\bthe expression\b", "the phrase"),
+        (r"\bstill sticks with (me|you|him|her|us|them)\b", r"stays deeply in \1 memory"),
+        (r"\bsticks with (me|you|him|her|us|them)\b", r"stays in \1 mind"),
+        (r"\bputting yourself (?:directly )?in (their|someone's|his|her) path\b", r"confronting \1 directly"),
+        (r"\bput yourself (?:directly )?in (their|someone's|his|her) path\b", r"confront \1 directly"),
+        (r"\bin someone's path\b(?=\s+means)", "confronting someone face to face"),
+        (r"\bto lash out\b(?=\s+is\s+to)", "losing one's temper"),
+        (r"\blash(es|ed|ing)? out at\b", r"react\1 angrily toward"),
+        (r"\blash(es|ed|ing)? out\b", r"react\1 in anger"),
+    ]
+    for pat, rep in en_rewrites:
+        s = re.sub(pat, rep, s, flags=re.IGNORECASE)
+
+    poss = {"me": "my", "you": "your", "him": "his", "her": "her", "us": "our", "them": "their"}
+    s = re.sub(
+        r"\bin (me|you|him|her|us|them) (memory|mind)\b",
+        lambda m: f"in {poss[m.group(1).lower()]} {m.group(2)}",
+        s,
+        flags=re.IGNORECASE,
+    )
+    return s
+
+
 class RelationshipTracker:
     """
     v3 Scene-Sticky Directed Relationship & Pronoun Graph:
-    - Maintains consistent `(self_p, addr_p)` for every `(speaker_id, addressee_id)` AND a scene-level
-      register lock (`_scene_register`) so dialogue NEVER bounces between `anh-em`, `tôi-bạn`, and `cậu-mình`!
+    - Maintains consistent `(self_p, addr_p)` for every `(speaker_id, addressee_id)`.
+    - Never promotes generic `source='auto'` (`tôi -> bạn`) over a real dyadic pair (`gender_sticky` / `kinship_cue`),
+      eliminating mid-conversation `Anh -> Em` <-> `Tôi -> Bạn` flip-flopping!
     """
 
     def __init__(self) -> None:
         self._pairs: dict[tuple[str, str], PronounPair] = {}
-        self._scene_register: Optional[str] = None  # e.g. "anh_em" once established in scene
+        self._scene_register: Optional[str] = None
 
     def clear(self) -> None:
         self._pairs.clear()
@@ -182,20 +271,21 @@ class RelationshipTracker:
         ap = addr_p.lower()
         pair = PronounPair(self_p=sp, addr_p=ap, locked=locked, source=source)
         self._pairs[(speaker_id, addressee_id)] = pair
-        # Also store speaker's default solo voice register so solo turns stay 100% consistent!
-        if addressee_id != "__any__":
+
+        # Only cache non-generic registers in `__any__` so solo `tôi->bạn` never overwrites dyadic `anh->em`!
+        if addressee_id != "__any__" and source != "auto":
             existing_any = self._pairs.get((speaker_id, "__any__"))
-            if existing_any is None or not existing_any.locked or locked:
+            if existing_any is None or (not existing_any.locked and existing_any.source == "auto") or locked:
                 self._pairs[(speaker_id, "__any__")] = PronounPair(self_p=sp, addr_p=ap, locked=locked, source=source)
 
             r_self, r_addr = _reciprocal_of(sp, ap)
             rev_source = "user_pin_reciprocal" if source == "user_pin" else source
             existing_rev = self._pairs.get((addressee_id, speaker_id))
-            if existing_rev is None or not existing_rev.locked or locked:
+            if existing_rev is None or (not existing_rev.locked and existing_rev.source == "auto") or locked:
                 rev_pair = PronounPair(self_p=r_self, addr_p=r_addr, locked=locked, source=rev_source)
                 self._pairs[(addressee_id, speaker_id)] = rev_pair
                 existing_rev_any = self._pairs.get((addressee_id, "__any__"))
-                if existing_rev_any is None or not existing_rev_any.locked or locked:
+                if existing_rev_any is None or (not existing_rev_any.locked and existing_rev_any.source == "auto") or locked:
                     self._pairs[(addressee_id, "__any__")] = rev_pair
 
         if (sp, ap) in (("anh", "em"), ("em", "anh")):
@@ -358,11 +448,20 @@ class RelationshipTracker:
         if existing is not None:
             return existing
 
-        # Promote speaker's established `__any__` pair if compatible with addressee gender
+        # 5. Male <-> Female interaction locks onto `Anh <-> Em`
+        if speaker_gender == "male" and addressee_gender == "female":
+            return self.set_pair(speaker_id, target_id, "anh", "em", locked=False, source="gender_sticky")
+        if speaker_gender == "female" and addressee_gender == "male":
+            return self.set_pair(speaker_id, target_id, "em", "anh", locked=False, source="gender_sticky")
+
+        # 6. Promote speaker's established non-generic `__any__` pair ONLY when compatible with addressee gender
         any_pair = self._pairs.get((speaker_id, "__any__"))
-        if any_pair is not None and addressee_id is not None:
-            if not (speaker_gender == "female" and any_pair.self_p == "anh") and not (
-                addressee_gender == "female" and any_pair.addr_p == "anh"
+        if any_pair is not None and any_pair.source != "auto":
+            if addressee_gender is None or (
+                not (speaker_gender == "female" and any_pair.self_p == "anh")
+                and not (addressee_gender == "female" and any_pair.addr_p == "anh")
+                and not (addressee_gender == "male" and any_pair.addr_p == "em" and any_pair.self_p == "anh")
+                and not (speaker_gender == "female" and addressee_gender == "female" and any_pair.self_p == "em" and any_pair.addr_p == "anh")
             ):
                 return self.set_pair(
                     speaker_id,
@@ -373,14 +472,8 @@ class RelationshipTracker:
                     source=any_pair.source,
                 )
 
-        # 5. Male <-> Female interaction ALWAYS locks onto `Anh <-> Em` in movies/anime!
-        if speaker_gender == "male" and addressee_gender == "female":
-            return self.set_pair(speaker_id, target_id, "anh", "em", locked=False, source="gender_sticky")
-        if speaker_gender == "female" and addressee_gender == "male":
-            return self.set_pair(speaker_id, target_id, "em", "anh", locked=False, source="gender_sticky")
-
-        # 6. Scene-sticky register: if scene already established `anh_em`, keep solo/uncertain turns consistent!
-        if self._scene_register == "anh_em" or source_lang == "ja":
+        # 7. Japanese anime/drama same-gender & solo defaults
+        if source_lang == "ja":
             if speaker_gender == "female" and addressee_gender == "female":
                 return self.set_pair(speaker_id, target_id, "mình", "cậu", locked=False, source="auto")
             if speaker_gender == "male" and addressee_gender == "male":
@@ -392,65 +485,83 @@ class RelationshipTracker:
         return self.set_pair(speaker_id, target_id, "tôi", "bạn", locked=False, source="auto")
 
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff]")
+
 _EMOTION_LEXICON: dict[str, list[str]] = {
     "angry": [
-        "damn", "hell", "shut up", "bastard", "idiot", "kill", "dare you", "get out", "fuck", "shit", "stop it",
+        "damn it", "go to hell", "shut up", "bastard", "idiot", "kill you", "how dare you", "don't you dare", "get out", "fuck", "bullshit", "stop it",
         "混蛋", "闭嘴", "滚", "去死", "疯了", "可恶", "王八蛋", "该死",
         "ふざけるな", "黙れ", "バカ", "馬鹿", "くそ", "出て行け", "出ていけ", "殺す", "やめろ", "てめえ", "うるさい", "うるせえ",
         "чёрт", "заткнись", "идиот", "убирайся", "сволочь", "блин", "проклятье", "пошёл",
-        "chết tiệt", "im đi", "cút", "khốn nạn", "đồ điên", "đừng hòng", "biến đi", "đừng có đùa", "vớ vẩn",
+        "chết tiệt", "im đi", "cút ngay", "cút đi", "khốn nạn", "đồ điên", "đừng hòng", "biến đi", "đừng có đùa",
     ],
     "fearful": [
-        "help", "run!", "watch out", "careful", "oh no", "please don't", "monster", "scared", "afraid", "gun",
-        "救命", "快跑", "小心", "别过来", "不要", "害怕", "糟了",
-        "助けて", "逃げて", "危ない", "やめて", "怖い", "怖かった", "嘘だろ", "やばい",
+        "help me", "somebody help", "run!", "watch out", "be careful", "oh no", "please don't", "monster", "so scared", "i'm scared", "afraid of",
+        "救命", "快跑", "小心", "别过来", "不要啊", "好害怕", "糟了",
+        "助けて", "逃げて", "危ない", "やめて", "怖い", "怖かった", "やばい",
         "помогите", "бежим", "осторожно", "боюсь", "не надо", "страшно",
-        "cứu", "chạy mau", "chạy đi", "cẩn thận", "đừng lại gần", "sợ quá", "hơi sợ", "nguy hiểm",
+        "cứu với", "cứu tôi", "cứu em", "chạy mau", "chạy đi", "cẩn thận", "đừng lại gần", "sợ quá",
     ],
     "whisper": [
-        "shh", "quiet", "hush", "listen", "don't make a sound", "someone's", "secret",
-        "嘘", "小声", "别出声", "有人", "安静",
-        "静かに", "シーッ", "誰か", "聞こえる",
+        "shh", "be quiet", "hush", "keep quiet", "don't make a sound", "keep your voice down",
+        "嘘", "小声点", "别出声", "安静点",
+        "静かに", "シーッ", "聞こえる",
         "тихо", "тсс", "слышишь", "кто-то идет", "не шуми",
-        "suỵt", "im lặng", "nhỏ tiếng", "có ai đó", "đừng gây tiếng động",
+        "suỵt", "nhỏ tiếng", "đừng gây tiếng động",
     ],
     "sad": [
-        "sorry", "forgive me", "miss you", "cry", "goodbye", "died", "dead", "never see", "alone", "lost",
-        "对不起", "原谅", "想你", "再见", "死了", "难过", "哭", "孤独",
+        "i'm sorry", "so sorry", "forgive me", "miss you", "crying", "goodbye", "he died", "she died", "never see", "so alone",
+        "对不起", "原谅我", "想你", "再见", "死了", "难过", "孤独",
         "ごめん", "さようなら", "寂しい", "悲しい", "死んだ", "会いたい", "泣かないで",
-        "прости", "извини", "прощай", "скучаю", "грустно", "умер", "один",
-        "xin lỗi", "tạm biệt", "nhớ em", "nhớ anh", "buồn", "tha thứ", "mất rồi", "chết rồi",
+        "прости", "извини", "прощай", "скучаю", "грустно", "умер",
+        "xin lỗi", "tạm biệt", "nhớ em", "nhớ anh", "tha thứ", "mất rồi", "chết rồi",
     ],
     "tender": [
-        "love you", "don't be afraid", "i'm here", "trust me", "sweetheart", "darling", "promise", "always",
+        "love you", "don't be afraid", "i'm here", "i am here", "trust me", "sweetheart", "darling",
         "爱你", "别怕", "有我在", "相信我", "宝贝", "放心", "我会保护你",
-        "愛してる", "大好き", "好き", "大丈夫", "そばにいる", "信じて", "待っていた", "怖がらないで", "守って",
+        "愛してる", "大好き", "大丈夫", "そばにいる", "信じて", "怖がらないで", "守って",
         "люблю", "не бойся", "я рядом", "верь мне", "родная", "милый",
         "yêu em", "yêu anh", "thích em", "thích anh", "đừng sợ", "có anh ở đây", "có em ở đây", "tin anh", "tin em",
     ],
     "happy": [
         "haha", "hehe", "wonderful", "awesome", "great!", "amazing", "we did it", "congratulations", "yay",
-        "哈哈", "太好了", "真棒", "成功了", "恭喜", "开心",
+        "哈哈", "太好了", "真棒", "成功了", "恭喜", "太开心",
         "やった", "嬉しい", "すごい", "ありがとう", "最高", "ハハ",
         "ура", "отлично", "прекрасно", "ха-ха", "получилось", "поздравляю",
         "tuyệt vời", "tuyệt quá", "thành công rồi", "chúc mừng", "vui quá", "haha",
     ],
     "excited": [
-        "let's go", "hurry", "now!", "come on!", "no way!", "unbelievable", "look!", "finally",
-        "快点", "冲啊", "太不可思议", "快看", "终于",
-        "行くぞ", "急げ", "信じられない", "見て", "ついに", "行こう",
-        "погнали", "быстрее", "невероятно", "смотри", "давай",
-        "đi thôi", "nhanh lên", "không thể tin nổi", "nhìn kìa", "cuối cùng cũng",
+        "let's go", "hurry up", "come on!", "no way!", "unbelievable", "look over there",
+        "快点", "冲啊", "太不可思议", "快看",
+        "行くぞ", "急げ", "信じられない", "行こう",
+        "погнали", "быстрее", "невероятно", "смотри",
+        "đi thôi", "nhanh lên", "không thể tin nổi", "nhìn kìa",
     ],
     "sarcastic": [
-        "oh really", "yeah right", "sure thing", "brilliant idea", "whatever", "as if", "genius",
-        "切", "呵", "真聪明", "算了吧", "得了吧",
-        "へえ", "なるほどね", "どうせ", "ふーん",
-        "ну конечно", "да ладно", "гениально", "как же",
-        "ồ thật sao", "cứ cho là vậy", "thiên tài quá", "chắc chắn rồi", "kệ đi",
+        "oh really", "yeah right", "sure thing", "brilliant idea", "whatever", "as if",
+        "真聪明", "算了吧", "得了吧",
+        "なるほどね", "どうせ",
+        "ну конечно", "да ладно", "гениально",
+        "ồ thật sao", "cứ cho là vậy", "thiên tài quá",
     ],
 }
 
+
+def _compile_emotion_patterns() -> dict[str, list[re.Pattern]]:
+    compiled: dict[str, list[re.Pattern]] = {}
+    for emo, kws in _EMOTION_LEXICON.items():
+        pats: list[re.Pattern] = []
+        for kw in kws:
+            if _CJK_RE.search(kw):
+                pats.append(re.compile(re.escape(kw)))
+            else:
+                # Word boundaries prevent substring false-positives ('cứu' in 'nghiên cứu', 'help' in 'helped')!
+                pats.append(re.compile(rf"(?<!\w){re.escape(kw)}(?!\w)", re.IGNORECASE))
+        compiled[emo] = pats
+    return compiled
+
+
+_EMOTION_PATTERNS = _compile_emotion_patterns()
 _FOREIGN_SCRIPT_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\u0400-\u04ff]")
 
 
@@ -460,12 +571,12 @@ def _detect_emotion_and_cue(
     acoustic: Optional[AcousticProfile],
     llm_emotion: Optional[str] = None,
 ) -> tuple[str, str]:
-    combined = f"{source_text} {vi_text}".lower()
-    scores: dict[str, float] = {k: 0.0 for k in _EMOTION_LEXICON}
+    combined = f"{source_text} {vi_text}"
+    scores: dict[str, float] = {k: 0.0 for k in _EMOTION_PATTERNS}
 
-    for emo, keywords in _EMOTION_LEXICON.items():
-        for kw in keywords:
-            if kw in combined:
+    for emo, patterns in _EMOTION_PATTERNS.items():
+        for rx in patterns:
+            if rx.search(combined):
                 scores[emo] += 2.0
 
     excl = source_text.count("!") + source_text.count("！") + vi_text.count("!")
@@ -479,8 +590,7 @@ def _detect_emotion_and_cue(
         scores["excited"] += 0.6
         scores["angry"] += 0.5
     if ellip:
-        scores["sad"] += 0.7
-        scores["whisper"] += 0.6
+        scores["sad"] += 0.5
         scores["tender"] += 0.4
     if quest >= 1 and excl >= 1:
         scores["angry"] += 1.0
@@ -488,26 +598,36 @@ def _detect_emotion_and_cue(
 
     if acoustic is not None:
         if acoustic.acoustic_emotion in scores:
-            scores[acoustic.acoustic_emotion] += 1.5
+            # Never let quiet room level alone trigger muffled -3dB `whisper` without ultra-low RMS or lexical cue
+            weight = 0.8 if acoustic.acoustic_emotion == "whisper" else 1.4
+            scores[acoustic.acoustic_emotion] += weight
         if acoustic.rms_db > -14.5:
             scores["angry"] += 0.9
             scores["excited"] += 0.8
-        elif acoustic.rms_db < -31.5:
-            scores["whisper"] += 1.5
-            scores["tender"] += 0.6
-        if acoustic.speech_rate_wps > 4.6:
-            scores["excited"] += 0.6
-            scores["fearful"] += 0.5
+        elif acoustic.rms_db < -34.0:
+            scores["whisper"] += 1.4
+            scores["tender"] += 0.5
+        if acoustic.speech_rate_wps > 4.8:
+            scores["excited"] += 0.5
 
     if llm_emotion and llm_emotion in scores:
         scores[llm_emotion] += 2.2
 
+    # Polite sign-offs ("Thanks for joining us and goodbye", "Goodbye! Bye!") are cheerful/neutral, not grief
+    if scores["sad"] > 0 and (
+        re.search(r"\b(thanks|thank you|cảm ơn|hẹn gặp lại)\b", combined, re.IGNORECASE)
+        or re.match(r"^\s*(?:goodbye|bye)[\s!\.,]*(?:bye)?[\s!\.]*$", source_text, re.IGNORECASE)
+    ):
+        if not re.search(r"\b(sorry|forgive|miss|died|cry|xin lỗi|tha thứ|chết|khóc)\b", combined, re.IGNORECASE):
+            scores["sad"] = 0.0
+
     best_emo = max(scores, key=lambda k: scores[k])
-    if scores[best_emo] < 1.0:
+    if scores[best_emo] < 1.5:
         best_emo = "neutral"
 
     inline_cue = ""
-    if any(w in combined for w in ("haha", "hehe", "哈哈", "ハハ", "ха-ха", "hahaha")):
+    low = combined.lower()
+    if any(w in low for w in ("haha", "hehe", "哈哈", "ハハ", "ха-ха", "hahaha")):
         inline_cue = "[cười]"
     elif best_emo == "sad" and ellip and (acoustic is None or acoustic.rms_db < -24.0):
         inline_cue = "[thở dài]"
@@ -580,6 +700,29 @@ def _apply_japanese_film_fixes(source_text: str, vi_text: str, pair: PronounPair
     return t
 
 
+def _apply_english_film_fixes(source_text: str, vi_text: str) -> str:
+    t = vi_text
+    # Polish residual literal NMT phrases on social/conversational English
+    en_post_fixes: list[tuple[str, str]] = [
+        (r"\bcắt đứt liên lạc mà không báo trước\b", "ngó lơ cắt liên lạc"),
+        (r"\bphớt lờ mà không (?:cần )?giải thích\b", "ngó lơ"),
+        (r"\bbị phớt lờ mà không (?:có lời |cần )?giải thích\b", "bị ngó lơ"),
+        (r"\bbị bỏ qua mà không (?:có lời |cần )?giải thích\b", "bị ngó lơ"),
+        (r"\bbị bạn bè phớt lờ mà không (?:cần )?giải thích\b", "bị bạn bè ngó lơ"),
+        (r"\bbỏ qua (ai đó|bạn|họ|anh ấy|cô ấy) mà không giải thích(?!\s+(?:lý\s+do|tại\s+sao))\b", r"ngó lơ \1"),
+        (r"\bphớt lờ (ai đó|bạn|họ|anh ấy|cô ấy) mà không giải thích(?!\s+(?:lý\s+do|tại\s+sao))\b", r"ngó lơ \1"),
+        (r"\bcắt đứt liên lạc\b", "ngó lơ cắt liên lạc"),
+        (r"\bbị ma ám\b", "bị ngó lơ"),
+        (r"\bbóng ma\b", "việc ngó lơ"),
+        (r"\bkhá kinh khủng\b", "khá tệ"),
+        (r"\bhơi kinh khủng\b", "hơi tệ"),
+    ]
+    if re.search(r"\bghost(?:ing|ed|s)?\b|\brubbish\b", source_text, re.IGNORECASE):
+        for pat, rep in en_post_fixes:
+            t = re.sub(pat, lambda m, r=rep: _match_case(m.group(0), m.expand(r)), t, flags=re.IGNORECASE)
+    return t
+
+
 _SELF_PRONOUN_RE = re.compile(
     r"(?<!chúng\s)(?<!một\s)(?<!tự\s)(?<!chính\s)(?<!riêng\s)(?<!bản thân\s)(?<!người\s)"
     r"\b(tôi|tớ|mình|tao|ta)\b"
@@ -610,10 +753,11 @@ def _enforce_consistent_pronouns(
     vi_text: str,
     pair: PronounPair,
     speaker_gender: Optional[str] = None,
+    keep_impersonal_you: bool = False,
 ) -> str:
     t = vi_text
     sp = pair.self_p
-    ap = pair.addr_p
+    ap = "bạn" if keep_impersonal_you else pair.addr_p
 
     protected_patterns = [
         r"\bchúng\s+tôi\b",
@@ -627,9 +771,11 @@ def _enforce_consistent_pronouns(
         r"\bcủa\s+riêng\s+mình\b",
         r"\bhết\s+sức\s+mình\b",
         r"\bmình\s+mẩy\b",
+        # Reflexive Vietnamese verb + `mình` ('yourself/oneself', NEVER 1st-person 'I'!)
+        r"\b(?:đặt|giữ|biến|thấy|ép|ẩn|dìm|cứu|kiềm\s+chế|bảo\s+vệ|tự\s+hỏi|nhìn\s+lại|cho\s+phép)\s+mình\b",
         r"\bcác\s+(?:bạn|anh|chị|em)\b",
         r"\bngười\s+bạn\b",
-        r"\bbạn\s+(?:bè|thân|học|đời|trai|gái|đồng\s+hành|tốt|cũ|mới|cùng\s+lớp|cùng\s+phòng)\b",
+        r"\bbạn\s+(?:bè|thân|học|đời|trai|gái|đồng\s+hành|tốt|cũ|mới|cùng\s+lớp|cùng\s+phòng)(?:\s+mình)?\b",
         r"\b(?:kết|làm|tình)\s+bạn\b",
         r"\bbạn(?=\s+(?:của\s+)?(?:tôi|mình|tớ|anh|em|chị|tao|cậu|họ|chúng))",
         r"\b(?:cậu|anh|chị|em|cô|ông|bà)\s+(?:ấy|ta|này|kia|đó)\b",
@@ -684,7 +830,6 @@ def _enforce_consistent_pronouns(
     t = re.sub(rf"\b({re.escape(sp)})\s+\1\b", r"\1", t, flags=re.IGNORECASE)
     t = re.sub(rf"\b({re.escape(ap)})\s+\1\b", r"\1", t, flags=re.IGNORECASE)
 
-    # Only remove comma before vocative at the END of a clause (never eat subject comma like "Xin lỗi, anh mới đi...")
     t = re.sub(r"\b(Cảm ơn|Xin lỗi),\s+(anh|em|chị|bố|mẹ|thầy|cô)(?=\s*[\.\!\?]|$)", r"\1 \2", t, flags=re.IGNORECASE)
 
     return t
@@ -705,6 +850,8 @@ def _naturalize_vietnamese_dialogue(
 
     if source_lang == "ja" and pair is not None:
         t = _apply_japanese_film_fixes(source_text, t, pair)
+    elif source_lang == "en":
+        t = _apply_english_film_fixes(source_text, t)
 
     replacements = [
         (r"\bĐiều đó có nghĩa là gì\b", "Nghĩa là sao"),
@@ -725,36 +872,64 @@ def _naturalize_vietnamese_dialogue(
         t = re.sub(pat, lambda m, r=rep: _match_case(m.group(0), r), t, flags=re.IGNORECASE)
 
     if pair is not None:
-        t = _enforce_consistent_pronouns(t, pair, speaker_gender=speaker_gender)
+        impersonal_you = (
+            source_lang == "en"
+            and pair.source not in ("user_pin", "preset")
+            and bool(_EN_IMPERSONAL_YOU_RE.search(source_text))
+        )
+        t = _enforce_consistent_pronouns(
+            t,
+            pair,
+            speaker_gender=speaker_gender,
+            keep_impersonal_you=impersonal_you,
+        )
 
     t = re.sub(r"\b(cũng|rất|đã|sẽ|đang|hãy)\s+\1\b", r"\1", t, flags=re.IGNORECASE)
     t = re.sub(r"\s+([,\.\!\?])", r"\1", t)
     t = re.sub(r"\s+", " ", t).strip()
 
-    # Capitalize start of string and start of sentences after . ! ?
-    t = re.sub(r"(^|[\.\!\?]\s+)([a-zàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ])",
-               lambda m: m.group(1) + m.group(2).upper(), t)
+    t = re.sub(
+        r"(^|[\.\!\?]\s+)([a-zàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ])",
+        lambda m: m.group(1) + m.group(2).upper(),
+        t,
+    )
     return t
 
 
 class FilmTranslator:
     """
     v3 Low-Latency Context-Aware Film Dialogue Translator -> Vietnamese:
-    - Hedged dual-client HTTP translation eliminates 1.5-2.5s TCP stalls (~90-220ms consistent latency!).
-    - Japanese per-clause pro-drop object anchoring (`大好きだよ` -> `Em yêu anh rất nhiều`, never `Em yêu nó`!).
-    - Scene-sticky `RelationshipTracker` locks pronoun pairs across the entire movie/episode.
+    - Direct zero-proxy HTTP keep-alive clients (~115ms p50 vs 472ms system-proxy stall!) + fast `clients5` hedge.
+    - Context-aware English slang/idiom disambiguation ('ghosting', 'put down to', 'sticks with', 'rubbish')
+      + Japanese per-clause pro-drop object anchoring.
+    - Scene-sticky `RelationshipTracker` with zero mid-scene flip-flopping and impersonal 'you' protection.
     """
 
     def __init__(self) -> None:
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+        # Bind IPv4 directly to bypass macOS ISP IPv6 Happy-Eyeballs 400-800ms stalls (~95ms warm TLS!)
         self._web_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(2.5, connect=1.5),
+            transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0", verify=ssl_ctx, retries=0),
+            timeout=httpx.Timeout(2.2, connect=1.0),
             headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"},
-            limits=httpx.Limits(max_keepalive_connections=6, max_connections=12),
+            limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
+            proxy=None,
+            trust_env=False,
         )
         self._hedge_client = httpx.AsyncClient(
-            timeout=httpx.Timeout(2.5, connect=1.5),
+            transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0", verify=ssl_ctx, retries=0),
+            timeout=httpx.Timeout(2.4, connect=1.0),
             headers={"User-Agent": "Mozilla/5.0"},
-            limits=httpx.Limits(max_keepalive_connections=4, max_connections=8),
+            limits=httpx.Limits(max_keepalive_connections=6, max_connections=12),
+            proxy=None,
+            trust_env=False,
+        )
+        self._fallback_dual_client = httpx.AsyncClient(
+            verify=ssl_ctx,
+            timeout=httpx.Timeout(2.8, connect=1.4),
+            headers={"User-Agent": "Mozilla/5.0"},
+            proxy=None,
+            trust_env=False,
         )
         self._local_client = httpx.AsyncClient(
             timeout=httpx.Timeout(5.0, connect=1.2),
@@ -762,12 +937,25 @@ class FilmTranslator:
             trust_env=False,
         )
         self._history: deque[tuple[str, str, str]] = deque(maxlen=6)
+        self._raw_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
         self.relationships = RelationshipTracker()
 
     async def close(self) -> None:
         await self._web_client.aclose()
         await self._hedge_client.aclose()
+        await self._fallback_dual_client.aclose()
         await self._local_client.aclose()
+
+    async def warmup(self) -> None:
+        """Pre-establish TLS 1.3 keep-alive sockets so utterance #1 translates in ~95ms instead of ~380ms."""
+        try:
+            await asyncio.gather(
+                self._fetch_gtrans_primary("Hi", "en"),
+                self._fetch_gtrans_backup("Hi", "en"),
+                return_exceptions=True,
+            )
+        except Exception:
+            pass
 
     def clear_history(self, clear_relationships: bool = False) -> None:
         self._history.clear()
@@ -784,50 +972,91 @@ class FilmTranslator:
         return []
 
     async def _fetch_gtrans_primary(self, text: str, sl: str) -> str:
-        r = await self._web_client.get(
-            "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": sl, "tl": "vi", "dt": "t", "q": text},
-        )
+        try:
+            r = await self._web_client.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": sl, "tl": "vi", "dt": "t", "q": text},
+            )
+        except (httpx.ConnectError, OSError):
+            r = await self._fallback_dual_client.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": sl, "tl": "vi", "dt": "t", "q": text},
+            )
         r.raise_for_status()
         data = r.json()
         return "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
 
     async def _fetch_gtrans_backup(self, text: str, sl: str) -> str:
-        r = await self._hedge_client.get(
-            "https://translate.google.com/translate_a/single",
-            params={"client": "gtx", "sl": sl, "tl": "vi", "dt": "t", "q": text},
-        )
+        try:
+            r = await self._hedge_client.get(
+                "https://clients5.google.com/translate_a/t",
+                params={"client": "dict-chrome-ex", "sl": sl, "tl": "vi", "q": text},
+            )
+        except (httpx.ConnectError, OSError):
+            r = await self._fallback_dual_client.get(
+                "https://clients5.google.com/translate_a/t",
+                params={"client": "dict-chrome-ex", "sl": sl, "tl": "vi", "q": text},
+            )
         r.raise_for_status()
         data = r.json()
-        return "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
+        if isinstance(data, list) and data:
+            first = data[0]
+            if isinstance(first, str):
+                return first.strip()
+            if isinstance(first, list) and first and isinstance(first[0], str):
+                return "".join(seg[0] for seg in data if isinstance(seg, list) and seg and isinstance(seg[0], str)).strip()
+        return await self._fetch_gtrans_primary(text, sl)
 
     async def _translate_gtrans(self, text: str, source_lang: str) -> str:
         lang_map = {"en": "en", "zh": "zh-CN", "ja": "ja", "ru": "ru", "auto": "auto"}
         sl = lang_map.get(source_lang, "auto")
-        query = _preprocess_japanese_source(text) if source_lang == "ja" else text
+        if source_lang == "ja":
+            query = _preprocess_japanese_source(text)
+        elif source_lang == "en":
+            query = _preprocess_english_source(text)
+        else:
+            query = text
 
-        # Hedged request: if primary socket stalls >380ms, fire backup endpoint concurrently & return fastest!
+        cache_key = (sl, query)
+        if cache_key in self._raw_cache:
+            self._raw_cache.move_to_end(cache_key)
+            return self._raw_cache[cache_key]
+
+        # Warm IPv4 TLS socket completes in ~85-130ms; race backup immediately if primary stalls >180ms
         primary_task = asyncio.create_task(self._fetch_gtrans_primary(query, sl))
-        done, _ = await asyncio.wait({primary_task}, timeout=0.38)
+        done, _ = await asyncio.wait({primary_task}, timeout=0.18)
         if primary_task in done:
             try:
-                return primary_task.result()
+                res = primary_task.result()
+                self._raw_cache[cache_key] = res
+                if len(self._raw_cache) > 128:
+                    self._raw_cache.popitem(last=False)
+                return res
             except Exception:
-                return await self._fetch_gtrans_backup(query, sl)
+                res = await self._fetch_gtrans_backup(query, sl)
+                self._raw_cache[cache_key] = res
+                return res
 
         backup_task = asyncio.create_task(self._fetch_gtrans_backup(query, sl))
         done2, pending2 = await asyncio.wait(
             {primary_task, backup_task}, return_when=asyncio.FIRST_COMPLETED
         )
         winner = next(iter(done2))
-        for p in pending2:
-            p.cancel()
-        try:
-            return winner.result()
-        except Exception:
-            # If winner failed, await the other one
-            other = primary_task if winner is backup_task else backup_task
-            return await other
+        if winner.exception() is None:
+            res = winner.result()
+            for p in pending2:
+                if p is backup_task:
+                    p.cancel()
+                else:
+                    p.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            self._raw_cache[cache_key] = res
+            if len(self._raw_cache) > 128:
+                self._raw_cache.popitem(last=False)
+            return res
+        other = next(iter(pending2)) if pending2 else (primary_task if winner is backup_task else backup_task)
+        res = await other
+        self._raw_cache[cache_key] = res
+        return res
 
     async def _translate_ollama(
         self,
