@@ -1068,7 +1068,7 @@ final class BackendManager: @unchecked Sendable {
                let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                (obj["app"] as? String) == "vibedub" {
                 let ver = (obj["version"] as? String) ?? ""
-                st = (ver == "3.0.0") ? .currentReady : .staleVersion
+                st = (ver == "3.1.0") ? .currentReady : .staleVersion
             }
             completion(st)
             session.finishTasksAndInvalidate()

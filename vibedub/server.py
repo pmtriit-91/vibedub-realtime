@@ -111,7 +111,7 @@ async def lifespan(app: FastAPI):
             await state.broadcast_ui({
                 "type": "loading",
                 "ready": True,
-                "message": "Sẵn sàng lồng tiếng realtime (v2 Bám nhân vật & Ngữ cảnh)!",
+                "message": "Sẵn sàng lồng tiếng realtime (v3.1 Bám vai, Chuẩn ngữ cảnh & Chống trễ)!",
                 "warmup": info,
                 "voices": state.pipeline.tts.list_voices(state.config.tts_engine),
             })
@@ -125,7 +125,7 @@ async def lifespan(app: FastAPI):
     await state.pipeline.close()
 
 
-app = FastAPI(title="VibeDub Realtime Server v2", lifespan=lifespan)
+app = FastAPI(title="VibeDub Realtime Server v3.1", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -139,7 +139,7 @@ async def health():
     return {
         "ok": True,
         "app": "vibedub",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "ready": state.pipeline.is_ready,
         "stage": state.pipeline.loading_stage,
         "dubbing_active": state.dubbing_active,
@@ -152,7 +152,7 @@ async def status():
     voicestudio = await state.pipeline.tts.check_voicestudio(state.config.voicestudio_url)
     ollama_models = await state.pipeline.translator.list_ollama_models()
     return {
-        "version": "3.0.0",
+        "version": "3.1.0",
         "ready": state.pipeline.is_ready,
         "stage": state.pipeline.loading_stage,
         "dubbing_active": state.dubbing_active,
@@ -449,7 +449,7 @@ async def ws_ui(ws: WebSocket):
     try:
         await ws.send_text(json.dumps({
             "type": "init",
-            "version": "3.0.0",
+            "version": "3.1.0",
             "ready": state.pipeline.is_ready,
             "stage": state.pipeline.loading_stage,
             "dubbing_active": state.dubbing_active,

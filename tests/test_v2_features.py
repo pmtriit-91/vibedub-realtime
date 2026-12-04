@@ -333,7 +333,7 @@ async def test_cast_http_endpoints():
                 try:
                     r = await client.get(f"http://127.0.0.1:{port}/api/health")
                     if r.status_code == 200 and r.json().get("ready"):
-                        assert r.json().get("version") == "3.0.0"
+                        assert r.json().get("version") == "3.1.0"
                         ready = True
                         break
                 except Exception:
