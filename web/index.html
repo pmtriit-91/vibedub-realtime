@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VibeDub v2 — Dịch & Lồng Tiếng Phim Realtime</title>
+  <title>VibeDub v3 — Dịch & Lồng Tiếng Phim Realtime</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -15,7 +15,7 @@
           <span class="dot-live" id="dotLive"></span>
         </div>
         <div>
-          <h1>VibeDub <span class="badge-v2">v2</span> <span class="badge-free">100% FREE LOCAL</span></h1>
+          <h1>VibeDub <span class="badge-v2">v3</span> <span class="badge-free">100% FREE LOCAL</span></h1>
           <p class="subtitle" id="statusMessage">Đang kết nối máy chủ AI...</p>
         </div>
       </div>
@@ -72,8 +72,8 @@
           <div class="field" style="margin-top: 10px;">
             <label>Chế độ tốc độ phản hồi</label>
             <div class="preset-pills" id="latencyPills">
-              <button class="pill" data-preset="ultra_fast" title="Whisper Base + VAD 220ms (~0.5s)">⚡ Siêu tốc</button>
-              <button class="pill active" data-preset="balanced" title="Whisper Small + VAD 280ms (~0.8s)">⚖ Cân bằng</button>
+              <button class="pill" data-preset="ultra_fast" title="Whisper Small + VAD 250ms + Nano 3-step">⚡ Siêu tốc</button>
+              <button class="pill active" data-preset="balanced" title="Whisper Small + VAD 300ms + Nano 4-step (Khuyên dùng)">⚖ Cân bằng</button>
               <button class="pill" data-preset="high_accuracy" title="Whisper Large-v3 Turbo (Độ chính xác cao)">🎯 Chính xác</button>
             </div>
           </div>
@@ -201,10 +201,18 @@
 
             <div class="slider-row">
               <div class="slider-label">
-                <span>Độ nhạy tách câu (Pause VAD)</span>
-                <strong id="valVadSilence">280ms</strong>
+                <span>Số nhân vật tối đa (1 = Khóa chết 1 giọng)</span>
+                <strong id="valMaxSpeakers">6 người</strong>
               </div>
-              <input type="range" id="rangeVadSilence" min="160" max="500" step="20" value="280" />
+              <input type="range" id="rangeMaxSpeakers" min="1" max="8" step="1" value="6" />
+            </div>
+
+            <div class="slider-row">
+              <div class="slider-label">
+                <span>Độ nhạy tách câu (Pause VAD)</span>
+                <strong id="valVadSilence">300ms</strong>
+              </div>
+              <input type="range" id="rangeVadSilence" min="200" max="500" step="20" value="300" />
             </div>
 
             <div class="field">

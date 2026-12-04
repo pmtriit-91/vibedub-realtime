@@ -1,8 +1,8 @@
-# VibeDub v2 — Realtime Multilingual Movie Translator & Expressive Vietnamese Dubber
+# VibeDub v3 — Realtime Multilingual Movie Translator & Expressive Vietnamese Dubber
 
 100% free, local-first macOS (Apple Silicon) desktop app that translates and dubs **any video or movie** in real time — web browsers (Chrome, Safari, Firefox, YouTube, Netflix, bilibili, VK) and local players (VLC, IINA, QuickTime, MPV) — from **English, Chinese, Japanese, and Russian → expressive Vietnamese**.
 
-## What's New in v2
+## What's New in v3
 
 - **2–4x Lower End-to-End Latency (~0.5–1.0s):**
   - CoreAudio Tap streams **32ms** (`512`-sample) chunks (down from 128ms).
@@ -48,6 +48,9 @@ open VibeDub.app
 ## Tests
 
 ```bash
+# v3 real-world stress suite: BGM-immune single-speaker stability, 3-speaker separation, JA pro-drop scene, OST VAD flush
+HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v3_stress
+
 # v2 feature tests: 3-character speaker tracking, voice pinning, JA Anh<->Em pronouns, Cast API, latency
 HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v2_features
 

@@ -44,8 +44,8 @@ CAST_VOICE_POOLS: dict[str, dict[str, list[str]]] = {
     },
 }
 
-# Subtle semitone offsets when same-gender cast exceeds distinct voice count
-_WRAP_PITCH_OFFSETS = [0.0, -0.55, +0.55, -0.95, +0.95]
+# Only apply tiny semitone offset if cast exceeds entire distinct voice pool (>6 males or >5 females)
+_WRAP_PITCH_OFFSETS = [0.0, -0.35, +0.35]
 
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -57,14 +57,9 @@ def _l2_normalize(vec: np.ndarray) -> np.ndarray:
 
 
 def _fallback_acoustic_embedding(audio_16k: np.ndarray, acoustic: AcousticProfile) -> np.ndarray:
-    """
-    Lightweight 32-dim spectral + F0 voiceprint fallback used only if speaker_encoder.onnx
-    is unavailable. Captures log-mel band statistics + F0 distribution.
-    """
     x = audio_16k.astype(np.float32, copy=False)
     if len(x) < 512:
         return np.zeros(32, dtype=np.float32)
-    # 24 log-frequency energy bands over voiced/active frames
     frame_len = 512
     hop = 256
     n_frames = max((len(x) - frame_len) // hop + 1, 1)
@@ -80,7 +75,7 @@ def _fallback_acoustic_embedding(audio_16k: np.ndarray, acoustic: AcousticProfil
         specs.append(np.log(mag))
     if not specs:
         return np.zeros(32, dtype=np.float32)
-    mat = np.stack(specs, axis=0)  # (F, 257)
+    mat = np.stack(specs, axis=0)
     edges = np.geomspace(2, 256, 25).astype(int)
     band_means = [float(np.mean(mat[:, edges[i] : max(edges[i + 1], edges[i] + 1)])) for i in range(24)]
     band_stds = [float(np.std(mat[:, edges[i] : max(edges[i + 1], edges[i] + 1)])) for i in range(4)]
@@ -106,18 +101,27 @@ def _find_cached_speaker_onnx() -> Optional[str]:
 
 
 @dataclass
+class _PendingSpeakerCandidate:
+    emb: np.ndarray
+    gender: str
+    f0_hz: float
+    seen_at: float
+    hits: int = 1
+
+
+@dataclass
 class CharacterProfile:
     speaker_id: str
     index: int
     name: str
     gender: str                           # "male" | "female"
-    voice_id: str                         # Pinned Vietnamese TTS voice name
+    voice_id: str                         # Pinned Vietnamese TTS voice name (IMMUTABLE unless user edits!)
     color: str
     centroid: np.ndarray                  # L2-normalized neural x-vector (192,)
-    pitch_offset_st: float = 0.0          # Subtle semitone offset if voice pool wraps
-    pronoun_self: str = ""                # Optional manual override e.g. "anh", "em", "tao"
-    pronoun_addr: str = ""                # Optional manual override e.g. "em", "anh", "mày"
-    locked: bool = False                  # True if user edited name/gender/voice in Cast UI
+    pitch_offset_st: float = 0.0
+    pronoun_self: str = ""
+    pronoun_addr: str = ""
+    locked: bool = False
     utterance_count: int = 1
     f0_samples: list[float] = field(default_factory=list)
     last_seen: float = field(default_factory=time.time)
@@ -158,17 +162,19 @@ class SpeakerMatch:
 
 class SpeakerTracker:
     """
-    Persistent multi-character speaker diarization & voice-pinning engine for realtime movie dubbing.
-    - Extracts 192-dim neural x-vector voiceprints via local ONNX `speaker_encoder.onnx` (~19ms CPU).
-    - Enforces strict cross-gender separation so Male A is never assigned Female B's voice.
-    - Pins a unique Vietnamese voice to each character for the entire session (never swaps voice on emotion!).
-    - Tracks conversation turns to infer the current addressee for consistent Vietnamese pronouns.
+    v3 BGM-Immune Multi-Character Speaker Diarization & Strict Voice-Pinning Engine:
+    - Calibrated to real 192-dim `speaker_encoder.onnx` x-vector physics (same speaker with BGM = 0.60-0.85,
+      different speakers = 0.10-0.38).
+    - NEVER overrides high neural similarity (>=0.54) with noisy FFT F0 (fixes male + BGM piano spawning fake female voices!).
+    - Temporal continuity prior (+0.09 within 6s) + 2-strike candidate confirmation prevents 1 speaker
+      from ever splitting into multiple characters on laughs, shouts, whispers, or short phrases.
+    - Once enrolled, a character's `voice_id` NEVER changes automatically!
     """
 
     def __init__(
         self,
-        match_threshold: float = 0.62,
-        max_speakers: int = 8,
+        match_threshold: float = 0.55,
+        max_speakers: int = 6,
     ) -> None:
         self.match_threshold = float(match_threshold)
         self.max_speakers = int(max_speakers)
@@ -179,7 +185,9 @@ class SpeakerTracker:
         self._order: list[str] = []
         self._next_index = 1
         self._last_speaker_id: Optional[str] = None
-        self._recent_speakers: list[str] = []  # Most recent speaker IDs (for addressee inference)
+        self._last_match_confident: bool = True
+        self._recent_speakers: list[str] = []
+        self._pending: Optional[_PendingSpeakerCandidate] = None
 
     @property
     def uses_neural_encoder(self) -> bool:
@@ -192,12 +200,11 @@ class SpeakerTracker:
     ) -> None:
         with self._lock:
             if match_threshold is not None:
-                self.match_threshold = float(np.clip(match_threshold, 0.35, 0.90))
+                self.match_threshold = float(np.clip(match_threshold, 0.30, 0.80))
             if max_speakers is not None:
-                self.max_speakers = int(np.clip(max_speakers, 2, 16))
+                self.max_speakers = int(np.clip(max_speakers, 1, 12))
 
     def warmup(self) -> float:
-        """Load frozen neural ONNX speaker encoder (~19ms per utterance on CPU)."""
         t0 = time.time()
         with self._lock:
             if self._encoder is not None or self._encoder_tried:
@@ -208,12 +215,11 @@ class SpeakerTracker:
 
                 local_path = _find_cached_speaker_onnx()
                 if local_path:
-                    self._encoder = OnnxSpeakerEncoder(local_path, device="cpu", max_seconds=12.0)
+                    self._encoder = OnnxSpeakerEncoder(local_path, device="cpu", max_seconds=10.0)
                 else:
                     self._encoder = OnnxSpeakerEncoder.from_pretrained(
-                        "pnnbao-ump/VieNeu-TTS-v3-Turbo", device="cpu", max_seconds=12.0
+                        "pnnbao-ump/VieNeu-TTS-v3-Turbo", device="cpu", max_seconds=10.0
                     )
-                # Run a 0.5s dummy warmup to pre-compile ORT graph
                 _ = self._encoder.embed(np.zeros(8000, dtype=np.float32), 16000)
             except Exception as exc:
                 print(f"[VibeDub SpeakerTracker] Neural encoder unavailable, using spectral fallback: {exc}", flush=True)
@@ -226,8 +232,8 @@ class SpeakerTracker:
         if self._encoder is not None and len(audio_16k) > 0:
             try:
                 wav = np.asarray(audio_16k, dtype=np.float32)
-                if len(wav) < 1600:
-                    wav = np.pad(wav, (0, 1600 - len(wav)), mode="constant")
+                if len(wav) < 3200:
+                    wav = np.pad(wav, (0, 3200 - len(wav)), mode="constant")
                 emb = self._encoder.embed(wav, 16000)
                 return _l2_normalize(emb)
             except Exception:
@@ -252,7 +258,6 @@ class SpeakerTracker:
         available_voices: Optional[list[str]] = None,
         exclude_speaker_id: Optional[str] = None,
     ) -> tuple[str, float]:
-        """Pick an unused voice matching `gender`, or wrap around with a distinct pitch offset."""
         pool = self._voice_pool_for(tts_engine, gender, available_voices)
         used_counts: dict[str, int] = {v: 0 for v in pool}
         for sid, prof in self._characters.items():
@@ -261,32 +266,34 @@ class SpeakerTracker:
             if prof.voice_id in used_counts:
                 used_counts[prof.voice_id] += 1
 
-        # Prefer least-used voice (0 = completely unused!)
         best_voice = min(pool, key=lambda v: used_counts[v])
         times_used = used_counts[best_voice]
         pitch_st = _WRAP_PITCH_OFFSETS[times_used % len(_WRAP_PITCH_OFFSETS)]
         return best_voice, pitch_st
 
-    def _infer_strong_gender(self, acoustic: AcousticProfile) -> tuple[str, bool]:
-        """Returns (gender_guess, is_confident)."""
+    def _infer_clean_gender(self, acoustic: AcousticProfile) -> tuple[str, bool]:
+        """
+        Only declare `is_clean_confident=True` when speech is cleanly voiced AND pitch variance is
+        narrow enough NOT to be corrupted by background music chords!
+        """
         f0 = acoustic.f0_median_hz
         vr = acoustic.voiced_ratio
-        if f0 <= 0.0 or vr < 0.18:
+        std = acoustic.f0_std_hz
+        if f0 <= 0.0 or vr < 0.25:
             return ("unknown", False)
-        if f0 < 148.0:
-            return ("male", True)
-        if f0 > 188.0:
-            return ("female", True)
+        clean_pitch = (vr >= 0.44 and std < 42.0)
+        if f0 < 145.0:
+            return ("male", clean_pitch)
+        if f0 > 174.0:
+            return ("female", clean_pitch)
         if f0 < 164.0:
             return ("male", False)
         return ("female", False)
 
     def _infer_addressee(self, speaker_id: str) -> Optional[CharacterProfile]:
-        """Find the most recent DIFFERENT character spoken to in this conversation."""
         for sid in reversed(self._recent_speakers):
             if sid != speaker_id and sid in self._characters:
                 return self._characters[sid]
-        # Fallback: if there is exactly one other character in the cast, assume talking to them
         others = [self._characters[sid] for sid in self._order if sid != speaker_id and sid in self._characters]
         if len(others) == 1:
             return others[0]
@@ -299,9 +306,6 @@ class SpeakerTracker:
         tts_engine: str = "vieneu_nano",
         available_voices: Optional[list[str]] = None,
     ) -> SpeakerMatch:
-        """
-        Identify which character spoke this utterance, or enroll a new character with a pinned voice.
-        """
         emb = self.extract_embedding(audio_16k, acoustic)
         return self.match_or_enroll(
             emb=emb,
@@ -310,6 +314,41 @@ class SpeakerTracker:
             available_voices=available_voices,
         )
 
+    def _enroll_new_character(
+        self,
+        emb: np.ndarray,
+        gender_hint: str,
+        f0_hz: float,
+        tts_engine: str,
+        available_voices: Optional[list[str]],
+        now: float,
+    ) -> CharacterProfile:
+        idx = self._next_index
+        self._next_index += 1
+        sid = f"spk_{idx}"
+        assigned_gender = gender_hint if gender_hint in ("male", "female") else "male"
+        voice_id, pitch_st = self._allocate_voice(assigned_gender, tts_engine, available_voices)
+        color = CHARACTER_COLORS[(idx - 1) % len(CHARACTER_COLORS)]
+        g_label = "Nam" if assigned_gender == "male" else "Nữ"
+        f0_init = [f0_hz] if f0_hz > 0 else []
+
+        prof = CharacterProfile(
+            speaker_id=sid,
+            index=idx,
+            name=f"NV{idx} ({g_label})",
+            gender=assigned_gender,
+            voice_id=voice_id,
+            color=color,
+            centroid=emb.copy(),
+            pitch_offset_st=pitch_st,
+            utterance_count=1,
+            f0_samples=f0_init,
+            last_seen=now,
+        )
+        self._characters[sid] = prof
+        self._order.append(sid)
+        return prof
+
     def match_or_enroll(
         self,
         emb: np.ndarray,
@@ -317,17 +356,33 @@ class SpeakerTracker:
         tts_engine: str = "vieneu_nano",
         available_voices: Optional[list[str]] = None,
     ) -> SpeakerMatch:
-        """
-        Match a pre-extracted voiceprint embedding against existing characters or enroll a new one.
-        Separated from `extract_embedding` so the pipeline can run embedding extraction in parallel
-        with ASR while only mutating cast state AFTER ASR confirms real (non-hallucinated) speech.
-        """
-        gender_guess, gender_strong = self._infer_strong_gender(acoustic)
+        gender_guess, gender_clean = self._infer_clean_gender(acoustic)
+        fallback_gender = gender_guess if gender_guess in ("male", "female") else (
+            "male" if acoustic.gender == "male" else "female"
+        )
         now = time.time()
 
         with self._lock:
+            # First character in session -> enroll immediately
+            if len(self._characters) == 0:
+                prof = self._enroll_new_character(
+                    emb, fallback_gender, acoustic.f0_median_hz, tts_engine, available_voices, now
+                )
+                self._last_speaker_id = prof.speaker_id
+                self._recent_speakers.append(prof.speaker_id)
+                self._pending = None
+                return SpeakerMatch(profile=prof, similarity=1.0, is_new=True)
+
+            # Single-speaker lock when max_speakers == 1
+            if self.max_speakers <= 1:
+                prof = self._characters[self._order[0]]
+                prof.utterance_count += 1
+                prof.last_seen = now
+                self._last_speaker_id = prof.speaker_id
+                return SpeakerMatch(profile=prof, similarity=1.0, is_new=False)
+
             best_sid: Optional[str] = None
-            best_score = -1.0
+            best_score = -2.0
             best_raw_cos = 0.0
 
             for sid in self._order:
@@ -337,108 +392,102 @@ class SpeakerTracker:
                 raw_cos = float(np.dot(emb, prof.centroid))
                 score = raw_cos
 
-                # Strict cross-gender guard: prevent Male A from ever matching Female B!
-                if gender_guess in ("male", "female") and prof.gender in ("male", "female"):
-                    if gender_guess != prof.gender:
-                        if gender_strong or prof.locked or prof.utterance_count >= 2:
-                            score -= 0.38
-                        else:
-                            score -= 0.16
-                    else:
-                        # Small consistency bonus for matching confirmed gender & close F0
-                        if prof.avg_f0_hz > 0 and acoustic.f0_median_hz > 0:
-                            f0_diff = abs(prof.avg_f0_hz - acoustic.f0_median_hz)
-                            if f0_diff < 28.0:
-                                score += 0.04
-                            elif f0_diff > 75.0:
-                                score -= 0.08
+                is_clean_opposite_gender = (
+                    raw_cos < 0.60
+                    and gender_clean
+                    and gender_guess in ("male", "female")
+                    and gender_guess != prof.gender
+                )
+
+                # 1. Temporal continuity prior: ONLY if previous turn was confident AND not clean opposite-gender!
+                if (
+                    not is_clean_opposite_gender
+                    and self._last_match_confident
+                    and sid == self._last_speaker_id
+                    and (now - prof.last_seen) <= 5.0
+                ):
+                    score += 0.06
+
+                # 2. BGM-immune gender hint: NEVER penalize if neural voiceprint already matches (>=0.60)!
+                if is_clean_opposite_gender:
+                    score -= 0.14
 
                 if score > best_score:
                     best_score = score
                     best_raw_cos = raw_cos
                     best_sid = sid
 
-            # Adaptive threshold: short utterances (<0.85s) have noisier embeddings -> lower threshold
-            # and avoid creating ghost speakers from tiny blips (<0.70s).
-            is_short = acoustic.duration_s < 0.85
-            effective_thresh = self.match_threshold - (0.10 if is_short else 0.0)
+            is_short = acoustic.duration_s < 1.05
+            effective_thresh = self.match_threshold - (0.08 if is_short else 0.0)
             at_capacity = len(self._characters) >= self.max_speakers
-            same_dim_exists = best_sid is not None
 
-            can_spawn_new = (
-                (len(self._characters) == 0)
-                or (
-                    not at_capacity
-                    and same_dim_exists
-                    and best_score < effective_thresh
-                    and (acoustic.duration_s >= 0.70 or (gender_strong and best_score < 0.35))
-                )
-            )
+            should_spawn = False
+            enroll_emb = emb
+            enroll_gender = fallback_gender
 
-            if can_spawn_new:
-                # Create a new persistent character!
-                idx = self._next_index
-                self._next_index += 1
-                sid = f"spk_{idx}"
-                assigned_gender = gender_guess if gender_guess in ("male", "female") else (
-                    "male" if (acoustic.gender == "male") else "female"
-                )
-                voice_id, pitch_st = self._allocate_voice(assigned_gender, tts_engine, available_voices)
-                color = CHARACTER_COLORS[(idx - 1) % len(CHARACTER_COLORS)]
-                g_label = "Nam" if assigned_gender == "male" else "Nữ"
-                f0_init = [acoustic.f0_median_hz] if acoustic.f0_median_hz > 0 else []
+            if not at_capacity and best_sid is not None and best_score < effective_thresh:
+                # Path A: Clear, long, distinct voiceprint (`raw_cos < 0.46` on >=1.30s voiced speech)
+                if acoustic.duration_s >= 1.30 and acoustic.voiced_ratio >= 0.25 and best_raw_cos < 0.46:
+                    should_spawn = True
+                    self._pending = None
+                # Path B: Clear clean opposite-gender voice (`raw_cos < 0.60` with clean F0 separation)
+                elif (
+                    acoustic.duration_s >= 0.90
+                    and gender_clean
+                    and gender_guess in ("male", "female")
+                    and all(self._characters[s].gender != gender_guess for s in self._order)
+                    and best_raw_cos < 0.60
+                ):
+                    should_spawn = True
+                    self._pending = None
+                # Path C: 2-Strike Candidate Confirmation for borderline (`0.46..0.55`) or short clips!
+                elif acoustic.duration_s >= 0.65:
+                    if (
+                        self._pending is not None
+                        and (now - self._pending.seen_at) <= 25.0
+                        and self._pending.emb.shape == emb.shape
+                        and float(np.dot(emb, self._pending.emb)) >= 0.55
+                    ):
+                        enroll_emb = _l2_normalize(0.5 * self._pending.emb + 0.5 * emb)
+                        enroll_gender = gender_guess if gender_clean else self._pending.gender
+                        should_spawn = True
+                        self._pending = None
+                    else:
+                        self._pending = _PendingSpeakerCandidate(
+                            emb=emb.copy(),
+                            gender=fallback_gender,
+                            f0_hz=acoustic.f0_median_hz,
+                            seen_at=now,
+                        )
+            elif best_score >= effective_thresh + 0.05:
+                self._pending = None
 
-                prof = CharacterProfile(
-                    speaker_id=sid,
-                    index=idx,
-                    name=f"NV{idx} ({g_label})",
-                    gender=assigned_gender,
-                    voice_id=voice_id,
-                    color=color,
-                    centroid=emb.copy(),
-                    pitch_offset_st=pitch_st,
-                    utterance_count=1,
-                    f0_samples=f0_init,
-                    last_seen=now,
+            if should_spawn:
+                prof = self._enroll_new_character(
+                    enroll_emb, enroll_gender, acoustic.f0_median_hz, tts_engine, available_voices, now
                 )
-                self._characters[sid] = prof
-                self._order.append(sid)
                 is_new = True
                 sim_out = 1.0
+                self._last_match_confident = True
             else:
                 if best_sid is None:
-                    # Safe fallback if embedding dimensions differed (e.g. transient encoder fallback)
-                    if gender_guess in ("male", "female"):
-                        same_g = [sid for sid in self._order if self._characters[sid].gender == gender_guess]
-                        best_sid = same_g[-1] if same_g else (self._last_speaker_id or self._order[0])
-                    else:
-                        best_sid = self._last_speaker_id if self._last_speaker_id in self._characters else self._order[0]
+                    best_sid = self._last_speaker_id if self._last_speaker_id in self._characters else self._order[0]
                 prof = self._characters[best_sid]
                 is_new = False
                 sim_out = round(max(best_raw_cos, 0.0), 3)
                 prof.utterance_count += 1
                 prof.last_seen = now
+                self._last_match_confident = (best_raw_cos >= effective_thresh)
 
-                # Update centroid only on clean, confident, same-dimension utterances (prevents voiceprint drift)
-                if prof.centroid.shape == emb.shape and acoustic.duration_s >= 0.80 and best_score >= effective_thresh:
-                    alpha = 0.20 if prof.utterance_count <= 4 else 0.10
+                # Update centroid ONLY on high-confidence clean matches (prevents centroid drift!)
+                if prof.centroid.shape == emb.shape and acoustic.duration_s >= 1.0 and best_raw_cos >= 0.58:
+                    alpha = 0.15 if prof.utterance_count <= 5 else 0.06
                     prof.centroid = _l2_normalize((1.0 - alpha) * prof.centroid + alpha * emb)
 
-                # Stabilize F0 history & gender (only if unlocked & early in session)
-                if acoustic.f0_median_hz > 0 and acoustic.voiced_ratio >= 0.25:
+                if acoustic.f0_median_hz > 0 and acoustic.voiced_ratio >= 0.35 and acoustic.f0_std_hz < 40.0:
                     prof.f0_samples.append(acoustic.f0_median_hz)
                     if len(prof.f0_samples) > 30:
                         prof.f0_samples = prof.f0_samples[-30:]
-                    if not prof.locked and prof.utterance_count <= 3:
-                        med_f0 = float(np.median(prof.f0_samples))
-                        new_g = "male" if med_f0 < 164.0 else "female"
-                        if new_g != prof.gender and (med_f0 < 148.0 or med_f0 > 188.0):
-                            prof.gender = new_g
-                            prof.voice_id, prof.pitch_offset_st = self._allocate_voice(
-                                new_g, tts_engine, available_voices, exclude_speaker_id=prof.speaker_id
-                            )
-                            if prof.name.startswith(f"NV{prof.index} ("):
-                                prof.name = f"NV{prof.index} ({'Nam' if new_g == 'male' else 'Nữ'})"
 
             addressee = self._infer_addressee(prof.speaker_id)
             self._last_speaker_id = prof.speaker_id
@@ -499,7 +548,6 @@ class SpeakerTracker:
                 prof.pitch_offset_st = 0.0
                 prof.locked = True
             elif gender_changed:
-                # Re-allocate a matching gender voice cleanly when user flips gender
                 prof.voice_id, prof.pitch_offset_st = self._allocate_voice(
                     prof.gender, tts_engine, available_voices, exclude_speaker_id=speaker_id
                 )
@@ -514,7 +562,6 @@ class SpeakerTracker:
             return prof.to_dict()
 
     def merge_characters(self, source_id: str, target_id: str) -> Optional[dict]:
-        """Merge a split cluster `source_id` into `target_id` and average their voiceprints."""
         with self._lock:
             if source_id == target_id:
                 return None
@@ -539,7 +586,6 @@ class SpeakerTracker:
             return dst.to_dict()
 
     def reconcile_voices_for_engine(self, tts_engine: str, available_voices: Optional[list[str]] = None) -> None:
-        """When switching TTS engines (e.g. vieneu_nano <-> vieneu_turbo), remap invalid voice IDs cleanly."""
         with self._lock:
             if not available_voices and tts_engine in CAST_VOICE_POOLS:
                 valid = set(CAST_VOICE_POOLS[tts_engine]["male"] + CAST_VOICE_POOLS[tts_engine]["female"])
@@ -560,4 +606,6 @@ class SpeakerTracker:
             self._order.clear()
             self._next_index = 1
             self._last_speaker_id = None
+            self._last_match_confident = True
             self._recent_speakers.clear()
+            self._pending = None

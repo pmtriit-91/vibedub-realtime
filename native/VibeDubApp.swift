@@ -14,7 +14,7 @@ final class StereoRingBuffer: @unchecked Sendable {
     private var readPos: Int = 0
     private let lock = NSLock()
 
-    init(capacityFrames: Int = 48000) {
+    init(capacityFrames: Int = 12000) {
         self.capacityFrames = capacityFrames
         self.leftBuf = [Float](repeating: 0, count: capacityFrames)
         self.rightBuf = [Float](repeating: 0, count: capacityFrames)
@@ -27,8 +27,17 @@ final class StereoRingBuffer: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func trimDriftUnlocked(maxBuffered: Int = 2800) {
+        let available = (writePos - readPos + capacityFrames) % capacityFrames
+        if available > maxBuffered {
+            let drop = available - 1600
+            readPos = (readPos + drop) % capacityFrames
+        }
+    }
+
     func write(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frames: Int) {
         lock.lock()
+        trimDriftUnlocked()
         let available = (writePos - readPos + capacityFrames) % capacityFrames
         let freeSpace = capacityFrames - 1 - available
         let toWrite = min(frames, freeSpace)
@@ -42,6 +51,7 @@ final class StereoRingBuffer: @unchecked Sendable {
 
     func writeInterleaved(ptr: UnsafePointer<Float>, channels: Int, frames: Int) {
         lock.lock()
+        trimDriftUnlocked()
         let available = (writePos - readPos + capacityFrames) % capacityFrames
         let freeSpace = capacityFrames - 1 - available
         let toWrite = min(frames, freeSpace)
@@ -257,7 +267,12 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
     private let dubMixer = AVAudioMixerNode()
     private let passthroughMixer = AVAudioMixerNode()
     private var passthroughSource: AVAudioSourceNode?
-    private let ringBuffer = StereoRingBuffer(capacityFrames: 48000)
+    private let ringBuffer = StereoRingBuffer(capacityFrames: 12000)
+
+    private struct QueuedDubClip {
+        let meta: [String: Any]?
+        let buffer: AVAudioPCMBuffer
+    }
 
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggregateDeviceID: AudioObjectID = kAudioObjectUnknown
@@ -271,14 +286,17 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
     private var autoDucking = true
     private var duckLevel: Float = 0.25
     private var dubVolume: Float = 1.0
-    private var pendingDubBuffers = 0
+    private var isDubCurrentlyPlaying = false
+    private var dubQueue: [QueuedDubClip] = []
+    private var latestPendingMeta: [String: Any]?
     private let stateLock = NSLock()
     private var duckTimer: DispatchSourceTimer?
     private var currentMovieGain: Float = 1.0
 
-    // Resampler state (Tap SR -> 16kHz Mono Float32)
+    // Resampler state (Tap SR -> 16kHz Mono Float32 & 48kHz Stereo Passthrough)
     private var tapSampleRate: Double = 48000.0
     private var resamplePhase: Double = 0.0
+    private var passthroughPhase: Double = 0.0
     private var pcmOutChunk: [Float] = []
     private let sendQueue = DispatchQueue(label: "com.vibedub.pcmSend", qos: .userInteractive)
 
@@ -356,7 +374,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         timer.setEventHandler { [weak self] in
             guard let self = self else { return }
             self.stateLock.lock()
-            let speaking = self.pendingDubBuffers > 0
+            let speaking = self.isDubCurrentlyPlaying || !self.dubQueue.isEmpty
             let target: Float = (self.autoDucking && speaking) ? self.duckLevel : 1.0
             let alpha: Float = speaking ? 0.30 : 0.08 // fast attack (~80ms), smooth release (~320ms)
             self.currentMovieGain += (target - self.currentMovieGain) * alpha
@@ -614,6 +632,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
 
         self.isPassthroughEnabled = autoDucking
         self.resamplePhase = 0.0
+        self.passthroughPhase = 0.0
         self.pcmOutChunk.removeAll(keepingCapacity: true)
 
         // Attach IOProc block to pull captured stereo audio
@@ -672,7 +691,9 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
 
         dubPlayer.stop()
         stateLock.lock()
-        pendingDubBuffers = 0
+        isDubCurrentlyPlaying = false
+        dubQueue.removeAll()
+        latestPendingMeta = nil
         stateLock.unlock()
 
         onCaptureStateChanged?(false, "Đã dừng lồng tiếng.")
@@ -695,7 +716,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
             let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) ?? lPtr
 
             if isPassthroughEnabled {
-                ringBuffer.write(left: lPtr, right: rPtr, frames: frames)
+                writePassthroughStereo(left: lPtr, right: rPtr, frames: frames)
             }
 
             monoTemp = [Float](repeating: 0, count: frames)
@@ -709,7 +730,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
             let ptr = rawData.assumingMemoryBound(to: Float.self)
 
             if isPassthroughEnabled {
-                ringBuffer.writeInterleaved(ptr: ptr, channels: channels, frames: frames)
+                writePassthroughInterleaved(ptr: ptr, channels: channels, frames: frames)
             }
 
             monoTemp = [Float](repeating: 0, count: frames)
@@ -751,6 +772,69 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         }
     }
 
+    private func writePassthroughStereo(left: UnsafePointer<Float>, right: UnsafePointer<Float>, frames: Int) {
+        if abs(tapSampleRate - 48000.0) < 1.0 || frames < 2 {
+            ringBuffer.write(left: left, right: right, frames: frames)
+            return
+        }
+        // Resample e.g. 44.1kHz Bluetooth/AirPods -> 48kHz stereo cleanly
+        let step = tapSampleRate / 48000.0
+        var phase = passthroughPhase
+        var outL: [Float] = []
+        var outR: [Float] = []
+        outL.reserveCapacity(Int(Double(frames) / step) + 4)
+        outR.reserveCapacity(Int(Double(frames) / step) + 4)
+        while phase < Double(frames - 1) {
+            let idx = Int(phase)
+            let frac = Float(phase - Double(idx))
+            outL.append(left[idx] * (1.0 - frac) + left[idx + 1] * frac)
+            outR.append(right[idx] * (1.0 - frac) + right[idx + 1] * frac)
+            phase += step
+        }
+        passthroughPhase = max(phase - Double(frames), 0.0)
+        if !outL.isEmpty {
+            outL.withUnsafeBufferPointer { lBuf in
+                outR.withUnsafeBufferPointer { rBuf in
+                    ringBuffer.write(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frames: outL.count)
+                }
+            }
+        }
+    }
+
+    private func writePassthroughInterleaved(ptr: UnsafePointer<Float>, channels: Int, frames: Int) {
+        if abs(tapSampleRate - 48000.0) < 1.0 || frames < 2 {
+            ringBuffer.writeInterleaved(ptr: ptr, channels: channels, frames: frames)
+            return
+        }
+        let step = tapSampleRate / 48000.0
+        var phase = passthroughPhase
+        var outL: [Float] = []
+        var outR: [Float] = []
+        outL.reserveCapacity(Int(Double(frames) / step) + 4)
+        outR.reserveCapacity(Int(Double(frames) / step) + 4)
+        while phase < Double(frames - 1) {
+            let idx = Int(phase)
+            let frac = Float(phase - Double(idx))
+            let b0 = idx * channels
+            let b1 = (idx + 1) * channels
+            let l0 = ptr[b0]
+            let l1 = ptr[b1]
+            let r0 = channels > 1 ? ptr[b0 + 1] : l0
+            let r1 = channels > 1 ? ptr[b1 + 1] : l1
+            outL.append(l0 * (1.0 - frac) + l1 * frac)
+            outR.append(r0 * (1.0 - frac) + r1 * frac)
+            phase += step
+        }
+        passthroughPhase = max(phase - Double(frames), 0.0)
+        if !outL.isEmpty {
+            outL.withUnsafeBufferPointer { lBuf in
+                outR.withUnsafeBufferPointer { rBuf in
+                    ringBuffer.write(left: lBuf.baseAddress!, right: rBuf.baseAddress!, frames: outL.count)
+                }
+            }
+        }
+    }
+
     // MARK: - WebSocket Client to Python AI Backend (/ws/audio)
 
     private func connectAudioWebSocket() {
@@ -777,10 +861,12 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
                     if let data = text.data(using: .utf8),
                        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        (obj["type"] as? String) == "subtitle" {
-                        self.onSubtitleMeta?(obj)
+                        self.stateLock.lock()
+                        self.latestPendingMeta = obj
+                        self.stateLock.unlock()
                     }
                 case .data(let wavData):
-                    self.playDubWavData(wavData)
+                    self.enqueueDubWavData(wavData)
                 @unknown default:
                     break
                 }
@@ -793,12 +879,11 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         }
     }
 
-    // MARK: - Parse PCM16 WAV in Memory & Schedule on AVAudioPlayerNode
+    // MARK: - Bounded Anti-Lag Playback Queue + Exact Audio-Synced Subtitle Trigger
 
-    private func playDubWavData(_ wavData: Data) {
+    private func enqueueDubWavData(_ wavData: Data) {
         guard wavData.count > 44 else { return }
 
-        // Parse standard WAV header to find "fmt " and "data" chunks cleanly
         var sampleRate: Double = 48000
         var channels: UInt32 = 1
         var dataOffset = 44
@@ -838,21 +923,57 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
             }
         }
 
-        ensureEngineRunning()
-
         stateLock.lock()
-        // If backlog > 3 queued utterances (e.g. fast dialogue), smoothly speed up catch-up
-        let queueDepth = pendingDubBuffers
-        pendingDubBuffers += 1
+        let meta = latestPendingMeta
+        latestPendingMeta = nil
+        // Hard anti-pileup cap: never allow >2 unplayed clips waiting behind the active clip!
+        if dubQueue.count >= 2 {
+            dubQueue.removeFirst()
+        }
+        dubQueue.append(QueuedDubClip(meta: meta, buffer: pcmBuf))
+        let shouldKick = !isDubCurrentlyPlaying
+        if shouldKick {
+            isDubCurrentlyPlaying = true
+        }
         stateLock.unlock()
 
-        timePitch.rate = queueDepth >= 2 ? 1.18 : (queueDepth == 1 ? 1.07 : 1.0)
+        if shouldKick {
+            playNextFromQueue()
+        } else {
+            // Dynamically accelerate active playback immediately when new clips queue behind it!
+            stateLock.lock()
+            let waiting = dubQueue.count
+            stateLock.unlock()
+            if waiting >= 2 {
+                timePitch.rate = 1.34
+            } else if waiting == 1 {
+                timePitch.rate = 1.18
+            }
+        }
+    }
 
-        dubPlayer.scheduleBuffer(pcmBuf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            guard let self = self else { return }
-            self.stateLock.lock()
-            self.pendingDubBuffers = max(self.pendingDubBuffers - 1, 0)
-            self.stateLock.unlock()
+    private func playNextFromQueue() {
+        stateLock.lock()
+        guard !dubQueue.isEmpty else {
+            isDubCurrentlyPlaying = false
+            stateLock.unlock()
+            timePitch.rate = 1.0
+            return
+        }
+        let nextClip = dubQueue.removeFirst()
+        let remainingWaiting = dubQueue.count
+        stateLock.unlock()
+
+        ensureEngineRunning()
+        timePitch.rate = remainingWaiting >= 2 ? 1.34 : (remainingWaiting == 1 ? 1.18 : 1.04)
+
+        // Show subtitle HUD at the EXACT millisecond this audio buffer begins playing!
+        if let meta = nextClip.meta {
+            onSubtitleMeta?(meta)
+        }
+
+        dubPlayer.scheduleBuffer(nextClip.buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            self?.playNextFromQueue()
         }
     }
 }
@@ -874,14 +995,32 @@ final class BackendManager: @unchecked Sendable {
     }
 
     func startIfNeeded(onReady: @escaping @Sendable () -> Void) {
-        checkHealth { [weak self] alive in
-            if alive {
+        checkHealth { [weak self] status in
+            if status == .currentReady {
                 onReady()
                 return
+            }
+            if status == .staleVersion {
+                self?.killStaleServers()
             }
             self?.spawnBackend()
             self?.pollUntilReady(onReady: onReady)
         }
+    }
+
+    private enum HealthState {
+        case down
+        case staleVersion
+        case currentReady
+    }
+
+    private func killStaleServers() {
+        let killProc = Process()
+        killProc.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        killProc.arguments = ["-f", "vibedub.server"]
+        try? killProc.run()
+        killProc.waitUntilExit()
+        Thread.sleep(forTimeInterval: 0.35)
     }
 
     private func spawnBackend() {
@@ -916,28 +1055,29 @@ final class BackendManager: @unchecked Sendable {
         }
     }
 
-    private func checkHealth(completion: @escaping @Sendable (Bool) -> Void) {
+    private func checkHealth(completion: @escaping @Sendable (HealthState) -> Void) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = [:]
         cfg.timeoutIntervalForRequest = 1.0
         let session = URLSession(configuration: cfg)
         let url = URL(string: "http://127.0.0.1:18765/api/health")!
         session.dataTask(with: url) { data, resp, _ in
-            var ok = false
+            var st: HealthState = .down
             if (resp as? HTTPURLResponse)?.statusCode == 200,
                let d = data,
                let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                (obj["app"] as? String) == "vibedub" {
-                ok = true
+                let ver = (obj["version"] as? String) ?? ""
+                st = (ver == "3.0.0") ? .currentReady : .staleVersion
             }
-            completion(ok)
+            completion(st)
             session.finishTasksAndInvalidate()
         }.resume()
     }
 
     private func pollUntilReady(attempts: Int = 0, onReady: @escaping @Sendable () -> Void) {
-        checkHealth { [weak self] alive in
-            if alive {
+        checkHealth { [weak self] st in
+            if st == .currentReady {
                 onReady()
             } else if attempts < 80 {
                 DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) {
@@ -1008,7 +1148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             backing: .buffered,
             defer: false
         )
-        window.title = "VibeDub v2 — Dịch & Lồng Tiếng Phim Realtime"
+        window.title = "VibeDub v3 — Dịch & Lồng Tiếng Phim Realtime"
         window.minSize = NSSize(width: 860, height: 620)
         window.center()
         window.delegate = self

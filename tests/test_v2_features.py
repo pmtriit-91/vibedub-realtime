@@ -333,7 +333,7 @@ async def test_cast_http_endpoints():
                 try:
                     r = await client.get(f"http://127.0.0.1:{port}/api/health")
                     if r.status_code == 200 and r.json().get("ready"):
-                        assert r.json().get("version") == "2.0.0"
+                        assert r.json().get("version") == "3.0.0"
                         ready = True
                         break
                 except Exception:
@@ -400,8 +400,8 @@ async def test_cast_http_endpoints():
             # Test latency preset switch via /api/config & verify engine-specific voices returned
             r_cfg = await client.post(f"http://127.0.0.1:{port}/api/config", json={"latency_preset": "ultra_fast"})
             assert r_cfg.status_code == 200
-            assert r_cfg.json()["config"]["min_silence_ms"] == 220
-            assert r_cfg.json()["config"]["whisper_model"] == "mlx-community/whisper-base-mlx"
+            assert r_cfg.json()["config"]["min_silence_ms"] == 250
+            assert r_cfg.json()["config"]["whisper_model"] == "mlx-community/whisper-small-mlx"
             assert len(r_cfg.json().get("voices", [])) >= 10
 
             # Restore balanced default before finishing

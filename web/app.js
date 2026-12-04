@@ -392,9 +392,15 @@
 
     $("chkSpeakerTracking").checked = cfg.speaker_tracking !== false;
 
-    const vadMs = cfg.min_silence_ms ?? 280;
+    const vadMs = cfg.min_silence_ms ?? 300;
     $("rangeVadSilence").value = vadMs;
     $("valVadSilence").textContent = `${vadMs}ms`;
+
+    if ($("rangeMaxSpeakers")) {
+      const ms = cfg.max_speakers ?? 6;
+      $("rangeMaxSpeakers").value = ms;
+      $("valMaxSpeakers").textContent = ms === 1 ? "1 (Khóa cứng)" : `${ms} người`;
+    }
 
     $("rangeEmotion").value = cfg.emotion_intensity ?? 1.0;
     $("valEmotion").textContent = `${Math.round((cfg.emotion_intensity ?? 1.0) * 100)}%`;
@@ -727,6 +733,16 @@
     $("ollamaModelWrap").style.display = v === "ollama" ? "block" : "none";
     patchConfig({ translator_engine: v });
   });
+
+  if ($("rangeMaxSpeakers")) {
+    $("rangeMaxSpeakers").addEventListener("input", (e) => {
+      const v = parseInt(e.target.value, 10);
+      $("valMaxSpeakers").textContent = v === 1 ? "1 (Khóa cứng)" : `${v} người`;
+    });
+    $("rangeMaxSpeakers").addEventListener("change", (e) => {
+      patchConfig({ max_speakers: parseInt(e.target.value, 10) });
+    });
+  }
 
   $("rangeVadSilence").addEventListener("input", (e) => {
     $("valVadSilence").textContent = `${e.target.value}ms`;

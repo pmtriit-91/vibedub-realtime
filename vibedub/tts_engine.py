@@ -52,18 +52,19 @@ VIENEU_VOICE_MAP = {
     "male_central": "Quang Sơn",     # Nam · Trung · Phong cách tự nhiên
 }
 
-# Subtle, natural cinema emotion prosody curves (never over-processed/robotic)
-# (tempo_mult, semitone_female, semitone_male, gain_db, hp_hz, lp_hz, eq_bands[(freq, q, gain_db)])
+# v3 Timbre-Stable Cinema Prosody:
+# Keep semitone pitch shifts ultra-subtle (<=0.20st) so a pinned character voice NEVER sounds like
+# a different person across lines; convey emotion via neural speed, dynamics, and warm vocal EQ!
 EMOTION_PROSODY: dict[str, tuple[float, float, float, float, float, Optional[float], list[tuple[float, float, float]]]] = {
     "neutral":   (1.00,  0.00,  0.00,  0.0,  75.0, None,   [(240.0, 1.2, 1.0), (3200.0, 1.4, 1.2)]),
-    "happy":     (1.05, +0.55, +0.45, +1.0,  85.0, None,   [(3800.0, 1.3, 2.2)]),
-    "excited":   (1.08, +0.75, +0.55, +1.8,  90.0, None,   [(3500.0, 1.2, 2.6)]),
-    "angry":     (1.06, +0.40, -0.50, +2.4,  95.0, None,   [(190.0, 1.0, 2.0), (2800.0, 1.2, 2.8)]),
-    "sad":       (0.93, -0.55, -0.65, -1.5,  70.0, 6800.0, [(280.0, 1.2, 1.8)]),
-    "fearful":   (1.09, +0.75, +0.55, -0.4, 110.0, None,   [(4000.0, 1.4, 2.0)]),
-    "whisper":   (0.94, -0.35, -0.45, -3.2, 130.0, 5400.0, [(4200.0, 1.2, 2.2)]),
-    "tender":    (0.94, -0.25, -0.35, -0.8,  70.0, 8600.0, [(250.0, 1.2, 2.0)]),
-    "sarcastic": (0.97, +0.30, +0.25, +0.4,  85.0, None,   [(3000.0, 1.3, 1.8)]),
+    "happy":     (1.05, +0.18, +0.15, +1.0,  80.0, None,   [(3600.0, 1.3, 2.0)]),
+    "excited":   (1.08, +0.22, +0.18, +1.6,  85.0, None,   [(3400.0, 1.2, 2.4)]),
+    "angry":     (1.06, +0.15, -0.18, +2.2,  90.0, None,   [(190.0, 1.0, 2.0), (2800.0, 1.2, 2.6)]),
+    "sad":       (0.93, -0.18, -0.20, -1.4,  70.0, 7200.0, [(260.0, 1.2, 1.8)]),
+    "fearful":   (1.09, +0.20, +0.18, -0.3, 100.0, None,   [(3800.0, 1.4, 1.8)]),
+    "whisper":   (0.94, -0.12, -0.15, -3.0, 120.0, 5600.0, [(4000.0, 1.2, 2.0)]),
+    "tender":    (0.94, -0.10, -0.12, -0.8,  70.0, 8800.0, [(250.0, 1.2, 2.0)]),
+    "sarcastic": (0.97, +0.12, +0.10, +0.4,  85.0, None,   [(3000.0, 1.3, 1.6)]),
 }
 
 

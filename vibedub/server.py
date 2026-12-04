@@ -35,7 +35,8 @@ class ServerState:
         self.config = DubConfig()
         if CONFIG_FILE.exists():
             try:
-                self.config.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+                self.config.migrate_from_disk(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+                self.save_config()
             except Exception:
                 pass
         self.pipeline = RealtimeDubPipeline(self.config)
@@ -138,7 +139,7 @@ async def health():
     return {
         "ok": True,
         "app": "vibedub",
-        "version": "2.0.0",
+        "version": "3.0.0",
         "ready": state.pipeline.is_ready,
         "stage": state.pipeline.loading_stage,
         "dubbing_active": state.dubbing_active,
@@ -151,7 +152,7 @@ async def status():
     voicestudio = await state.pipeline.tts.check_voicestudio(state.config.voicestudio_url)
     ollama_models = await state.pipeline.translator.list_ollama_models()
     return {
-        "version": "2.0.0",
+        "version": "3.0.0",
         "ready": state.pipeline.is_ready,
         "stage": state.pipeline.loading_stage,
         "dubbing_active": state.dubbing_active,
@@ -423,7 +424,7 @@ async def ws_ui(ws: WebSocket):
     try:
         await ws.send_text(json.dumps({
             "type": "init",
-            "version": "2.0.0",
+            "version": "3.0.0",
             "ready": state.pipeline.is_ready,
             "stage": state.pipeline.loading_stage,
             "dubbing_active": state.dubbing_active,

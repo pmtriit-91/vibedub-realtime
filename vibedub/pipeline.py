@@ -103,8 +103,8 @@ class RealtimeDubPipeline:
         self.translator = FilmTranslator()
         self.tts = ExpressiveVietnameseTTS()
 
-        self._raw_queue: asyncio.Queue[UtteranceChunk] = asyncio.Queue(maxsize=4)
-        self._synth_queue: asyncio.Queue[_Stage1Item] = asyncio.Queue(maxsize=4)
+        self._raw_queue: asyncio.Queue[UtteranceChunk] = asyncio.Queue(maxsize=2)
+        self._synth_queue: asyncio.Queue[_Stage1Item] = asyncio.Queue(maxsize=2)
         self._asr_lock = asyncio.Lock()
         self._asr_task: Optional[asyncio.Task] = None
         self._synth_task: Optional[asyncio.Task] = None
@@ -131,7 +131,10 @@ class RealtimeDubPipeline:
 
     def apply_config(self, patch: dict) -> DubConfig:
         prev_engine = self.config.tts_engine
+        prev_lang = self.config.source_lang
         self.config.update(patch)
+        if self.config.source_lang != prev_lang:
+            self.asr.reset_language_lock()
         self.vad.update_params(
             threshold=self.config.vad_threshold,
             min_silence_ms=self.config.min_silence_ms,
@@ -174,6 +177,7 @@ class RealtimeDubPipeline:
 
     def reset_cast(self) -> None:
         self.speakers.reset()
+        self.asr.reset_language_lock()
         self.translator.clear_history(clear_relationships=True)
         self._last_src_prompt = ""
         self._last_src_lang = ""
@@ -402,7 +406,11 @@ class RealtimeDubPipeline:
             return None
 
         # 4. Pinned-Voice Expressive Vietnamese TTS + <2ms In-Memory Cinema Prosody
+        # Anti-lag age check: if utterance already waited >1.8s in queue during rapid fire, accelerate smoothly
+        age_s = time.time() - item.t_start
         total_backlog = item.backlog + self._synth_queue.qsize()
+        if age_s > 1.8:
+            total_backlog = max(total_backlog, 2)
         target_speed = self._compute_sync_speed(tr_res.vi_text, acoustic_for_tts, total_backlog)
         tts_res = await self.tts.synthesize(
             vi_text=tr_res.vi_text,

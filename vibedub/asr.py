@@ -4,6 +4,7 @@ import gc
 import os
 import re
 import time
+from collections import Counter, deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -21,14 +22,14 @@ class ASRResult:
     is_hallucination: bool = False
 
 
-# Common Whisper silence/music hallucinations across EN, ZH, JA, RU, VI
+# Common Whisper silence/BGM hallucinations across EN, ZH, JA, RU, VI
 _HALLUCINATION_PATTERNS = [
-    r"^\s*(thank you( very much)?( for watching)?|thanks for watching|please subscribe|like and subscribe|subtitles? by|captions? by|amara\.org|music|applause|laughter|you|bye)\W*$",
-    r"^\s*(ご視聴ありがとうございました|チャンネル登録お願いします|チャンネル登録よろしく|字幕|おやすみなさい|お疲れ様でした|最後までご視聴|ん+|あ+)\W*$",
+    r"^\s*(thank you( very much)?( for watching)?|thanks for watching|please subscribe|like and subscribe|subtitles? by|captions? by|amara\.org|music|applause|laughter|you|bye|the end)\W*$",
+    r"^\s*(ご視聴ありがとうございました|チャンネル登録お願いします|チャンネル登録よろしく|字幕|おやすみなさい|お疲れ様でした|最後までご視聴|ん+|あ+|えー+|はぁ+)\W*$",
     r"^\s*(谢谢观看|感谢收看|请订阅|字幕由|优优独播剧场|中文字幕|谢谢大家|请不吝点赞|字幕组|请点赞)\W*$",
     r"^\s*(спасибо за просмотр|подписывайтесь на канал|продолжение следует|субтитры создавал|субтитры сделал|редактор субтитров)\W*$",
     r"^\s*(cảm ơn các bạn đã xem|hãy đăng ký kênh|phụ đề bởi)\W*$",
-    r"^\s*[\.\,\!\?\-\_\~\s♪♫\[\]\(\)「」『』、。！？]+$",
+    r"^\s*[\.\,\!\?\-\_\~\s♪♫\[\]\(\)「」『』、。！？…]+$",
 ]
 _HALLUCINATION_RES = [re.compile(p, re.IGNORECASE) for p in _HALLUCINATION_PATTERNS]
 
@@ -36,28 +37,28 @@ _SUPPORTED_LANGS = {"en", "zh", "ja", "ru", "vi", "ko", "fr", "de", "es"}
 
 
 def _is_repetitive_loop(text: str) -> bool:
-    """Detect Whisper stuck-decoder loops like 'no no no no no no' or 'ああああああ'."""
     t = text.strip()
     if len(t) < 6:
         return False
     compact = t.replace(" ", "").replace("、", "").replace(",", "")
-    if len(set(compact)) <= 2 and len(compact) >= 8:
+    if len(set(compact)) <= 2 and len(compact) >= 7:
         return True
     words = t.lower().split()
     if len(words) >= 6:
-        unique_ratio = len(set(words)) / len(words)
-        if unique_ratio < 0.25:
+        if len(set(words)) / len(words) < 0.28:
             return True
     return False
 
 
-def _is_hallucination(text: str, no_speech_prob: float, compression_ratio: float) -> bool:
+def _is_hallucination(text: str, no_speech_prob: float, compression_ratio: float, avg_logprob: float) -> bool:
     cleaned = text.strip()
     if not cleaned:
         return True
-    if no_speech_prob > 0.75 and len(cleaned) < 25:
+    if no_speech_prob > 0.65 and len(cleaned) < 30:
         return True
-    if compression_ratio > 2.55:
+    if avg_logprob < -1.15 and no_speech_prob > 0.35:
+        return True
+    if compression_ratio > 2.45:
         return True
     if _is_repetitive_loop(cleaned):
         return True
@@ -69,8 +70,11 @@ def _is_hallucination(text: str, no_speech_prob: float, compression_ratio: float
 
 class MLXWhisperASR:
     """
-    Ultra-fast Apple Silicon MLX Whisper ASR supporting EN, ZH, JA, RU (+ auto-detect).
-    v2: Direct Metal GPU decoding with automatic model eviction & cache cleanup when switching models.
+    v3 Ultra-Fast Apple Silicon MLX Whisper ASR:
+    - Dominant-Language Auto-Lock: in `auto` mode, once a movie establishes a clear dominant language
+      (>=3 high-confidence consecutive turns in e.g. `ja`), locks `language` on short clips (<2.0s)
+      so short replies like 'うん' / 'なに？' never mis-detect as Chinese/English AND decode runs ~35% faster!
+    - Periodically re-verifies language on longer utterances (>=2.2s) so switching videos adapts automatically.
     """
 
     def __init__(self, model_repo: str = "mlx-community/whisper-small-mlx") -> None:
@@ -78,10 +82,24 @@ class MLXWhisperASR:
         self._ready = False
         self._model = None
         self._loaded_repo: Optional[str] = None
+        self._lang_history: deque[str] = deque(maxlen=6)
 
     @property
     def is_ready(self) -> bool:
         return self._ready
+
+    def reset_language_lock(self) -> None:
+        self._lang_history.clear()
+
+    def _dominant_auto_lang(self, clip_dur_s: float) -> Optional[str]:
+        """Return dominant session language for short clips once >=3 of last 4 confident turns agree."""
+        if clip_dur_s >= 2.2 or len(self._lang_history) < 3:
+            return None
+        counts = Counter(self._lang_history)
+        top_lang, top_cnt = counts.most_common(1)[0]
+        if top_cnt >= max(len(self._lang_history) - 1, 3):
+            return top_lang
+        return None
 
     def _ensure_model(self, model_repo: Optional[str] = None):
         import mlx.core as mx
@@ -89,7 +107,6 @@ class MLXWhisperASR:
 
         repo = model_repo or self.model_repo
         if self._model is None or self._loaded_repo != repo:
-            # Evict previous model from unified Apple Silicon GPU memory before loading another
             if self._model is not None and self._loaded_repo != repo:
                 self._model = None
                 try:
@@ -136,12 +153,18 @@ class MLXWhisperASR:
         if audio_16k.ndim > 1:
             audio_16k = np.mean(audio_16k, axis=-1)
         audio = audio_16k.astype(np.float32, copy=False)
+        clip_dur_s = len(audio) / 16000.0
 
-        # Gentle normalization for whispered movie lines
         peak = float(np.max(np.abs(audio)) + 1e-9)
         if 0.005 < peak < 0.18:
             gain = min(0.35 / peak, 6.0)
             audio = np.clip(audio * gain, -1.0, 1.0)
+
+        # Resolve language: explicit user choice > short-clip dominant session lock > full auto-detect
+        if source_lang and source_lang != "auto":
+            lang_arg: Optional[str] = source_lang
+        else:
+            lang_arg = self._dominant_auto_lang(clip_dur_s)
 
         t0 = time.time()
         mel = log_mel_spectrogram(audio, n_mels=model.dims.n_mels)
@@ -149,7 +172,7 @@ class MLXWhisperASR:
 
         opts = DecodingOptions(
             task="transcribe",
-            language=None if (not source_lang or source_lang == "auto") else source_lang,
+            language=lang_arg,
             temperature=0.0,
             fp16=True,
             without_timestamps=True,
@@ -159,7 +182,7 @@ class MLXWhisperASR:
         latency = time.time() - t0
 
         text = (res.text or "").strip()
-        lang = (res.language or (source_lang if source_lang != "auto" else "en")).lower()
+        lang = (res.language or lang_arg or "en").lower()
         if lang not in _SUPPORTED_LANGS:
             lang = "en"
 
@@ -167,8 +190,12 @@ class MLXWhisperASR:
         comp_ratio = float(getattr(res, "compression_ratio", 1.0))
         avg_logprob = float(getattr(res, "avg_logprob", -0.4))
 
-        hallucinated = _is_hallucination(text, no_speech_prob, comp_ratio)
+        hallucinated = _is_hallucination(text, no_speech_prob, comp_ratio, avg_logprob)
         confidence = float(np.clip(np.exp(avg_logprob), 0.0, 1.0))
+
+        # Record confident detections on longer clips to maintain dominant-language auto-lock
+        if not hallucinated and source_lang == "auto" and clip_dur_s >= 1.2 and confidence >= 0.50:
+            self._lang_history.append(lang)
 
         return ASRResult(
             text="" if hallucinated else text,

@@ -4,6 +4,8 @@ from dataclasses import dataclass, asdict
 from typing import Literal, Optional
 
 
+CONFIG_SCHEMA_VERSION = 3
+
 SourceLang = Literal["auto", "en", "zh", "ja", "ru"]
 VoiceMode = Literal["auto_gender", "female_north", "female_south", "male_north", "male_south", "clone_actor"]
 TTSEngineType = Literal["vieneu_turbo", "vieneu_nano", "voicestudio", "edge_tts"]
@@ -32,23 +34,26 @@ EMOTION_LABELS_VI = {
 }
 
 
+# v3 Calibrated Presets:
+# Never downgrade to `whisper-base` by default in `balanced` (base has poor JA/ZH accuracy),
+# and never drop min_silence_ms below 250ms (which chops Japanese SOV sentences mid-clause).
 LATENCY_PRESETS: dict[str, dict] = {
     "ultra_fast": {
-        "whisper_model": "mlx-community/whisper-base-mlx",
-        "min_silence_ms": 220,
-        "max_utterance_s": 4.2,
-        "tts_nano_steps": 4,
+        "whisper_model": "mlx-community/whisper-small-mlx",
+        "min_silence_ms": 250,
+        "max_utterance_s": 3.5,
+        "tts_nano_steps": 3,
     },
     "balanced": {
         "whisper_model": "mlx-community/whisper-small-mlx",
-        "min_silence_ms": 280,
-        "max_utterance_s": 4.8,
+        "min_silence_ms": 300,
+        "max_utterance_s": 3.8,
         "tts_nano_steps": 4,
     },
     "high_accuracy": {
         "whisper_model": "mlx-community/whisper-large-v3-turbo",
-        "min_silence_ms": 340,
-        "max_utterance_s": 5.2,
+        "min_silence_ms": 350,
+        "max_utterance_s": 4.5,
         "tts_nano_steps": 5,
     },
 }
@@ -56,11 +61,13 @@ LATENCY_PRESETS: dict[str, dict] = {
 
 @dataclass
 class DubConfig:
+    schema_version: int = CONFIG_SCHEMA_VERSION
+
     # Language settings
     source_lang: SourceLang = "auto"
     target_lang: str = "vi"
 
-    # Latency preset (v2)
+    # Latency preset (v3)
     latency_preset: LatencyPreset = "balanced"
 
     # ASR settings (Apple Silicon MLX Whisper)
@@ -71,10 +78,10 @@ class DubConfig:
     ollama_model: str = "qwen2.5:1.5b"
     pronoun_style: PronounStyle = "auto"
 
-    # Multi-character speaker tracking & voice pinning (v2)
+    # v3 BGM-Immune Multi-Character Speaker Tracking & Voice Pinning
     speaker_tracking: bool = True
-    speaker_match_threshold: float = 0.62
-    max_speakers: int = 8
+    speaker_match_threshold: float = 0.55   # Calibrated to 192-d OnnxSpeakerEncoder physics
+    max_speakers: int = 6
 
     # TTS settings
     tts_engine: TTSEngineType = "vieneu_nano"
@@ -84,18 +91,18 @@ class DubConfig:
     voicestudio_clone_actor: bool = True
 
     # Expressiveness & Sync settings
-    emotion_intensity: float = 1.0          # 0.0 (flat) -> 1.5 (dramatic cinema)
-    speech_speed_base: float = 1.06         # brisk natural pace for Vietnamese movie dubbing
-    auto_time_sync: bool = True             # dynamically adjust rate to keep up with actors
-    dub_volume: float = 1.0                 # 0.0 -> 1.5
-    auto_ducking: bool = True               # duck original movie volume while dub plays
-    duck_level: float = 0.25                # original movie volume during Vietnamese dub (25%)
+    emotion_intensity: float = 0.85         # Warm natural expression without pitch warble
+    speech_speed_base: float = 1.10         # Brisk pace so Vietnamese dub never falls behind movie
+    auto_time_sync: bool = True
+    dub_volume: float = 1.0
+    auto_ducking: bool = True
+    duck_level: float = 0.25
 
-    # VAD tuning (v2 low-latency adaptive defaults)
-    vad_threshold: float = 0.45             # Silero VAD speech probability threshold
-    min_silence_ms: int = 280               # Snappy pause flush (~100ms faster than v1 without mid-clause chops)
-    max_utterance_s: float = 4.8            # Split long monologues cleanly before delay builds up
-    min_utterance_s: float = 0.40           # Ignore tiny blips while catching quick replies
+    # VAD tuning (v3 BGM-resilient clause-safe defaults)
+    vad_threshold: float = 0.48
+    min_silence_ms: int = 300
+    max_utterance_s: float = 3.8
+    min_utterance_s: float = 0.42
 
     # Overlay HUD settings
     show_hud: bool = True
@@ -119,13 +126,34 @@ class DubConfig:
                     setattr(self, k, v)
         return self
 
+    def migrate_from_disk(self, saved: dict) -> "DubConfig":
+        """Load saved user preferences while migrating broken v1/v2 thresholds & models cleanly."""
+        old_ver = int(saved.get("schema_version") or 0)
+        if old_ver < CONFIG_SCHEMA_VERSION:
+            # Drop stale v1/v2 tuning values that caused voice flipping, sentence chopping & poor JA ASR
+            for stale_key in (
+                "speaker_match_threshold",
+                "max_speakers",
+                "whisper_model",
+                "min_silence_ms",
+                "max_utterance_s",
+                "vad_threshold",
+                "latency_preset",
+                "tts_nano_steps",
+                "emotion_intensity",
+                "speech_speed_base",
+            ):
+                saved.pop(stale_key, None)
+        self.update(saved)
+        self.schema_version = CONFIG_SCHEMA_VERSION
+        return self
+
     def update(self, patch: dict) -> "DubConfig":
-        # If caller explicitly requests a latency_preset without overriding individual fields,
-        # apply preset defaults first, then apply any explicit overrides in patch.
-        preset = patch.get("latency_preset")
-        if preset in LATENCY_PRESETS and preset != self.latency_preset:
-            self.apply_latency_preset(preset)
+        if "latency_preset" in patch:
+            self.apply_latency_preset(str(patch["latency_preset"]))
         for k, v in patch.items():
+            if k == "latency_preset":
+                continue
             if hasattr(self, k):
                 setattr(self, k, v)
         return self

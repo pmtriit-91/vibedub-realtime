@@ -1,8 +1,8 @@
-# VibeDub v2 — Dịch & Lồng Tiếng Phim Realtime (100% Free Local cho macOS)
+# VibeDub v3 — Dịch & Lồng Tiếng Phim Realtime (100% Free Local cho macOS)
 
 Ứng dụng macOS native cho Apple Silicon giúp **dịch theo ngữ cảnh, bám từng nhân vật và lồng tiếng Việt có cảm xúc theo thời gian thực** cho **bất kỳ video/phim nào** trên máy bạn: YouTube, Netflix, bilibili, VK, trình duyệt web (Chrome, Safari, Firefox), trình phát local (VLC, IINA, QuickTime, MPV) hay bất kỳ app nào khác.
 
-## Điểm nâng cấp lớn ở bản v2
+## Điểm nâng cấp lớn ở bản v3
 
 - **Giảm độ trễ cực mạnh (từ ~2.5s xuống chỉ ~0.5–1.0s):**
   - CoreAudio Process Tap truyền âm thanh mỗi **32ms** (giảm 4 lần so với v1).
@@ -35,7 +35,10 @@
 ## Kiểm thử kỹ thuật
 
 ```bash
-# Kiểm thử toàn bộ tính năng v2 (bám 3 nhân vật, ghim giọng, tiếng Nhật Anh-Em, Cast API, độ trễ)
+# Kiểm thử chịu tải thực tế v3 (1 người không nhảy giọng khi có nhạc nền OST, 3 nhân vật tách chuẩn, 8 lượt Nhật lược chủ ngữ)
+HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v3_stress
+
+# Kiểm thử tính năng khóa đại từ, hội thoại tiếng Nhật nhiều lượt & Cast API
 HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v2_features
 
 # Kiểm thử 4 ngôn ngữ (Anh / Trung / Nhật / Nga -> lồng tiếng Việt 48kHz)
