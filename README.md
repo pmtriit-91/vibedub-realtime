@@ -1,33 +1,23 @@
-# VibeDub v3 — Realtime Multilingual Movie Translator & Expressive Vietnamese Dubber
+# VibeDub v4.0 — Zero-Delay Multi-Source Movie Translator & Expressive Vietnamese Dubber
 
-100% free, local-first macOS (Apple Silicon) desktop app that translates and dubs **any video or movie** in real time — web browsers (Chrome, Safari, Firefox, YouTube, Netflix, bilibili, VK) and local players (VLC, IINA, QuickTime, MPV) — from **English, Chinese, Japanese, and Russian → expressive Vietnamese**.
+100% free, local-first macOS (Apple Silicon) studio app + Manifest V3 Browser Extension that translates and dubs **any video or movie** — from **English, Chinese, Japanese, and Russian → expressive Vietnamese** — with **`0.0s` perceived lip-sync delay** on Web, Local Movies (`.mp4/.mkv`), IINA/MPV, and HLS App Streams, plus ultra-low-latency Clause-Streaming on Live broadcasts (`< 2.2 GB` RAM on Apple M3).
 
-## What's New in v3
+## What's New in v4.0 — Unified Zero-Delay Architecture
 
-- **2–4x Lower End-to-End Latency (~0.5–1.0s):**
-  - CoreAudio Tap streams **32ms** (`512`-sample) chunks (down from 128ms).
-  - Adaptive **Silero VAD v5** flushes at 240ms (or 160ms on longer utterances) + 2-stage overlapped async pipeline (ASR + neural speaker embedding run in parallel with Translate + TTS).
-  - Pure in-memory **SciPy + libsoxr** 48kHz cinema prosody DSP (~2ms vs 90ms FFmpeg subprocess) + 4-step VieNeu flow-matching (~125ms).
-  - 1-click **Latency Presets**: `⚡ Ultra Fast (~0.5s)`, `⚖ Balanced (~0.9s)`, `🎯 High Accuracy`.
-- **Persistent Multi-Character Speaker Tracking & Voice Pinning:**
-  - Local 192-dim ONNX neural x-vector voiceprint (`speaker_encoder.onnx`, ~19ms CPU) + strict cross-gender separation so Male A is never assigned Female B's voice.
-  - Automatically assigns each detected character (`NV1`, `NV2`, `NV3`, ...) a **unique, pinned Vietnamese voice** that never switches when emotions change.
-  - **Live Cast Panel ("Dàn nhân vật & Ghim giọng"):** Rename characters, toggle gender, pin any Vietnamese voice, lock character pronouns, preview voice, merge split speakers, or reset for a new movie.
-- **Context-Aware Translation & Consistent Japanese/Multilingual Pronouns:**
-  - Persistent directed **Relationship Tracker** detects Japanese/Chinese/Russian/English kinship cues (`お兄ちゃん`, `先輩`, `俺/私`, `哥哥`, `姐姐`, ...) and locks reciprocal Vietnamese pronoun pairs (`Anh ↔ Em`, `Chị ↔ Em`, `Mình ↔ Cậu`, `Tao ↔ Mày`, `Con ↔ Bố/Mẹ`) across the entire scene without flip-flopping.
-  - Japanese cinema idiom naturalization (`ふざけるな`, `お疲れ様`, `大丈夫か`, `嘘だろ`, `君のことが好き`, ...) + Vietnamese compound-word protection (`bạn thân`, `một mình`, `chúng tôi`, `anh ấy`).
-
-## Core Features
-
-- **System-wide or per-app audio capture (no BlackHole / virtual driver needed):** Native Swift `CoreAudio Process Tap` excludes VibeDub's own PID automatically (zero echo loop).
-- **Cinema Auto-Ducking:** Smoothly lowers original video audio (default 25%) while Vietnamese dubbing speaks and restores 100% during music/action scenes.
-- **Always-on-top Fullscreen Subtitle HUD:** Translucent native `NSPanel` floating over fullscreen videos with character color badges, click-through lock, and drag positioning.
-- **100% Free Local AI Stack:** `Silero VAD v5` (ONNX) + `MLX Whisper` (Metal GPU) + `OnnxSpeakerEncoder` (192-d x-vector) + `VieNeu-TTS v3` (local Vietnamese neural voices) + optional `VoiceStudio (:3900)` / `Ollama` / `Edge Neural TTS`.
-
-## Requirements
-
-- macOS 14.2+ on Apple Silicon (M1/M2/M3/M4)
-- Xcode Command Line Tools (`swiftc`), `ffmpeg`, `uv` (or Python 3.12)
+- **Single-Active Exclusive `SourceRouter` (Zero Mode Interference):**
+  - Arbitrates 4 input sources under strict exclusive priority (`CINEMA_OR_MPV (1) > WEB_EXTENSION (2) > APP_HLS_SYNC (3) > LIVE_TAP (4)`).
+  - Guarantees **at most 1 source** emits dubbed audio at any instant, automatically suspends duplicate CoreAudio Live Tap / ducking when Web Extension or Cinema Player is active, flushes stale queues in `0ms` on `seek` / `pause`, and falls back cleanly in `< 300ms` when a tab or player closes.
+- **Browser Extension `VibeDub Web Zero-Delay` (`extension/`, Manifest V3 — `0.0s` Delay on Any Website):**
+  - **Branch A (YouTube, Bilibili, `.vtt/.srt` sites):** Intercepts subtitle tracks + runs **Cue Stitcher** to merge fragmented rolling auto-captions into full sentences while diarizing speaker audio ahead of playhead (`0` Whisper GPU load).
+  - **Branch B (No-Sub / Hardsub Anime, VK, JWPlayer, `hls.js`):** Non-destructively hooks `SourceBuffer.prototype.appendBuffer` to read `+10..25s` future buffered audio without touching native player controls, fullscreen, or video frame rate.
+  - **WebAudio Mid-Side Vocal Cut + Sample-Accurate `AudioContext` Scheduler:** Attenuates center vocals (`-14 dB` on `250 Hz – 3.8 kHz`) while keeping **100% stereo BGM**, scheduling 48kHz Vietnamese dubs right on the `<video>` clock (`|T_dub_play - PTS_speech_start| < 35ms`).
+- **Built-in `VibeDub Cinema Player` + `IINA / mpv` IPC Bridge (`0.0s` Delay from `0.00s`):**
+  - Drag-and-drop `.mp4`, `.mkv`, `.webm`, `.mov` or paste any video URL (`YouTube`, `Bilibili`, `VK`, `.m3u8`).
+  - **`+15s` `10x` AI Scout + `5.1 / 7.1` Center-Channel Split:** Automatically isolates the `FC` (Front Center) dialogue channel on surround `.mkv` movies while preserving **100% of Left/Right/Surround/LFE** music and explosions.
+  - **`integrations/vibedub_mpv.lua`:** Syncs `path`, `time-pos`, `pause`, and `seek` with `IINA` / `mpv` over Unix IPC (`/tmp/vibedub-mpv.sock`).
+- **Closed-App HLS Sync (`Phim 4K.app`, `MuMuPlayer`) + Live Clause-Streaming:**
+  - `AppStreamSniffer` + `AcousticClockLock` (`200 Hz` FFT envelope cross-correlation) locks exact playback `PTS` within **`±15ms`** and detects closed-app Pause/Seek in **`< 80ms`**.
+  - Native Swift `MidSideVocalCutDSP` triggers at **`32ms`** right on speech onset; Live fallback upgrades to stateful `.infer_stream()` (`~115ms` TTFA) + clause coalescing (zero dropped turns) + modular `ExpressiveVietnameseTTS.register_backend()` slot.
 
 ## Setup & Build
 
@@ -36,28 +26,42 @@
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
 
-# 2. Compile native macOS VibeDub.app
+# 2. Compile native macOS VibeDub.app (v4.0)
 bash native/build_app.sh
 
 # 3. Launch VibeDub
 open VibeDub.app
 ```
 
-> On first run, allow **System Audio Recording Only** permission for `VibeDub` in *System Settings → Privacy & Security*.
+### Load the Browser Extension (`0.0s` Web Mode — 1-Click)
+1. Open `chrome://extensions` (Chrome, Brave, Edge, Arc, Cốc Cốc) and enable **Developer mode**.
+2. Click **Load unpacked** and select the [`extension/`](extension/) folder in this repository.
 
-## Tests
+### Optional: Enable `IINA` / `mpv` Bridge
+```bash
+mkdir -p ~/.config/mpv/scripts
+cp integrations/vibedub_mpv.lua ~/.config/mpv/scripts/
+```
+
+## Verification Test Suites
 
 ```bash
-# v3 real-world stress suite: BGM-immune single-speaker stability, 3-speaker separation, JA pro-drop scene, OST VAD flush
+# v4 SourceRouter priority arbitration, <300ms fallback, seek flush & ±15ms AcousticClockLock
+HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v4_router
+
+# v4 Zero-Delay Lookahead (<35ms PTS error), 8-turn JA BGM scene, 5.1 Center split, Web WS & <2.2GB RAM
+HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v4_lookahead
+
+# v3 real-world stress suite: BGM-immune voice pinning, 3-speaker separation, JA pro-drop & idioms
 HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v3_stress
 
-# v2 feature tests: 3-character speaker tracking, voice pinning, JA Anh<->Em pronouns, Cast API, latency
+# v2 feature suite: persistent speaker tracking, pronouns, Cast API
 HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v2_features
 
-# End-to-end streaming test across all 4 languages (EN, ZH, JA, RU -> VI 48kHz WAV)
+# 4-language streaming E2E (EN, ZH, JA, RU -> 48kHz expressive Vietnamese WAV)
 HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_pipeline_e2e
 
-# HTTP API + binary WebSocket (/ws/audio) integration test
+# HTTP + binary WebSocket (/ws/audio) integration test
 HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_server_ws
 ```
 

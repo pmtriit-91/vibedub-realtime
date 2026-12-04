@@ -1,8 +1,10 @@
+# vibedub/server.py — Unified v4.0 Zero-Delay Multi-Source FastAPI & WebSocket Coordinator
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
+import mimetypes
 import os
 import subprocess
 import tempfile
@@ -14,13 +16,26 @@ from typing import Optional
 import numpy as np
 import soundfile as sf
 import uvicorn
-from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import __release__, __version__
+from .cinema_scout import CinemaScout
 from .config import DubConfig, EMOTION_LABELS_VI, LATENCY_PRESETS
+from .lookahead_engine import (
+    LookaheadEngine,
+    ScheduledDubSegment,
+    SubCue,
+    decode_media_bytes_to_16k,
+    parse_vtt_or_srt,
+    parse_youtube_json3,
+)
+from .mpv_ipc import MPVIPCBridge
 from .pipeline import DubbedUtterance, RealtimeDubPipeline
+from .source_router import SourceKind, SourceRouter
+from .stream_sniffer import AppStreamSniffer
 from .vad import UtteranceChunk
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
@@ -40,11 +55,26 @@ class ServerState:
             except Exception:
                 pass
         self.pipeline = RealtimeDubPipeline(self.config)
+        self.router = SourceRouter(heartbeat_timeout_s=2.6)
+        self.lookahead = LookaheadEngine(self.pipeline, self.router)
+        self.cinema = CinemaScout(self.lookahead, self.router)
+        self.mpv = MPVIPCBridge(self.lookahead, self.router)
+        self.sniffer = AppStreamSniffer(self.lookahead, self.router)
+
         self.ui_clients: set[WebSocket] = set()
+        self.web_ext_clients: dict[str, WebSocket] = {}
         self.audio_client: Optional[WebSocket] = None
+        self.audio_client_v4: bool = False
         self.dubbing_active = False
         self.history: list[dict] = []
         self.warmup_task: Optional[asyncio.Task] = None
+
+        # Wire SourceRouter & LookaheadEngine callbacks
+        self.router.on_state_change(self._on_router_state_change)
+        self.router.on_native_control(self._on_router_native_control)
+        self.router.on_flush_source(self._on_router_flush)
+        self.lookahead.on_segment_ready(self._on_lookahead_segment_ready)
+        self.lookahead.on_segment_play(self._on_lookahead_segment_play)
 
     def save_config(self) -> None:
         try:
@@ -63,6 +93,79 @@ class ServerState:
         for ws in dead:
             self.ui_clients.discard(ws)
 
+    async def send_native_control(self, payload: dict) -> None:
+        if self.audio_client is not None and self.audio_client_v4:
+            try:
+                await self.audio_client.send_text(json.dumps(payload, ensure_ascii=False))
+            except Exception:
+                pass
+
+    async def _on_router_state_change(self, snap: dict) -> None:
+        await self.broadcast_ui(snap)
+        # Notify connected web extension tabs of active source status
+        msg = json.dumps(snap, ensure_ascii=False)
+        for sid, ws in list(self.web_ext_clients.items()):
+            try:
+                await ws.send_text(msg)
+            except Exception:
+                self.web_ext_clients.pop(sid, None)
+
+    async def _on_router_native_control(self, ctrl: dict) -> None:
+        await self.send_native_control(ctrl)
+
+    async def _on_router_flush(self, source_id: str, reason: str, new_pts_s: float, play_epoch: int) -> None:
+        flush_msg = {
+            "type": "flush_audio",
+            "source_id": source_id,
+            "reason": reason,
+            "playhead_s": round(new_pts_s, 3),
+            "play_epoch": play_epoch,
+        }
+        await self.send_native_control(flush_msg)
+        await self.broadcast_ui(flush_msg)
+        ext_ws = self.web_ext_clients.get(source_id)
+        if ext_ws is not None:
+            try:
+                await ext_ws.send_text(json.dumps(flush_msg, ensure_ascii=False))
+            except Exception:
+                pass
+
+    async def _on_lookahead_segment_ready(self, seg: ScheduledDubSegment) -> None:
+        """
+        Pre-ship ready `ScheduledDubSegment` buffers to Browser Extension or Built-in Cinema Player
+        so WebAudio `AudioBufferSourceNode.start(...)` schedules sample-accurate 0.0ms playback!
+        """
+        if seg.source_kind == SourceKind.WEB_EXTENSION:
+            ws = self.web_ext_clients.get(seg.source_id)
+            if ws is not None:
+                try:
+                    await ws.send_text(json.dumps(seg.to_wire_dict(include_audio_b64=True), ensure_ascii=False))
+                except Exception:
+                    pass
+            await self._record_subtitle_ui_only(seg.utterance, mode_tag="Web 0.0s")
+        elif seg.source_id == CinemaScout.SOURCE_ID:
+            await self.broadcast_ui(seg.to_wire_dict(include_audio_b64=True))
+            await self._record_subtitle_ui_only(seg.utterance, mode_tag="Cinema 0.0s")
+
+    async def _on_lookahead_segment_play(self, seg: ScheduledDubSegment, actual_pts_s: float) -> None:
+        """
+        Exact PTS playback callback for Native-Audio Lookahead sources (`mpv_ipc` & `app_hls_sync`):
+        Pushes 48kHz WAV immediately to `VibeDubApp.swift` (or Web UI fallback) at `playhead == pts_start`!
+        """
+        if not self.router.can_emit(seg.source_id, seg.play_epoch):
+            return
+        await self.on_dubbed_utterance(seg.utterance, source_id=seg.source_id)
+
+    async def _record_subtitle_ui_only(self, utt: DubbedUtterance, mode_tag: str = "") -> None:
+        meta = utt.to_meta_dict()
+        if mode_tag:
+            meta["mode_tag"] = mode_tag
+        self.history.append(meta)
+        if len(self.history) > 80:
+            self.history = self.history[-80:]
+        await self.broadcast_ui(meta)
+        await self.broadcast_cast()
+
     def cast_payload(self) -> dict:
         return {
             "type": "cast",
@@ -73,7 +176,11 @@ class ServerState:
     async def broadcast_cast(self) -> None:
         await self.broadcast_ui(self.cast_payload())
 
-    async def on_dubbed_utterance(self, utt: DubbedUtterance) -> None:
+    async def on_dubbed_utterance(self, utt: DubbedUtterance, source_id: str = "live_tap") -> None:
+        # Gate Live Tap emissions if a higher-priority Zero-Delay source took exclusive control mid-synthesis!
+        if source_id == "live_tap" and not self.router.is_live_tap_allowed():
+            return
+
         meta = utt.to_meta_dict()
         self.history.append(meta)
         if len(self.history) > 80:
@@ -92,7 +199,6 @@ class ServerState:
         if self.audio_client is None:
             ui_meta["wav_b64"] = base64.b64encode(utt.wav_bytes).decode("ascii")
         await self.broadcast_ui(ui_meta)
-        # Keep Live Cast panel utterance counts & relationships fresh
         await self.broadcast_cast()
 
 
@@ -101,6 +207,9 @@ state = ServerState()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    state.router.start_watchdog(interval_s=0.10)
+    state.lookahead.start_scheduler()
+
     async def _run_warmup():
         try:
             async def _status(msg: str):
@@ -111,9 +220,10 @@ async def lifespan(app: FastAPI):
             await state.broadcast_ui({
                 "type": "loading",
                 "ready": True,
-                "message": "Sẵn sàng lồng tiếng realtime (v3.1 Bám vai, Chuẩn ngữ cảnh & Chống trễ)!",
+                "message": "Sẵn sàng lồng tiếng Zero-Delay v4.0 (Web · Cinema · MPV · App Sync · Live)!",
                 "warmup": info,
                 "voices": state.pipeline.tts.list_voices(state.config.tts_engine),
+                "router": state.router.snapshot(),
             })
         except Exception as e:
             await state.broadcast_ui({"type": "error", "message": f"Lỗi nạp AI: {e}"})
@@ -122,10 +232,16 @@ async def lifespan(app: FastAPI):
     yield
     if state.warmup_task and not state.warmup_task.done():
         state.warmup_task.cancel()
+    await state.cinema.stop()
+    state.cinema.cleanup_temp_files()
+    await state.mpv.stop()
+    await state.sniffer.close()
+    await state.lookahead.stop_scheduler()
+    await state.router.stop_watchdog()
     await state.pipeline.close()
 
 
-app = FastAPI(title="VibeDub Realtime Server v3.1", lifespan=lifespan)
+app = FastAPI(title="VibeDub Zero-Delay Unified Server v4.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -139,11 +255,14 @@ async def health():
     return {
         "ok": True,
         "app": "vibedub",
-        "version": "3.1.0",
+        "version": __version__,
+        "release": __release__,
         "ready": state.pipeline.is_ready,
         "stage": state.pipeline.loading_stage,
         "dubbing_active": state.dubbing_active,
         "native_audio_connected": state.audio_client is not None,
+        "active_badge": state.router.active_badge,
+        "router": state.router.snapshot(),
     }
 
 
@@ -152,11 +271,16 @@ async def status():
     voicestudio = await state.pipeline.tts.check_voicestudio(state.config.voicestudio_url)
     ollama_models = await state.pipeline.translator.list_ollama_models()
     return {
-        "version": "3.1.0",
+        "version": __version__,
+        "release": __release__,
         "ready": state.pipeline.is_ready,
         "stage": state.pipeline.loading_stage,
         "dubbing_active": state.dubbing_active,
         "native_audio_connected": state.audio_client is not None,
+        "active_badge": state.router.active_badge,
+        "router": state.router.snapshot(),
+        "cinema": state.cinema.current_media.to_dict() if state.cinema.current_media else None,
+        "sniffer_active": state.sniffer.is_active,
         "config": state.config.to_dict(),
         "voices": state.pipeline.tts.list_voices(state.config.tts_engine),
         "voicestudio": voicestudio,
@@ -167,6 +291,11 @@ async def status():
         "relationships": state.pipeline.translator.relationships.list_relationships(),
         "history": state.history[-30:],
     }
+
+
+@app.get("/api/router")
+async def get_router_state():
+    return {"ok": True, "router": state.router.snapshot()}
 
 
 @app.post("/api/config")
@@ -218,11 +347,9 @@ async def update_cast_character(body: dict):
     if updated is None:
         return JSONResponse({"ok": False, "error": f"Không tìm thấy nhân vật {speaker_id}"}, status_code=404)
 
-    # Invalidate auto/gender-inferred pronouns if user flipped character gender
     if prev_gender is not None and updated.get("gender") != prev_gender:
         state.pipeline.translator.relationships.clear_auto_for_speaker(speaker_id)
 
-    # Sync relationship pin (or clear pin when user resets to "Tự động")
     p_self = updated.get("pronoun_self") or ""
     p_addr = updated.get("pronoun_addr") or ""
     if p_self and p_addr:
@@ -267,17 +394,19 @@ async def start_session():
     if not state.pipeline.is_ready:
         return JSONResponse({"ok": False, "error": "Mô hình AI đang nạp, chờ vài giây..."}, status_code=503)
     state.dubbing_active = True
+    await state.router.acquire_or_heartbeat("live_tap", SourceKind.LIVE_TAP, label="CoreAudio Live Tap")
     await state.pipeline.start(on_result=state.on_dubbed_utterance, on_cast_change=state.broadcast_cast)
-    await state.broadcast_ui({"type": "session", "active": True})
-    return {"ok": True, "active": True}
+    await state.broadcast_ui({"type": "session", "active": True, "badge": state.router.active_badge})
+    return {"ok": True, "active": True, "badge": state.router.active_badge}
 
 
 @app.post("/api/session/stop")
 async def stop_session():
     state.dubbing_active = False
     await state.pipeline.stop()
-    await state.broadcast_ui({"type": "session", "active": False})
-    return {"ok": True, "active": False}
+    await state.router.release("live_tap")
+    await state.broadcast_ui({"type": "session", "active": False, "badge": state.router.active_badge})
+    return {"ok": True, "active": False, "badge": state.router.active_badge}
 
 
 @app.post("/api/history/clear")
@@ -287,6 +416,199 @@ async def clear_history():
     await state.broadcast_ui({"type": "history_cleared"})
     return {"ok": True}
 
+
+# ---------------------------------------------------------------------------
+# Phase 3: Built-in Zero-Delay Cinema Player & IINA/MPV Endpoints
+# ---------------------------------------------------------------------------
+
+@app.post("/api/cinema/open-path")
+async def cinema_open_path(body: dict):
+    if not state.pipeline.is_ready:
+        return JSONResponse({"ok": False, "error": "Mô hình AI đang nạp, chờ vài giây..."}, status_code=503)
+    file_path = str(body.get("path") or "").strip()
+    if not file_path:
+        return JSONResponse({"ok": False, "error": "Thiếu đường dẫn file phim"}, status_code=400)
+    try:
+        info = await state.cinema.load_local_file(file_path, title=body.get("title"))
+        return {"ok": True, "media": info.to_dict(), "router": state.router.snapshot()}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.post("/api/cinema/upload")
+async def cinema_upload(file: UploadFile = File(...)):
+    if not state.pipeline.is_ready:
+        return JSONResponse({"ok": False, "error": "Mô hình AI đang nạp, chờ vài giây..."}, status_code=503)
+    raw = await file.read()
+    try:
+        info = await state.cinema.load_uploaded_bytes(file.filename or "movie.mp4", raw)
+        return {"ok": True, "media": info.to_dict(), "router": state.router.snapshot()}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.post("/api/cinema/open-url")
+async def cinema_open_url(body: dict):
+    if not state.pipeline.is_ready:
+        return JSONResponse({"ok": False, "error": "Mô hình AI đang nạp, chờ vài giây..."}, status_code=503)
+    url = str(body.get("url") or "").strip()
+    if not url:
+        return JSONResponse({"ok": False, "error": "Thiếu URL video"}, status_code=400)
+    try:
+        info = await state.cinema.load_url(url)
+        return {"ok": True, "media": info.to_dict(), "router": state.router.snapshot()}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@app.post("/api/cinema/sync")
+async def cinema_sync(body: dict):
+    res = await state.cinema.sync_playback(
+        playhead_s=float(body.get("playhead_s") or 0.0),
+        paused=bool(body.get("paused", False)),
+        playback_rate=float(body.get("playback_rate") or 1.0),
+        seeked=bool(body.get("seeked", False)),
+    )
+    return res
+
+
+@app.post("/api/cinema/stop")
+async def cinema_stop():
+    await state.cinema.stop()
+    return {"ok": True, "router": state.router.snapshot()}
+
+
+@app.get("/api/cinema/stream")
+async def cinema_stream(request: Request, session_id: str = "", start: float = 0.0):
+    info = state.cinema.current_media
+    if info is None or (session_id and info.session_id != session_id):
+        return JSONResponse({"ok": False, "error": "Chưa mở video trong Cinema Player"}, status_code=404)
+
+    # 1. Live fragmented-MP4 remux for `.mkv`, `5.1/7.1` Center-Split surround, or HLS/DASH URLs
+    if info.needs_fmp4_remux or not info.is_local_file:
+        if not info.needs_fmp4_remux and not info.is_local_file:
+            # Redirect or stream direct MP4 URL cleanly
+            from fastapi.responses import RedirectResponse
+            return RedirectResponse(info.media_source)
+
+        cmd = state.cinema.build_fmp4_remux_cmd(start_s=max(float(start), 0.0))
+
+        async def _stream_fmp4():
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                assert proc.stdout is not None
+                while True:
+                    chunk = await proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+
+        return StreamingResponse(_stream_fmp4(), media_type="video/mp4")
+
+    # 2. Byte-range HTTP 206 Partial Content for local `.mp4` / `.webm` / `.mov` -> 0ms native seeking!
+    file_path = Path(info.media_source)
+    if not file_path.exists():
+        return JSONResponse({"ok": False, "error": "File không tồn tại"}, status_code=404)
+
+    file_size = file_path.stat().st_size
+    mime, _ = mimetypes.guess_type(str(file_path))
+    content_type = mime or "video/mp4"
+    range_header = request.headers.get("range")
+
+    if not range_header:
+        return FileResponse(file_path, media_type=content_type, headers={"Accept-Ranges": "bytes"})
+
+    try:
+        unit, rng = range_header.strip().split("=", 1)
+        if unit != "bytes":
+            raise ValueError("Invalid unit")
+        start_str, end_str = rng.split("-", 1)
+        byte_start = int(start_str) if start_str else 0
+        byte_end = int(end_str) if end_str else min(byte_start + 4 * 1024 * 1024 - 1, file_size - 1)
+        byte_start = max(0, min(byte_start, file_size - 1))
+        byte_end = max(byte_start, min(byte_end, file_size - 1))
+    except Exception:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+
+    length = byte_end - byte_start + 1
+
+    def _iter_range():
+        with open(file_path, "rb") as f:
+            f.seek(byte_start)
+            rem = length
+            while rem > 0:
+                buf = f.read(min(65536, rem))
+                if not buf:
+                    break
+                rem -= len(buf)
+                yield buf
+
+    return StreamingResponse(
+        _iter_range(),
+        status_code=206,
+        media_type=content_type,
+        headers={
+            "Content-Range": f"bytes {byte_start}-{byte_end}/{file_size}",
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(length),
+        },
+    )
+
+
+@app.post("/api/mpv/sync")
+async def mpv_sync(body: dict):
+    sock_path = str(body.get("socket_path") or "").strip()
+    if sock_path and os.path.exists(sock_path) and (state.mpv._ipc_task is None or state.mpv._ipc_task.done()):
+        await state.mpv.attach_socket(sock_path)
+    res = await state.mpv.handle_state_update(
+        path=body.get("path"),
+        time_pos=body.get("time_pos"),
+        paused=body.get("paused"),
+        speed=body.get("speed"),
+        event=str(body.get("event") or "tick"),
+    )
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Closed-App (`Phim 4K.app`, `MuMuPlayer`) HLS Stream Sniffer Endpoints
+# ---------------------------------------------------------------------------
+
+@app.post("/api/app-stream/attach")
+async def app_stream_attach(body: dict):
+    url = str(body.get("url") or "").strip()
+    label = str(body.get("label") or "App Stream (.m3u8)")
+    return await state.sniffer.attach_playlist(url, label=label)
+
+
+@app.post("/api/app-stream/stop")
+async def app_stream_stop():
+    await state.sniffer.stop()
+    return {"ok": True, "router": state.router.snapshot()}
+
+
+@app.post("/api/app-stream/proxy")
+async def app_stream_proxy(body: dict):
+    enable = bool(body.get("enable", True))
+    port = int(body.get("port") or 18766)
+    if enable:
+        bound_port = await state.sniffer.start_proxy(port=port)
+        return {"ok": True, "enabled": True, "proxy": f"http://127.0.0.1:{bound_port}"}
+    await state.sniffer.stop_proxy()
+    return {"ok": True, "enabled": False}
+
+
+# ---------------------------------------------------------------------------
+# Voice Test & Clip Dubbing Endpoints (v1-v3 Compatible)
+# ---------------------------------------------------------------------------
 
 @app.post("/api/test-voice")
 async def test_voice(body: dict):
@@ -385,7 +707,7 @@ async def dub_clip(file: UploadFile = File(...)):
     if not all_utts:
         return JSONResponse({"ok": False, "error": "Không phát hiện lời thoại rõ ràng trong đoạn âm thanh."}, status_code=422)
     for u in all_utts:
-        await state.on_dubbed_utterance(u)
+        await state.on_dubbed_utterance(u, source_id="dub_clip")
     last_utt = all_utts[-1]
     meta = last_utt.to_meta_dict()
     meta["wav_b64"] = base64.b64encode(last_utt.wav_bytes).decode("ascii")
@@ -393,12 +715,231 @@ async def dub_clip(file: UploadFile = File(...)):
     return {"ok": True, "result": meta}
 
 
+# ---------------------------------------------------------------------------
+# Phase 2: Manifest V3 Browser Extension Zero-Delay WebSocket (`/ws/web-lookahead`)
+# ---------------------------------------------------------------------------
+
+@app.websocket("/ws/web-lookahead")
+async def ws_web_lookahead(ws: WebSocket):
+    """
+    Bidirectional Zero-Delay WebSocket for `VibeDub Web Zero-Delay` MV3 Browser Extension:
+    - Receives future subtitle cues (`vtt` / `json3` / `cues`) + MSE `SourceBuffer` future audio/media chunks (`+10..25s`).
+    - Registers exclusive `SourceKind.WEB_EXTENSION` (Priority 2) in `SourceRouter`, automatically muting duplicate CoreAudio Tap!
+    - Streams back `ScheduledDubSegment` items (`pts_start`, `pts_end`, `wav_b64`) for sample-accurate WebAudio playback.
+    """
+    await ws.accept()
+    bound_source_id: Optional[str] = None
+    pending_binary_header: Optional[dict] = None
+
+    try:
+        while True:
+            msg = await ws.receive()
+            if msg["type"] == "websocket.disconnect":
+                break
+
+            if msg.get("bytes") is not None and pending_binary_header is not None:
+                hdr = pending_binary_header
+                pending_binary_header = None
+                sid = str(hdr.get("source_id") or bound_source_id or "web_tab_default")
+                bound_source_id = sid
+                state.web_ext_clients[sid] = ws
+                pts_off = float(hdr.get("pts_offset_s") or 0.0)
+                fmt = str(hdr.get("format") or "media_bytes")
+                raw_bytes = msg["bytes"]
+
+                dec = await state.router.acquire_or_heartbeat(
+                    source_id=sid,
+                    kind=SourceKind.WEB_EXTENSION,
+                    label=str(hdr.get("label") or "Web Zero-Delay"),
+                    browser_pid=hdr.get("browser_pid"),
+                    media_ref=str(hdr.get("media_url") or ""),
+                    playhead_s=hdr.get("playhead_s"),
+                    playback_rate=hdr.get("playback_rate"),
+                    paused=hdr.get("paused"),
+                )
+                if not dec.granted or not state.pipeline.is_ready:
+                    continue
+
+                if fmt == "f32le_16k":
+                    pcm_16k = np.frombuffer(raw_bytes, dtype=np.float32).copy()
+                else:
+                    pcm_16k = await asyncio.to_thread(decode_media_bytes_to_16k, raw_bytes)
+
+                if len(pcm_16k) >= 1600:
+                    asyncio.create_task(
+                        state.lookahead.process_audio_window(
+                            source_id=sid,
+                            source_kind=SourceKind.WEB_EXTENSION,
+                            pts_offset_s=pts_off,
+                            pcm_16k=pcm_16k,
+                            source_lang=hdr.get("source_lang"),
+                            dispatch_locally=False,
+                        )
+                    )
+                continue
+
+            if msg.get("text") is None:
+                continue
+
+            data = json.loads(msg["text"])
+            mtype = data.get("type")
+            sid = str(data.get("source_id") or bound_source_id or "web_tab_default")
+            bound_source_id = sid
+            state.web_ext_clients[sid] = ws
+
+            if mtype in ("hello", "heartbeat", "sync"):
+                dec = await state.router.acquire_or_heartbeat(
+                    source_id=sid,
+                    kind=SourceKind.WEB_EXTENSION,
+                    label=str(data.get("label") or "Trình duyệt Web"),
+                    browser_pid=data.get("browser_pid"),
+                    media_ref=str(data.get("media_url") or ""),
+                    has_subtitles=bool(data.get("has_subtitles", False)),
+                    playhead_s=data.get("playhead_s"),
+                    playback_rate=data.get("playback_rate"),
+                    paused=data.get("paused"),
+                )
+                if data.get("playhead_s") is not None:
+                    state.lookahead.update_clock(
+                        sid,
+                        float(data["playhead_s"]),
+                        paused=bool(data.get("paused", False)),
+                        playback_rate=float(data.get("playback_rate") or 1.0),
+                    )
+                await ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "lease_ack",
+                            "granted": dec.granted,
+                            "badge": dec.active_badge,
+                            "play_epoch": dec.play_epoch,
+                            "ready": state.pipeline.is_ready,
+                            "config": state.config.to_dict(),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+            elif mtype == "seek":
+                new_pts = float(data.get("playhead_s") or 0.0)
+                ep = await state.router.on_seek(sid, new_pts)
+                await ws.send_text(json.dumps({"type": "seek_ack", "play_epoch": ep, "playhead_s": new_pts}))
+
+            elif mtype == "pause":
+                await state.router.on_pause(sid, bool(data.get("paused", True)), playhead_s=data.get("playhead_s"))
+
+            elif mtype == "stop":
+                await state.router.release(sid)
+                state.web_ext_clients.pop(sid, None)
+
+            elif mtype == "binary_segment_header":
+                pending_binary_header = data
+
+            elif mtype == "mse_segment":
+                dec = await state.router.acquire_or_heartbeat(
+                    source_id=sid,
+                    kind=SourceKind.WEB_EXTENSION,
+                    label=str(data.get("label") or "Web MSE Zero-Delay"),
+                    browser_pid=data.get("browser_pid"),
+                    media_ref=str(data.get("media_url") or ""),
+                    playhead_s=data.get("playhead_s"),
+                    playback_rate=data.get("playback_rate"),
+                    paused=data.get("paused"),
+                )
+                if not dec.granted or not state.pipeline.is_ready:
+                    continue
+                pts_off = float(data.get("pts_offset_s") or 0.0)
+                b64 = data.get("data_b64") or ""
+                if not b64:
+                    continue
+                raw_bytes = base64.b64decode(b64)
+                if data.get("format") == "f32le_16k":
+                    pcm_16k = np.frombuffer(raw_bytes, dtype=np.float32).copy()
+                else:
+                    pcm_16k = await asyncio.to_thread(decode_media_bytes_to_16k, raw_bytes)
+                if len(pcm_16k) >= 1600:
+                    asyncio.create_task(
+                        state.lookahead.process_audio_window(
+                            source_id=sid,
+                            source_kind=SourceKind.WEB_EXTENSION,
+                            pts_offset_s=pts_off,
+                            pcm_16k=pcm_16k,
+                            source_lang=data.get("source_lang"),
+                            dispatch_locally=False,
+                        )
+                    )
+
+            elif mtype == "cues_window":
+                dec = await state.router.acquire_or_heartbeat(
+                    source_id=sid,
+                    kind=SourceKind.WEB_EXTENSION,
+                    label=str(data.get("label") or "Web Sub Zero-Delay"),
+                    browser_pid=data.get("browser_pid"),
+                    media_ref=str(data.get("media_url") or ""),
+                    has_subtitles=True,
+                    playhead_s=data.get("playhead_s"),
+                    playback_rate=data.get("playback_rate"),
+                    paused=data.get("paused"),
+                )
+                if not dec.granted or not state.pipeline.is_ready:
+                    continue
+
+                sub_lang = str(data.get("lang") or state.config.source_lang or "auto")
+                cues: list[SubCue] = []
+                if data.get("raw_vtt"):
+                    cues = parse_vtt_or_srt(str(data["raw_vtt"]), default_lang=sub_lang)
+                elif data.get("raw_json3"):
+                    cues = parse_youtube_json3(data["raw_json3"], default_lang=sub_lang)
+                elif isinstance(data.get("cues"), list):
+                    for c in data["cues"]:
+                        txt = str(c.get("text") or "").strip()
+                        ps = float(c.get("pts_start") or 0.0)
+                        pe = float(c.get("pts_end") or (ps + 1.5))
+                        if txt and pe > ps:
+                            cues.append(SubCue(pts_start=ps, pts_end=pe, text=txt, lang=str(c.get("lang") or sub_lang)))
+
+                pcm_slice: Optional[np.ndarray] = None
+                pcm_off = float(data.get("pcm_offset_s") or 0.0)
+                if data.get("pcm_16k_b64"):
+                    pcm_slice = np.frombuffer(base64.b64decode(data["pcm_16k_b64"]), dtype=np.float32).copy()
+                elif data.get("media_b64"):
+                    pcm_slice = await asyncio.to_thread(decode_media_bytes_to_16k, base64.b64decode(data["media_b64"]))
+
+                if cues:
+                    asyncio.create_task(
+                        state.lookahead.process_cues_window(
+                            source_id=sid,
+                            source_kind=SourceKind.WEB_EXTENSION,
+                            cues=cues,
+                            window_pcm_16k=pcm_slice,
+                            window_pts_offset_s=pcm_off,
+                            stitch=bool(data.get("stitch", True)),
+                            source_lang=sub_lang,
+                            dispatch_locally=False,
+                        )
+                    )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        if bound_source_id:
+            if state.web_ext_clients.get(bound_source_id) is ws:
+                state.web_ext_clients.pop(bound_source_id, None)
+            await state.router.release(bound_source_id)
+
+
+# ---------------------------------------------------------------------------
+# Native CoreAudio Process Tap WebSocket (`/ws/audio`)
+# ---------------------------------------------------------------------------
+
 @app.websocket("/ws/audio")
-async def ws_audio(ws: WebSocket):
+async def ws_audio(ws: WebSocket, v: int = 1):
     """High-speed binary WebSocket used by native macOS CoreAudio Process Tap + AVAudioEngine."""
     await ws.accept()
     state.audio_client = ws
+    state.audio_client_v4 = int(v) >= 4
     await state.broadcast_ui({"type": "native_audio", "connected": True})
+    if state.audio_client_v4:
+        await state.send_native_control(state.router._build_native_control_payload())
     last_meter_t = 0.0
     try:
         while True:
@@ -409,7 +950,29 @@ async def ws_audio(ws: WebSocket):
                 raw = msg["bytes"]
                 if len(raw) >= 4:
                     pcm = np.frombuffer(raw, dtype=np.float32)
-                    rms, vad_prob = state.pipeline.feed_pcm_16k(pcm)
+
+                    # Case 1: Closed-App HLS Sync (Priority 3) uses CoreAudio Tap strictly for ±15ms AcousticClockLock!
+                    if state.router.needs_live_tap_acoustic_feed():
+                        await state.sniffer.feed_live_tap_pcm(pcm)
+                        rms = float(np.sqrt(np.mean(pcm * pcm)))
+                        now = time.time()
+                        if now - last_meter_t >= 0.12:
+                            last_meter_t = now
+                            await state.broadcast_ui({"type": "meter", "rms": round(min(rms * 5.0, 1.0), 3), "vad": 0.0})
+                        continue
+
+                    # Case 2: Higher-priority Zero-Delay source (Cinema/MPV/Web Extension) holds exclusive lease -> mute Live Tap!
+                    if not state.router.is_live_tap_allowed():
+                        continue
+
+                    # Case 3: Live Clause-Streaming Fallback (Priority 4)
+                    rms, vad_prob, in_speech, speech_started = state.pipeline.feed_pcm_16k_ex(pcm)
+                    if speech_started and state.audio_client_v4:
+                        # Trigger 32ms Mid-Side Vocal Cut confirmation on native Swift engine immediately!
+                        try:
+                            await ws.send_text(json.dumps({"type": "vocal_cut", "active": True}))
+                        except Exception:
+                            pass
                     now = time.time()
                     if now - last_meter_t >= 0.12:
                         last_meter_t = now
@@ -417,29 +980,34 @@ async def ws_audio(ws: WebSocket):
                             "type": "meter",
                             "rms": round(min(rms * 5.0, 1.0), 3),
                             "vad": round(vad_prob, 2),
+                            "in_speech": in_speech,
                         })
             elif msg.get("text") is not None:
                 data = json.loads(msg["text"])
                 cmd = data.get("type")
                 if cmd == "start":
                     state.dubbing_active = True
+                    await state.router.acquire_or_heartbeat("live_tap", SourceKind.LIVE_TAP, label="CoreAudio Live Tap")
                     await state.pipeline.start(
                         on_result=state.on_dubbed_utterance, on_cast_change=state.broadcast_cast
                     )
-                    await state.broadcast_ui({"type": "session", "active": True})
+                    await state.broadcast_ui({"type": "session", "active": True, "badge": state.router.active_badge})
                 elif cmd == "stop":
                     state.dubbing_active = False
                     await state.pipeline.stop()
-                    await state.broadcast_ui({"type": "session", "active": False})
+                    await state.router.release("live_tap")
+                    await state.broadcast_ui({"type": "session", "active": False, "badge": state.router.active_badge})
     except WebSocketDisconnect:
         pass
     finally:
         if state.audio_client is ws:
             state.audio_client = None
+            state.audio_client_v4 = False
         state.dubbing_active = False
         await state.pipeline.stop()
+        await state.router.release("live_tap")
         await state.broadcast_ui({"type": "native_audio", "connected": False})
-        await state.broadcast_ui({"type": "session", "active": False})
+        await state.broadcast_ui({"type": "session", "active": False, "badge": state.router.active_badge})
 
 
 @app.websocket("/ws/ui")
@@ -449,11 +1017,15 @@ async def ws_ui(ws: WebSocket):
     try:
         await ws.send_text(json.dumps({
             "type": "init",
-            "version": "3.1.0",
+            "version": __version__,
+            "release": __release__,
             "ready": state.pipeline.is_ready,
             "stage": state.pipeline.loading_stage,
             "dubbing_active": state.dubbing_active,
             "native_audio_connected": state.audio_client is not None,
+            "active_badge": state.router.active_badge,
+            "router": state.router.snapshot(),
+            "cinema": state.cinema.current_media.to_dict() if state.cinema.current_media else None,
             "config": state.config.to_dict(),
             "voices": state.pipeline.tts.list_voices(state.config.tts_engine),
             "cast": state.pipeline.speakers.list_characters(),

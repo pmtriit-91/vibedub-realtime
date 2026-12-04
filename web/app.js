@@ -59,8 +59,18 @@
     } else if (evt.type === "hud_state") {
       state.config.show_hud = !!evt.visible;
       renderHudButton();
+    } else if (evt.type === "cinema_file_picked" && evt.path) {
+      window.__vibedubCinema?.openLocalPath(evt.path);
     }
   };
+
+  function renderRouterBadge(badgeText) {
+    const el = $("routerModeBadge");
+    if (!el || !badgeText) return;
+    el.textContent = badgeText;
+    el.classList.toggle("zero-delay", badgeText.includes("0.0s"));
+    el.classList.toggle("live-stream", badgeText.includes("Live"));
+  }
 
   async function api(path, method = "GET", body = null) {
     const opts = { method, headers: {} };
@@ -449,7 +459,11 @@
     $("stageVoice").textContent = evt.voice_used || "";
     $("stageVi").textContent = evt.vi_text || "";
     $("stageOrig").textContent = evt.source_text || "";
-    $("statLatency").textContent = `Tổng ${evt.total_ms}ms (Nghe ${evt.asr_ms} · Dịch ${evt.translate_ms} · Giọng ${evt.tts_ms})`;
+    if (evt.total_ms === 0 || evt.mode_tag) {
+      $("statLatency").textContent = `Độ trễ cảm nhận: 0.0s (${evt.mode_tag || "Lookahead"} · Nghe ${evt.asr_ms} · Dịch ${evt.translate_ms} · Giọng ${evt.tts_ms}ms)`;
+    } else {
+      $("statLatency").textContent = `Tổng ${evt.total_ms}ms (Nghe ${evt.asr_ms} · Dịch ${evt.translate_ms} · Giọng ${evt.tts_ms})`;
+    }
 
     if (prependToList) {
       const list = $("transcriptList");
@@ -546,7 +560,8 @@
         state.nativeConnected = !!msg.native_audio_connected;
         state.cast = msg.cast || [];
         state.relationships = msg.relationships || [];
-        $("statusMessage").textContent = msg.stage || (state.ready ? "Sẵn sàng lồng tiếng realtime!" : "Đang nạp AI...");
+        $("statusMessage").textContent = msg.stage || (state.ready ? "Sẵn sàng lồng tiếng Zero-Delay v4.0!" : "Đang nạp AI...");
+        if (msg.active_badge) renderRouterBadge(msg.active_badge);
         syncUIWithConfig(msg.config);
         renderVoiceOptions(msg.voices);
         renderCastPanel();
@@ -562,7 +577,14 @@
         state.ready = !!msg.ready;
         $("statusMessage").textContent = msg.message || "";
         if (msg.voices) renderVoiceOptions(msg.voices);
+        if (msg.router?.badge) renderRouterBadge(msg.router.badge);
         renderStartButton();
+      } else if (msg.type === "router_state") {
+        if (msg.badge) renderRouterBadge(msg.badge);
+      } else if (msg.type === "scheduled_dub") {
+        window.__vibedubCinema?.onScheduledDub(msg);
+      } else if (msg.type === "flush_audio") {
+        window.__vibedubCinema?.onFlush(msg);
       } else if (msg.type === "config") {
         syncUIWithConfig(msg.config);
         if (msg.voices) renderVoiceOptions(msg.voices);
@@ -574,6 +596,7 @@
         renderSubtitleEvent(msg, true);
       } else if (msg.type === "session") {
         state.active = !!msg.active;
+        if (msg.badge) renderRouterBadge(msg.badge);
         renderStartButton();
         $("statusMessage").textContent = state.active
           ? "Đang nghe, tách nhân vật & lồng tiếng realtime..."
@@ -765,6 +788,7 @@
   $("rangeDubVol").addEventListener("change", (e) => {
     const v = parseFloat(e.target.value);
     patchConfig({ dub_volume: v });
+    window.__vibedubCinema?.setDubVolume(v);
     postNative("set_audio_mix", { dubVolume: v, autoDucking: !!state.config.auto_ducking, duckLevel: Number(state.config.duck_level ?? 0.25) });
   });
 
@@ -859,6 +883,38 @@
       }
     }, 30);
   });
+
+  // Accessible Workspace Tablist Controller (selection follows focus + ArrowLeft/ArrowRight)
+  const tabButtons = [
+    { btn: $("tabBtnMonitor"), panel: $("panelMonitor") },
+    { btn: $("tabBtnCinema"), panel: $("panelCinema") },
+  ].filter((t) => t.btn && t.panel);
+
+  function activateTab(targetBtn, moveFocus = false) {
+    for (const { btn, panel } of tabButtons) {
+      const selected = btn === targetBtn;
+      btn.setAttribute("aria-selected", selected ? "true" : "false");
+      btn.tabIndex = selected ? 0 : -1;
+      panel.hidden = !selected;
+    }
+    if (moveFocus) targetBtn.focus();
+  }
+
+  tabButtons.forEach(({ btn }, idx) => {
+    btn.tabIndex = idx === 0 ? 0 : -1;
+    btn.addEventListener("click", () => activateTab(btn, false));
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : tabButtons.length - 1)) % tabButtons.length;
+        activateTab(tabButtons[nextIdx].btn, true);
+      }
+    });
+  });
+
+  if (location.hash === "#cinema" && $("tabBtnCinema")) {
+    activateTab($("tabBtnCinema"), false);
+  }
 
   // Boot
   connectUIWebSocket();

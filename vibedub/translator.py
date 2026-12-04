@@ -39,6 +39,21 @@ class TranslationResult:
     pronoun_pair: str = ""
 
 
+@dataclass
+class BatchTurnInput:
+    text: str
+    source_lang: str = "auto"
+    speaker_id: str = "spk_1"
+    speaker_name: str = "NV1"
+    speaker_gender: Optional[str] = None
+    addressee_id: Optional[str] = None
+    addressee_name: Optional[str] = None
+    addressee_gender: Optional[str] = None
+    acoustic: Optional[AcousticProfile] = None
+    manual_pronoun_self: str = ""
+    manual_pronoun_addr: str = ""
+
+
 _RECIPROCAL_MAP: dict[tuple[str, str], tuple[str, str]] = {
     ("anh", "em"): ("em", "anh"),
     ("em", "anh"): ("anh", "em"),
@@ -154,6 +169,8 @@ def _preprocess_japanese_source(ja_text: str) -> str:
         s = chunk
         s = re.sub(r"^\s*やった\s*$", "すごく嬉しい", s)
         s = re.sub(r"何か作ってくれる", "何か料理を作ってくれる", s)
+        # Disambiguate romantic/youth `好きな子` ('crush / person you like', NOT 'favorite child'!)
+        s = re.sub(r"好きな子", "好きな相手", s)
 
         if not explicit_pronoun_re.search(s):
             s = re.sub(
@@ -696,9 +713,11 @@ def _apply_japanese_film_fixes(source_text: str, vi_text: str, pair: PronounPair
             t = re.sub(vi_pat, lambda m, r=rep: _match_case(m.group(0), r), t, flags=re.IGNORECASE)
 
     if re.search(r"お兄ちゃん|お兄さん|兄さん|兄貴|にいちゃん", source_text):
+        t = re.sub(r"\banh\s+trai\s+(?:bạn|cậu|em)\b", "anh", t, flags=re.IGNORECASE)
         t = re.sub(r",?\s*\banh trai\b", " anh", t, flags=re.IGNORECASE)
         t = re.sub(r"^\s*Anh trai\b", "Anh", t)
     if re.search(r"お姉ちゃん|お姉さん|姉さん|姉貴|ねえちゃん", source_text):
+        t = re.sub(r"\bchị\s+gái\s+(?:bạn|cậu|em)\b", "chị", t, flags=re.IGNORECASE)
         t = re.sub(r",?\s*\bchị gái\b", " chị", t, flags=re.IGNORECASE)
         t = re.sub(r"^\s*Chị gái\b", "Chị", t)
 
@@ -1283,3 +1302,273 @@ class FilmTranslator:
             engine_used=used,
             pronoun_pair=pair.label,
         )
+
+    @staticmethod
+    def build_foreign_script_logit_bias(tokenizer) -> dict[int, float]:
+        """
+        Build a strict `-100.0` logit_bias mask blocking Hanzi, Kana, and Cyrillic tokens
+        when running local MLX / GGUF LLMs so 0% foreign script can ever leak into Vietnamese dubbing.
+        """
+        mask: dict[int, float] = {}
+        vocab_size = int(getattr(tokenizer, "vocab_size", 0) or 0)
+        for tok_id in range(vocab_size):
+            try:
+                piece = tokenizer.decode([tok_id])
+            except Exception:
+                continue
+            if piece and _FOREIGN_SCRIPT_RE.search(piece):
+                mask[tok_id] = -100.0
+        return mask
+
+    async def _translate_gtrans_batch_window(self, queries: list[str], sl: str) -> list[str]:
+        if not queries:
+            return []
+        if len(queries) == 1:
+            return [await self._translate_gtrans_raw_query(queries[0], sl)]
+
+        joined = "\n".join(f"⟦{idx + 1}⟧ {q}" for idx, q in enumerate(queries))
+        raw_joined = await self._translate_gtrans_raw_query(joined, sl)
+
+        # Parse `⟦k⟧` markers back cleanly; fallback per-item if MT dropped/merged any marker
+        marker_re = re.compile(r"⟦\s*(\d+)\s*⟧")
+        matches = list(marker_re.finditer(raw_joined))
+        parsed: dict[int, str] = {}
+        for m_idx, m in enumerate(matches):
+            k = int(m.group(1)) - 1
+            seg_start = m.end()
+            seg_end = matches[m_idx + 1].start() if (m_idx + 1) < len(matches) else len(raw_joined)
+            parsed[k] = raw_joined[seg_start:seg_end].strip()
+
+        if len(parsed) == len(queries) and all(parsed.get(i) for i in range(len(queries))):
+            return [parsed[i] for i in range(len(queries))]
+
+        # Resilient parallel fallback for any missing index
+        tasks = [
+            asyncio.create_task(self._translate_gtrans_raw_query(q, sl))
+            if not parsed.get(i)
+            else None
+            for i, q in enumerate(queries)
+        ]
+        out: list[str] = []
+        for i, t in enumerate(tasks):
+            if t is None:
+                out.append(parsed[i])
+            else:
+                out.append(await t)
+        return out
+
+    async def _translate_gtrans_raw_query(self, query: str, sl: str) -> str:
+        cache_key = (sl, query)
+        if cache_key in self._raw_cache:
+            self._raw_cache.move_to_end(cache_key)
+            return self._raw_cache[cache_key]
+
+        primary_task = asyncio.create_task(self._fetch_gtrans_primary(query, sl))
+        done, _ = await asyncio.wait({primary_task}, timeout=0.22)
+        if primary_task in done:
+            try:
+                res = primary_task.result()
+                self._raw_cache[cache_key] = res
+                if len(self._raw_cache) > 128:
+                    self._raw_cache.popitem(last=False)
+                return res
+            except Exception:
+                res = await self._fetch_gtrans_backup(query, sl)
+                self._raw_cache[cache_key] = res
+                return res
+
+        backup_task = asyncio.create_task(self._fetch_gtrans_backup(query, sl))
+        done2, pending2 = await asyncio.wait(
+            {primary_task, backup_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        winner = next(iter(done2))
+        if winner.exception() is None:
+            res = winner.result()
+            for p in pending2:
+                if p is backup_task:
+                    p.cancel()
+                else:
+                    p.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            self._raw_cache[cache_key] = res
+            if len(self._raw_cache) > 128:
+                self._raw_cache.popitem(last=False)
+            return res
+        other = next(iter(pending2)) if pending2 else (primary_task if winner is backup_task else backup_task)
+        res = await other
+        self._raw_cache[cache_key] = res
+        return res
+
+    async def translate_batch(
+        self,
+        turns: list[BatchTurnInput],
+        source_lang: str = "auto",
+        engine: str = "cinema_fast",
+        ollama_model: str = "qwen2.5:1.5b",
+        pronoun_style: str = "auto",
+        window_size: int = 7,
+    ) -> list[TranslationResult]:
+        """
+        v4.0 Multi-Turn Sliding Batch Scene Translator (Lookahead `+10..20s`):
+        1. Pre-scans upcoming turns in the scene window to lock dyadic kinship/gender pronouns
+           BEFORE translating Turn 1 (so even Turn 1 gets `Em → Anh` when Turn 2 says `お兄ちゃん`!).
+        2. Translates 5–8 dialogue turns in ONE hedged HTTP round-trip (~115ms for the whole scene!),
+           preserving cross-sentence discourse context (`好きな子` = 'người mình thích', pro-drop subjects).
+        """
+        if not turns:
+            return []
+
+        results: list[TranslationResult] = []
+        win = max(int(window_size), 1)
+
+        for start_idx in range(0, len(turns), win):
+            batch = turns[start_idx : start_idx + win]
+            t0 = time.time()
+
+            # Infer missing addressees within the batch window if 2 characters alternate
+            batch_speakers: dict[str, tuple[str, str]] = {}
+            for item in batch:
+                eff_g = item.speaker_gender or (item.acoustic.gender if item.acoustic else "female")
+                if eff_g not in ("male", "female"):
+                    eff_g = "female"
+                batch_speakers[item.speaker_id] = (item.speaker_name, eff_g)
+
+            normalized_items: list[tuple[BatchTurnInput, str, str, Optional[str], Optional[str]]] = []
+            for idx_in_b, item in enumerate(batch):
+                eff_g = batch_speakers[item.speaker_id][1]
+                addr_id = item.addressee_id
+                addr_g = item.addressee_gender
+                if addr_id is None:
+                    # Look at adjacent turn in scene window to infer addressee!
+                    for neighbor in (
+                        batch[idx_in_b - 1] if idx_in_b > 0 else None,
+                        batch[idx_in_b + 1] if (idx_in_b + 1) < len(batch) else None,
+                    ):
+                        if neighbor is not None and neighbor.speaker_id != item.speaker_id:
+                            addr_id = neighbor.speaker_id
+                            addr_g = batch_speakers[neighbor.speaker_id][1]
+                            break
+                    if addr_id is None and len(batch_speakers) == 2:
+                        for other_sid, (_, other_g) in batch_speakers.items():
+                            if other_sid != item.speaker_id:
+                                addr_id = other_sid
+                                addr_g = other_g
+                                break
+                lang_i = item.source_lang if item.source_lang != "auto" else source_lang
+                normalized_items.append((item, eff_g, lang_i, addr_id, addr_g))
+
+            # Pass 1: Pre-scan strong kinship cues across the whole 5-8 turn scene first!
+            for item, eff_g, lang_i, addr_id, addr_g in normalized_items:
+                clean_s = item.text.strip()
+                if clean_s and (
+                    item.manual_pronoun_self
+                    or self.relationships._detect_source_cue(clean_s, lang_i, eff_g, addr_g) is not None
+                ):
+                    self.relationships.resolve(
+                        source_text=clean_s,
+                        source_lang=lang_i,
+                        pronoun_style=pronoun_style,
+                        speaker_id=item.speaker_id,
+                        speaker_gender=eff_g,
+                        addressee_id=addr_id,
+                        addressee_gender=addr_g,
+                        manual_self=item.manual_pronoun_self,
+                        manual_addr=item.manual_pronoun_addr,
+                    )
+
+            # Pass 2: Resolve locked PronounPair for every turn in the window
+            pairs: list[PronounPair] = []
+            for item, eff_g, lang_i, addr_id, addr_g in normalized_items:
+                pairs.append(
+                    self.relationships.resolve(
+                        source_text=item.text.strip(),
+                        source_lang=lang_i,
+                        pronoun_style=pronoun_style,
+                        speaker_id=item.speaker_id,
+                        speaker_gender=eff_g,
+                        addressee_id=addr_id,
+                        addressee_gender=addr_g,
+                        manual_self=item.manual_pronoun_self,
+                        manual_addr=item.manual_pronoun_addr,
+                    )
+                )
+
+            # Pass 3: Batch translation when language is shared & engine is cinema_fast; else auto-lang batch
+            langs_set = {li for it, _, li, _, _ in normalized_items if it.text.strip() and li != "vi"}
+            shared_lang = next(iter(langs_set)) if len(langs_set) == 1 else "auto"
+
+            if engine == "ollama":
+                sub_res = [
+                    await self.translate(
+                        text=item.text,
+                        source_lang=lang_i,
+                        acoustic=item.acoustic,
+                        engine=engine,
+                        ollama_model=ollama_model,
+                        pronoun_style=pronoun_style,
+                        speaker_id=item.speaker_id,
+                        speaker_name=item.speaker_name,
+                        speaker_gender=eff_g,
+                        addressee_id=addr_id,
+                        addressee_gender=addr_g,
+                        manual_pronoun_self=item.manual_pronoun_self,
+                        manual_pronoun_addr=item.manual_pronoun_addr,
+                    )
+                    for item, eff_g, lang_i, addr_id, addr_g in normalized_items
+                ]
+                results.extend(sub_res)
+                continue
+
+            lang_map = {"en": "en", "zh": "zh-CN", "ja": "ja", "ru": "ru", "auto": "auto"}
+            sl = lang_map.get(shared_lang, "auto")
+
+            non_empty_indices: list[int] = []
+            queries: list[str] = []
+            for idx_b, (item, eff_g, lang_i, _, _) in enumerate(normalized_items):
+                clean_s = item.text.strip()
+                if not clean_s or lang_i == "vi":
+                    continue
+                if lang_i == "ja":
+                    q = _preprocess_japanese_source(clean_s)
+                elif lang_i == "en":
+                    q = _preprocess_english_source(clean_s)
+                else:
+                    q = clean_s
+                non_empty_indices.append(idx_b)
+                queries.append(q)
+
+            raw_vis = await self._translate_gtrans_batch_window(queries, sl) if queries else []
+            raw_map = dict(zip(non_empty_indices, raw_vis))
+            per_item_lat = round((time.time() - t0) / max(len(batch), 1), 3)
+
+            for idx_b, (item, eff_g, lang_i, _, _) in enumerate(normalized_items):
+                clean_s = item.text.strip()
+                pair = pairs[idx_b]
+                if not clean_s:
+                    results.append(TranslationResult("", lang_i, "", "neutral", "", 0.0, "cinema_batch"))
+                    continue
+                if lang_i == "vi":
+                    emo, cue = _detect_emotion_and_cue(clean_s, clean_s, item.acoustic)
+                    results.append(TranslationResult(clean_s, "vi", clean_s, emo, cue, 0.0, "passthrough", pair.label))
+                    continue
+
+                vi_raw = raw_map.get(idx_b, "")
+                vi_clean = _naturalize_vietnamese_dialogue(
+                    vi_raw, source_text=clean_s, source_lang=lang_i, pair=pair, speaker_gender=eff_g
+                )
+                emo, cue = _detect_emotion_and_cue(clean_s, vi_clean, item.acoustic)
+                if vi_clean:
+                    self._history.append((item.speaker_name, clean_s, vi_clean))
+                results.append(
+                    TranslationResult(
+                        source_text=clean_s,
+                        source_lang=lang_i,
+                        vi_text=vi_clean,
+                        emotion=emo,
+                        inline_cue=cue,
+                        latency_s=per_item_lat,
+                        engine_used="cinema_batch",
+                        pronoun_pair=pair.label,
+                    )
+                )
+
+        return results

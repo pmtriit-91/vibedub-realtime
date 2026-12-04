@@ -2,7 +2,79 @@ import AppKit
 import AVFoundation
 import CoreAudio
 import Foundation
+import UniformTypeIdentifiers
 import WebKit
+
+// MARK: - Zero-Allocation Stereo Mid-Side Biquad Vocal Cut DSP (250Hz–3.8kHz -14dB on Mid, 100% Side Preserved)
+
+final class MidSideVocalCutDSP: @unchecked Sendable {
+    // Two cascaded RBJ peaking-cut biquads @ 48kHz targeting human vocal fundamental + intelligibility (250Hz–3.8kHz)
+    private let b0_1: Float, b1_1: Float, b2_1: Float, a1_1: Float, a2_1: Float
+    private let b0_2: Float, b1_2: Float, b2_2: Float, a1_2: Float, a2_2: Float
+
+    private var z1_1: Float = 0, z2_1: Float = 0
+    private var z1_2: Float = 0, z2_2: Float = 0
+    private var currentMix: Float = 0.0
+
+    init(sampleRate: Float = 48000.0) {
+        let c1 = MidSideVocalCutDSP.peakingCoeffs(fs: sampleRate, f0: 580.0, q: 0.72, gainDB: -14.0)
+        b0_1 = c1.0; b1_1 = c1.1; b2_1 = c1.2; a1_1 = c1.3; a2_1 = c1.4
+
+        let c2 = MidSideVocalCutDSP.peakingCoeffs(fs: sampleRate, f0: 2150.0, q: 0.82, gainDB: -14.0)
+        b0_2 = c2.0; b1_2 = c2.1; b2_2 = c2.2; a1_2 = c2.3; a2_2 = c2.4
+    }
+
+    private static func peakingCoeffs(fs: Float, f0: Float, q: Float, gainDB: Float) -> (Float, Float, Float, Float, Float) {
+        let A = powf(10.0, gainDB / 40.0)
+        let w0 = 2.0 * Float.pi * f0 / fs
+        let alpha = sinf(w0) / (2.0 * q)
+        let c = cosf(w0)
+        let b0 = 1.0 + alpha * A
+        let b1 = -2.0 * c
+        let b2 = 1.0 - alpha * A
+        let a0 = 1.0 + alpha / A
+        let a1 = -2.0 * c
+        let a2 = 1.0 - alpha / A
+        return (b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0)
+    }
+
+    func reset() {
+        z1_1 = 0; z2_1 = 0
+        z1_2 = 0; z2_2 = 0
+        currentMix = 0
+    }
+
+    func processInPlace(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: Int, cutActive: Bool, duckLevel: Float) {
+        let targetMix: Float = cutActive ? 1.0 : 0.0
+        // ~10ms fast sample-level attack (eliminates clicks AND cuts foreign onset immediately), ~240ms smooth release
+        let coeff: Float = cutActive ? 0.0022 : 0.00009
+        let midResidualTrim = max(min(duckLevel * 1.45, 0.85), 0.12)
+
+        for i in 0..<frames {
+            currentMix += (targetMix - currentMix) * coeff
+            let l = left[i]
+            let r = right[i]
+            let mid = 0.5 * (l + r)
+            let side = 0.5 * (l - r)
+
+            // Direct-Form II Transposed biquad cascade on Mid channel (always warm state for click-free transitions)
+            let y1 = b0_1 * mid + z1_1
+            z1_1 = b1_1 * mid - a1_1 * y1 + z2_1
+            z2_1 = b2_1 * mid - a2_1 * y1
+
+            let y2 = b0_2 * y1 + z1_2
+            z1_2 = b1_2 * y1 - a1_2 * y2 + z2_2
+            z2_2 = b2_2 * y1 - a2_2 * y2
+
+            let cutMid = y2 * midResidualTrim
+            let outMid = mid + (cutMid - mid) * currentMix
+
+            // Side channel (stereo BGM, ambience, soundstage) stays 100% untouched!
+            left[i] = outMid + side
+            right[i] = outMid - side
+        }
+    }
+}
 
 // MARK: - Lock-Free Stereo Audio Ring Buffer (for <15ms Auto-Ducking Passthrough)
 
@@ -268,6 +340,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
     private let passthroughMixer = AVAudioMixerNode()
     private var passthroughSource: AVAudioSourceNode?
     private let ringBuffer = StereoRingBuffer(capacityFrames: 12000)
+    private let vocalCutDSP = MidSideVocalCutDSP(sampleRate: 48000.0)
 
     private struct QueuedDubClip {
         let meta: [String: Any]?
@@ -287,6 +360,9 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
     private var duckLevel: Float = 0.25
     private var dubVolume: Float = 1.0
     private var isDubCurrentlyPlaying = false
+    private var liveSpeechHoldUntil: CFAbsoluteTime = 0.0
+    private var routerSuspendLiveTap = false
+    private var routerAcousticSyncOnly = false
     private var dubQueue: [QueuedDubClip] = []
     private var latestPendingMeta: [String: Any]?
     private let stateLock = NSLock()
@@ -319,6 +395,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         let format48kMono = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
 
         let ring = self.ringBuffer
+        let dsp = self.vocalCutDSP
         let srcNode = AVAudioSourceNode(format: format48kStereo) { [weak self] _, _, frameCount, audioBufferList -> OSStatus in
             let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
             guard abl.count >= 2,
@@ -326,12 +403,25 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
                   let rPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
                 return noErr
             }
-            if self?.isPassthroughEnabled == true {
-                ring.read(leftOut: lPtr, rightOut: rPtr, frames: Int(frameCount))
-            } else {
-                memset(lPtr, 0, Int(frameCount) * MemoryLayout<Float>.size)
-                memset(rPtr, 0, Int(frameCount) * MemoryLayout<Float>.size)
+            let nFrames = Int(frameCount)
+            guard let self = self, self.isPassthroughEnabled else {
+                memset(lPtr, 0, nFrames * MemoryLayout<Float>.size)
+                memset(rPtr, 0, nFrames * MemoryLayout<Float>.size)
+                return noErr
             }
+            ring.read(leftOut: lPtr, rightOut: rPtr, frames: nFrames)
+
+            self.stateLock.lock()
+            let now = CFAbsoluteTimeGetCurrent()
+            let shouldCut = self.autoDucking && (
+                self.isDubCurrentlyPlaying ||
+                !self.dubQueue.isEmpty ||
+                now < self.liveSpeechHoldUntil
+            )
+            let dLvl = self.duckLevel
+            self.stateLock.unlock()
+
+            dsp.processInPlace(left: lPtr, right: rPtr, frames: nFrames, cutActive: shouldCut, duckLevel: dLvl)
             return noErr
         }
         self.passthroughSource = srcNode
@@ -369,21 +459,9 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
     }
 
     private func startDuckingEnvelopeTimer() {
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInteractive))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(25))
-        timer.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            self.stateLock.lock()
-            let speaking = self.isDubCurrentlyPlaying || !self.dubQueue.isEmpty
-            let target: Float = (self.autoDucking && speaking) ? self.duckLevel : 1.0
-            let alpha: Float = speaking ? 0.30 : 0.08 // fast attack (~80ms), smooth release (~320ms)
-            self.currentMovieGain += (target - self.currentMovieGain) * alpha
-            let gain = self.currentMovieGain
-            self.stateLock.unlock()
-            self.passthroughMixer.outputVolume = gain
-        }
-        timer.resume()
-        self.duckTimer = timer
+        // Passthrough stays at unity 1.0 because `MidSideVocalCutDSP` now performs surgical -14dB vocal band
+        // attenuation on Mid while keeping 100% stereo Side music & bass!
+        passthroughMixer.outputVolume = 1.0
     }
 
     func updateAudioMix(dubVolume: Float, autoDucking: Bool, duckLevel: Float) {
@@ -549,6 +627,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         // Ensure our AVAudioEngine is running first so our own AudioObjectID is registered with CoreAudio!
         ensureEngineRunning()
         ringBuffer.reset()
+        vocalCutDSP.reset()
 
         let myObjID = translatePIDToAudioObject(getpid())
         let tapDesc: CATapDescription
@@ -664,6 +743,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         isCapturing = false
         isPassthroughEnabled = false
         ringBuffer.reset()
+        vocalCutDSP.reset()
 
         if aggregateDeviceID != kAudioObjectUnknown {
             if let procID = ioProcID {
@@ -764,10 +844,25 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         if pcmOutChunk.count >= 512 {
             let chunk = pcmOutChunk
             pcmOutChunk.removeAll(keepingCapacity: true)
-            sendQueue.async { [weak self] in
-                guard let self = self, let ws = self.wsTask else { return }
-                let data = chunk.withUnsafeBytes { Data($0) }
-                ws.send(.data(data)) { _ in }
+
+            // v4.0 Immediate 32ms Speech-Onset Detector: trigger Mid-Side Vocal Cut right when actor opens mouth!
+            var sumSq: Float = 0
+            for s in chunk { sumSq += s * s }
+            let rms32 = sqrtf(sumSq / Float(max(chunk.count, 1)))
+
+            stateLock.lock()
+            let liveBlocked = routerSuspendLiveTap && !routerAcousticSyncOnly
+            if !routerSuspendLiveTap && autoDucking && rms32 >= 0.016 {
+                liveSpeechHoldUntil = CFAbsoluteTimeGetCurrent() + 0.38
+            }
+            stateLock.unlock()
+
+            if !liveBlocked {
+                sendQueue.async { [weak self] in
+                    guard let self = self, let ws = self.wsTask else { return }
+                    let data = chunk.withUnsafeBytes { Data($0) }
+                    ws.send(.data(data)) { _ in }
+                }
             }
         }
     }
@@ -842,7 +937,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         cfg.connectionProxyDictionary = [:] // Never proxy loopback 127.0.0.1!
         let session = URLSession(configuration: cfg)
         self.wsSession = session
-        let url = URL(string: "ws://127.0.0.1:18765/ws/audio")!
+        let url = URL(string: "ws://127.0.0.1:18765/ws/audio?v=4")!
         let task = session.webSocketTask(with: url)
         self.wsTask = task
         task.resume()
@@ -860,10 +955,24 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
                 case .string(let text):
                     if let data = text.data(using: .utf8),
                        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       (obj["type"] as? String) == "subtitle" {
-                        self.stateLock.lock()
-                        self.latestPendingMeta = obj
-                        self.stateLock.unlock()
+                       let msgType = obj["type"] as? String {
+                        if msgType == "subtitle" {
+                            self.stateLock.lock()
+                            self.latestPendingMeta = obj
+                            self.stateLock.unlock()
+                        } else if msgType == "vocal_cut" {
+                            if (obj["active"] as? Bool) == true {
+                                self.stateLock.lock()
+                                self.liveSpeechHoldUntil = CFAbsoluteTimeGetCurrent() + 0.55
+                                self.stateLock.unlock()
+                            }
+                        } else if msgType == "router_control" {
+                            let suspend = (obj["suspend_live_tap"] as? Bool) ?? false
+                            let acousticOnly = (obj["acoustic_sync_only"] as? Bool) ?? false
+                            self.applyRouterSuspension(suspendLiveTap: suspend, acousticOnly: acousticOnly)
+                        } else if msgType == "flush_audio" {
+                            self.flushPlaybackQueue()
+                        }
                     }
                 case .data(let wavData):
                     self.enqueueDubWavData(wavData)
@@ -940,15 +1049,54 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         if shouldKick {
             playNextFromQueue()
         } else {
-            // Dynamically accelerate active playback immediately when new clips queue behind it!
+            // Unified v4.0 speed control: Python WSOLA already fits speech duration; avoid double-accelerating!
             stateLock.lock()
             let waiting = dubQueue.count
             stateLock.unlock()
-            if waiting >= 2 {
-                timePitch.rate = 1.16
-            } else if waiting == 1 {
-                timePitch.rate = 1.07
+            timePitch.rate = waiting >= 3 ? 1.06 : 1.0
+        }
+    }
+
+    func flushPlaybackQueue() {
+        dubPlayer.stop()
+        stateLock.lock()
+        isDubCurrentlyPlaying = false
+        dubQueue.removeAll()
+        latestPendingMeta = nil
+        liveSpeechHoldUntil = 0.0
+        stateLock.unlock()
+        timePitch.rate = 1.0
+    }
+
+    private func applyRouterSuspension(suspendLiveTap: Bool, acousticOnly: Bool) {
+        stateLock.lock()
+        self.routerSuspendLiveTap = suspendLiveTap
+        self.routerAcousticSyncOnly = acousticOnly
+        let browserOrCinemaOwnsAudio = suspendLiveTap && !acousticOnly
+        let userDuck = self.autoDucking
+        stateLock.unlock()
+
+        // When Chrome Extension or Built-in Cinema Player takes Priority 1/2, release CoreAudio Tap muting
+        // so WebAudio handles Mid-Side Vocal Cut directly without double-muting the browser!
+        if isCapturing && tapID != kAudioObjectUnknown {
+            let wantTapMute = userDuck && !browserOrCinemaOwnsAudio
+            isPassthroughEnabled = wantTapMute
+            var descRef: Unmanaged<CATapDescription>?
+            var size = UInt32(MemoryLayout<Unmanaged<CATapDescription>?>.size)
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioTapPropertyDescription,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectGetPropertyData(tapID, &addr, 0, nil, &size, &descRef) == noErr,
+               let tapDesc = descRef?.takeRetainedValue() {
+                tapDesc.muteBehavior = wantTapMute ? .mutedWhenTapped : .unmuted
+                var mutableDesc: Unmanaged<CATapDescription>? = Unmanaged.passUnretained(tapDesc)
+                AudioObjectSetPropertyData(tapID, &addr, 0, nil, size, &mutableDesc)
             }
+        }
+        if browserOrCinemaOwnsAudio {
+            flushPlaybackQueue()
         }
     }
 
@@ -965,7 +1113,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         stateLock.unlock()
 
         ensureEngineRunning()
-        timePitch.rate = remainingWaiting >= 2 ? 1.16 : (remainingWaiting == 1 ? 1.07 : 1.0)
+        timePitch.rate = remainingWaiting >= 3 ? 1.06 : 1.0
 
         // Show subtitle HUD at the EXACT millisecond this audio buffer begins playing!
         if let meta = nextClip.meta {
@@ -1067,8 +1215,8 @@ final class BackendManager: @unchecked Sendable {
                let d = data,
                let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                (obj["app"] as? String) == "vibedub" {
-                let ver = (obj["version"] as? String) ?? ""
-                st = (ver == "3.1.0") ? .currentReady : .staleVersion
+                let rel = (obj["release"] as? String) ?? ""
+                st = (rel == "4.0.0") ? .currentReady : .staleVersion
             }
             completion(st)
             session.finishTasksAndInvalidate()
@@ -1148,7 +1296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             backing: .buffered,
             defer: false
         )
-        window.title = "VibeDub v3 — Dịch & Lồng Tiếng Phim Realtime"
+        window.title = "VibeDub v4.0 — Zero-Delay Cinema & Lồng Tiếng Phim Đa Nguồn"
         window.minSize = NSSize(width: 860, height: 620)
         window.center()
         window.delegate = self
@@ -1276,6 +1424,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let visible = (body["visible"] as? Bool) ?? true
             let clickThrough = body["clickThrough"] as? Bool
             hud.setVisible(visible, clickThrough: clickThrough)
+
+        case "pick_cinema_file":
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = true
+            panel.canChooseDirectories = false
+            panel.allowsMultipleSelection = false
+            panel.title = "Chọn file phim (.mp4, .mkv, .webm, .mov)"
+            if let mkvType = UTType(filenameExtension: "mkv") {
+                panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie, mkvType]
+            } else {
+                panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
+            }
+            if panel.runModal() == .OK, let pickedURL = panel.url {
+                sendNativeEvent(["type": "cinema_file_picked", "path": pickedURL.path])
+            }
 
         default:
             break

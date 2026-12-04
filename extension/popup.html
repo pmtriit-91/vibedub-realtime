@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>VibeDub Web Zero-Delay</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="popup-wrap">
+    <header class="head">
+      <div class="brand">
+        <img src="icons/icon-48.png" width="28" height="28" alt="VibeDub" />
+        <div>
+          <h1>VibeDub <span>v4.0</span></h1>
+          <p id="serverStatus">Đang kiểm tra máy chủ AI...</p>
+        </div>
+      </div>
+      <label class="switch" title="Bật/Tắt lồng tiếng Web Zero-Delay">
+        <input type="checkbox" id="chkEnabled" checked />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <div class="router-pill" id="routerBadge">🟢 Web Zero-Delay 0.0s</div>
+
+    <section class="group">
+      <label class="lbl">Ngôn ngữ gốc trên trang web</label>
+      <div class="lang-row" id="langRow">
+        <button type="button" class="pill active" data-lang="auto">Tự động</button>
+        <button type="button" class="pill" data-lang="en">Anh</button>
+        <button type="button" class="pill" data-lang="zh">Trung</button>
+        <button type="button" class="pill" data-lang="ja">Nhật</button>
+        <button type="button" class="pill" data-lang="ru">Nga</button>
+      </div>
+    </section>
+
+    <section class="group toggles">
+      <div class="t-row">
+        <div>
+          <div class="t-title">Lọc cắt giọng gốc (Mid-Side)</div>
+          <div class="t-sub">Giữ nguyên 100% nhạc nền Stereo</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="chkVocalCut" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="t-row">
+        <div>
+          <div class="t-title">Hiện phụ đề song ngữ trên video</div>
+          <div class="t-sub">Khớp chính xác theo từng câu nói</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="chkShowSub" checked />
+          <span class="slider"></span>
+        </label>
+      </div>
+    </section>
+
+    <footer class="foot">
+      <button type="button" class="btn-studio" id="btnOpenStudio">Mở bảng điều khiển VibeDub Studio</button>
+    </footer>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

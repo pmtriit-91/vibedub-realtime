@@ -13,6 +13,9 @@ class UtteranceChunk:
     audio: np.ndarray        # 16kHz float32 mono
     duration_s: float
     is_forced_split: bool = False
+    start_sample: int = 0
+    end_sample: int = 0
+    speech_onset_sample: int = 0
 
 
 def _find_silero_onnx_path() -> str:
@@ -73,14 +76,18 @@ class StreamingVADSegmenter:
         self.pre_roll_frames = pre_roll_frames
 
         self._residual = np.zeros(0, dtype=np.float32)
-        self._pre_roll: deque[tuple[np.ndarray, float, float]] = deque(maxlen=pre_roll_frames)
+        self._pre_roll: deque[tuple[np.ndarray, float, float, int]] = deque(maxlen=pre_roll_frames)
         self._speech_frames: list[np.ndarray] = []
         self._frame_rms: list[float] = []
         self._frame_probs: list[float] = []
+        self._frame_starts: list[int] = []
+        self._speech_onset_sample: int = 0
+        self._samples_cursor: int = 0
         self._in_speech = False
         self._silence_frames = 0
         self._peak_speech_rms = 0.02
         self._last_prob = 0.0
+        self._speech_started_in_last_feed = False
 
     def _reset_onnx_state(self) -> None:
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
@@ -114,6 +121,14 @@ class StreamingVADSegmenter:
     def last_speech_prob(self) -> float:
         return self._last_prob
 
+    @property
+    def in_speech(self) -> bool:
+        return self._in_speech
+
+    @property
+    def speech_started_in_last_feed(self) -> bool:
+        return self._speech_started_in_last_feed
+
     def reset(self) -> None:
         self._reset_onnx_state()
         self._residual = np.zeros(0, dtype=np.float32)
@@ -121,10 +136,14 @@ class StreamingVADSegmenter:
         self._speech_frames.clear()
         self._frame_rms.clear()
         self._frame_probs.clear()
+        self._frame_starts.clear()
+        self._speech_onset_sample = 0
+        self._samples_cursor = 0
         self._in_speech = False
         self._silence_frames = 0
         self._peak_speech_rms = 0.02
         self._last_prob = 0.0
+        self._speech_started_in_last_feed = False
 
     def _find_word_safe_split_index(self, min_frames: int) -> tuple[int, float]:
         n = len(self._speech_frames)
@@ -171,12 +190,15 @@ class StreamingVADSegmenter:
         self._residual = data[n_frames * self.FRAME_SAMPLES :]
 
         utterances: list[UtteranceChunk] = []
+        self._speech_started_in_last_feed = False
         base_silence_limit = max(int(round(self.min_silence_ms / 32.0)), 5)
         max_frames = max(int(round(self.max_utterance_s / 0.032)), 30)
         hard_max_frames = max_frames + 50  # +1.60s grace window avoids mid-word cuts when a clause pause is imminent
         min_frames = max(int(round(self.min_utterance_s / 0.032)), 7)
 
         for i in range(n_frames):
+            frame_start = self._samples_cursor
+            self._samples_cursor += self.FRAME_SAMPLES
             frame = data[i * self.FRAME_SAMPLES : (i + 1) * self.FRAME_SAMPLES]
             rms = float(np.sqrt(np.mean(frame * frame)) + 1e-9)
 
@@ -194,19 +216,23 @@ class StreamingVADSegmenter:
             is_speech = (prob >= self.threshold) if not self._in_speech else (prob >= hold_thresh)
 
             if not self._in_speech:
-                self._pre_roll.append((frame, rms, prob))
+                self._pre_roll.append((frame, rms, prob, frame_start))
                 if is_speech and rms >= 0.004:
                     self._in_speech = True
+                    self._speech_started_in_last_feed = True
                     self._silence_frames = 0
                     self._peak_speech_rms = max(rms, 0.015)
                     self._speech_frames = [t[0] for t in self._pre_roll]
                     self._frame_rms = [t[1] for t in self._pre_roll]
                     self._frame_probs = [t[2] for t in self._pre_roll]
+                    self._frame_starts = [t[3] for t in self._pre_roll]
+                    self._speech_onset_sample = frame_start
                     self._pre_roll.clear()
             else:
                 self._speech_frames.append(frame)
                 self._frame_rms.append(rms)
                 self._frame_probs.append(prob)
+                self._frame_starts.append(frame_start)
 
                 if is_speech:
                     self._silence_frames = 0
@@ -233,16 +259,22 @@ class StreamingVADSegmenter:
                     keep = len(self._speech_frames) - trim
                     if keep >= min_frames:
                         chunk_audio = np.concatenate(self._speech_frames[:keep])
+                        st_samp = self._frame_starts[0] if self._frame_starts else 0
+                        end_samp = (self._frame_starts[keep - 1] + self.FRAME_SAMPLES) if self._frame_starts else len(chunk_audio)
                         utterances.append(
                             UtteranceChunk(
                                 audio=chunk_audio,
                                 duration_s=len(chunk_audio) / float(self.SAMPLE_RATE),
                                 is_forced_split=False,
+                                start_sample=st_samp,
+                                end_sample=end_samp,
+                                speech_onset_sample=max(self._speech_onset_sample, st_samp),
                             )
                         )
                     self._speech_frames.clear()
                     self._frame_rms.clear()
                     self._frame_probs.clear()
+                    self._frame_starts.clear()
                     self._in_speech = False
                     self._silence_frames = 0
                     self._peak_speech_rms = 0.02
@@ -254,18 +286,26 @@ class StreamingVADSegmenter:
                     # otherwise let the grace window catch the upcoming breath up to hard_max_frames!
                     if valley_act <= 0.36 or len(self._speech_frames) >= hard_max_frames:
                         chunk_audio = np.concatenate(self._speech_frames[:split_idx])
+                        st_samp = self._frame_starts[0] if self._frame_starts else 0
+                        end_samp = (self._frame_starts[split_idx - 1] + self.FRAME_SAMPLES) if self._frame_starts else len(chunk_audio)
                         utterances.append(
                             UtteranceChunk(
                                 audio=chunk_audio,
                                 duration_s=len(chunk_audio) / float(self.SAMPLE_RATE),
                                 is_forced_split=True,
+                                start_sample=st_samp,
+                                end_sample=end_samp,
+                                speech_onset_sample=max(self._speech_onset_sample, st_samp),
                             )
                         )
                         # Retain 2 frames (64ms) pre-roll at the quiet valley so initial consonants stay intact
                         rem_start = max(split_idx - 2, 0)
+                        next_onset_idx = min(split_idx, len(self._frame_starts) - 1)
+                        self._speech_onset_sample = self._frame_starts[next_onset_idx] if self._frame_starts else end_samp
                         self._speech_frames = self._speech_frames[rem_start:]
                         self._frame_rms = self._frame_rms[rem_start:]
                         self._frame_probs = self._frame_probs[rem_start:]
+                        self._frame_starts = self._frame_starts[rem_start:]
                         self._silence_frames = 0
                         self._peak_speech_rms = max(
                             float(np.max(self._frame_rms)) if self._frame_rms else 0.02,
@@ -278,18 +318,26 @@ class StreamingVADSegmenter:
         min_frames = max(int(round(self.min_utterance_s / 0.032)), 7)
         if self._in_speech and len(self._speech_frames) >= min_frames:
             chunk_audio = np.concatenate(self._speech_frames)
+            st_samp = self._frame_starts[0] if self._frame_starts else 0
+            end_samp = (self._frame_starts[-1] + self.FRAME_SAMPLES) if self._frame_starts else len(chunk_audio)
+            onset_samp = max(self._speech_onset_sample, st_samp)
             self._speech_frames.clear()
             self._frame_rms.clear()
             self._frame_probs.clear()
+            self._frame_starts.clear()
             self._in_speech = False
             self._silence_frames = 0
             return UtteranceChunk(
                 audio=chunk_audio,
                 duration_s=len(chunk_audio) / float(self.SAMPLE_RATE),
                 is_forced_split=False,
+                start_sample=st_samp,
+                end_sample=end_samp,
+                speech_onset_sample=onset_samp,
             )
         self._speech_frames.clear()
         self._frame_rms.clear()
         self._frame_probs.clear()
+        self._frame_starts.clear()
         self._in_speech = False
         return None

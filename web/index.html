@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VibeDub v3 — Dịch & Lồng Tiếng Phim Realtime</title>
+  <title>VibeDub v4.0 — Kiến Trúc Lồng Tiếng Phim Zero-Delay Đa Nguồn</title>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -15,7 +15,11 @@
           <span class="dot-live" id="dotLive"></span>
         </div>
         <div>
-          <h1>VibeDub <span class="badge-v2">v3</span> <span class="badge-free">100% FREE LOCAL</span></h1>
+          <h1>
+            VibeDub <span class="badge-v2">v4.0</span>
+            <span class="badge-free">ZERO-DELAY · 100% FREE</span>
+            <span class="badge-router" id="routerModeBadge">⚪ Tự động nhận nguồn</span>
+          </h1>
           <p class="subtitle" id="statusMessage">Đang kết nối máy chủ AI...</p>
         </div>
       </div>
@@ -236,56 +240,127 @@
         </details>
       </aside>
 
-      <!-- Right Live Dubbing Monitor -->
+      <!-- Right Live Dubbing Monitor & Built-in Zero-Delay Cinema Player -->
       <section class="monitor">
         <div class="monitor-head">
-          <div class="monitor-title">
-            <h2>Kịch bản lồng tiếng trực tiếp</h2>
-            <span class="pill-stat" id="statLatency">Độ trễ: —</span>
+          <div class="workspace-tabs" role="tablist" aria-label="Chế độ màn hình">
+            <button type="button" role="tab" id="tabBtnMonitor" class="ws-tab" aria-selected="true">
+              🎙 Kịch bản &amp; Nhân vật
+            </button>
+            <button type="button" role="tab" id="tabBtnCinema" class="ws-tab" aria-selected="false">
+              🎬 Rạp Chiếu Zero-Delay (0.0s)
+            </button>
           </div>
           <div class="monitor-actions">
-            <button class="btn-ghost-sm" id="btnResetCast" title="Xóa danh sách nhân vật & vai vế khi đổi sang phim mới">↺ Phim mới</button>
-            <button class="btn-ghost-sm" id="btnClearHistory">Xóa lịch sử</button>
+            <span class="pill-stat" id="statLatency">Độ trễ: —</span>
+            <button type="button" class="btn-ghost-sm" id="btnResetCast" title="Xóa danh sách nhân vật & vai vế khi đổi sang phim mới">↺ Phim mới</button>
+            <button type="button" class="btn-ghost-sm" id="btnClearHistory">Xóa lịch sử</button>
           </div>
         </div>
 
-        <!-- Live Cast & Character Voice Pinning Strip (v2) -->
-        <section class="cast-panel" id="castPanel">
-          <div class="cast-head">
-            <div class="cast-title-wrap">
-              <h3>🎭 Dàn nhân vật & Ghim giọng</h3>
-              <span class="cast-count" id="castCount">0 nhân vật</span>
+        <!-- TAB PANEL 1: Live Monitor & Cast -->
+        <div role="tabpanel" id="panelMonitor" aria-labelledby="tabBtnMonitor" class="tab-panel-host">
+          <div class="tab-panel-inner">
+            <!-- Live Cast & Character Voice Pinning Strip -->
+            <section class="cast-panel" id="castPanel">
+              <div class="cast-head">
+                <div class="cast-title-wrap">
+                  <h3>🎭 Dàn nhân vật &amp; Ghim giọng</h3>
+                  <span class="cast-count" id="castCount">0 nhân vật</span>
+                </div>
+                <span class="cast-tip">Tự nhận diện &amp; cố định giọng từng nhân vật · Đổi tên / giọng / xưng hô trực tiếp</span>
+              </div>
+              <div class="cast-strip" id="castStrip">
+                <div class="cast-empty">Khi phim phát lời thoại, từng nhân vật (NV1, NV2, NV3...) sẽ tự động xuất hiện ở đây với giọng Việt ghim cố định.</div>
+              </div>
+            </section>
+
+            <!-- Current Live Subtitle Preview -->
+            <div class="live-stage" id="liveStage">
+              <div class="stage-meta">
+                <span class="spk-tag" id="stageSpeaker" style="display:none;"></span>
+                <span class="lang-tag" id="stageLang">SẴN SÀNG</span>
+                <span class="emo-tag" id="stageEmotion">Chờ lời thoại...</span>
+                <span class="pronoun-tag" id="stagePronoun" style="display:none;"></span>
+                <span class="voice-tag" id="stageVoice"></span>
+              </div>
+              <div class="stage-vi" id="stageVi">
+                Mở bất kỳ video nào (Web Zero-Delay Extension, Cinema Player, IINA/MPV, hoặc Livestream) rồi bấm <strong>Bắt đầu lồng tiếng</strong>.
+              </div>
+              <div class="stage-orig" id="stageOrig">
+                VibeDub v4.0: Khóa độc quyền 1 nguồn · Đọc trước +15s khớp miệng 0.0s · Bám vai vế Anh/Em xuyên suốt.
+              </div>
             </div>
-            <span class="cast-tip">Tự nhận diện & cố định giọng từng nhân vật · Đổi tên / giọng / xưng hô trực tiếp</span>
-          </div>
-          <div class="cast-strip" id="castStrip">
-            <div class="cast-empty">Khi phim phát lời thoại, từng nhân vật (NV1, NV2, NV3...) sẽ tự động xuất hiện ở đây với giọng Việt ghim cố định.</div>
-          </div>
-        </section>
 
-        <!-- Current Live Subtitle Preview -->
-        <div class="live-stage" id="liveStage">
-          <div class="stage-meta">
-            <span class="spk-tag" id="stageSpeaker" style="display:none;"></span>
-            <span class="lang-tag" id="stageLang">SẴN SÀNG</span>
-            <span class="emo-tag" id="stageEmotion">Chờ lời thoại...</span>
-            <span class="pronoun-tag" id="stagePronoun" style="display:none;"></span>
-            <span class="voice-tag" id="stageVoice"></span>
-          </div>
-          <div class="stage-vi" id="stageVi">
-            Mở bất kỳ video nào (YouTube, Netflix, bilibili, VLC, IINA...) rồi bấm <strong>Bắt đầu lồng tiếng</strong>.
-          </div>
-          <div class="stage-orig" id="stageOrig">
-            VibeDub v2: Tự tách giọng từng nhân vật · Ghi nhớ vai vế xưng hô (Anh/Em, Chị/Em...) · Phản hồi siêu nhanh.
+            <!-- Scrolling Dialogue History -->
+            <div class="transcript-list" id="transcriptList"></div>
           </div>
         </div>
 
-        <!-- Scrolling Dialogue History -->
-        <div class="transcript-list" id="transcriptList"></div>
+        <!-- TAB PANEL 2: Built-in Zero-Delay Cinema Player & App Stream Sync -->
+        <div role="tabpanel" id="panelCinema" aria-labelledby="tabBtnCinema" class="tab-panel-host" hidden>
+          <div class="tab-panel-inner cinema-panel-inner">
+            <div class="cinema-url-bar">
+              <input
+                type="url"
+                id="cinemaUrlInput"
+                class="select-input cinema-url-input"
+                placeholder="Dán link YouTube, Bilibili, VK, .mp4 hoặc link luồng .m3u8..."
+              />
+              <button type="button" class="btn-primary btn-sm" id="btnCinemaOpenUrl">▶ Chiếu 0.0s</button>
+              <button
+                type="button"
+                class="btn-ghost-sm"
+                id="btnCinemaSyncApp"
+                title="Đồng bộ sóng âm ±15ms khi bạn đang xem luồng .m3u8 này trên Phim 4K.app / MuMuPlayer"
+              >
+                🔗 Đồng bộ App rời
+              </button>
+            </div>
+
+            <div id="cinemaStatusMsg" class="cinema-status-msg"></div>
+
+            <!-- Dropzone when no movie loaded -->
+            <div id="cinemaEmptyState" class="cinema-dropzone">
+              <div id="cinemaDropZone" class="cinema-drop-inner">
+                <div class="cinema-drop-title">🎬 Rạp Chiếu Lồng Tiếng Zero-Delay (0.0s)</div>
+                <p class="cinema-drop-sub">
+                  Kéo thả file phim <strong>.mp4, .mkv (5.1/7.1), .webm, .mov</strong> vào đây hoặc dán link video ở trên.<br />
+                  AI Scout giải mã trước <strong>+15 giây (tốc độ 10x)</strong> và tách riêng kênh thoại Center/Mid-Side để khớp miệng tức thì từ câu đầu tiên!
+                </p>
+                <div class="cinema-drop-actions">
+                  <button type="button" class="btn-primary" id="btnCinemaPickFile">Chọn file phim trên máy...</button>
+                  <input type="file" id="cinemaFileInput" accept="video/*,.mkv" hidden />
+                </div>
+              </div>
+            </div>
+
+            <!-- Active Video Stage -->
+            <div id="cinemaPlayerWrap" class="cinema-stage-wrap" hidden>
+              <div class="cinema-stage-bar">
+                <strong id="cinemaTitle" class="cinema-title">Cinema Player</strong>
+                <div class="cinema-stage-pills">
+                  <span id="cinemaModePill" class="pill-stat">🎧 Mid-Side Vocal Cut</span>
+                  <span id="cinemaAheadStat" class="pill-stat ok-stat">Đệm đọc trước: +0.0s</span>
+                  <button type="button" class="btn-ghost-sm" id="btnCinemaClose">✕ Đóng phim</button>
+                </div>
+              </div>
+              <div class="cinema-video-box">
+                <video id="cinemaVideo" controls playsinline width="1280" height="720"></video>
+                <div id="cinemaSubOverlay" class="cinema-sub-overlay" hidden>
+                  <span id="cinemaSubSpeaker" class="spk-tag"></span>
+                  <div id="cinemaSubVi" class="cinema-sub-vi"></div>
+                  <div id="cinemaSubOrig" class="cinema-sub-orig"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
     </main>
   </div>
 
+  <script src="/static/cinema.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

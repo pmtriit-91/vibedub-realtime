@@ -103,12 +103,13 @@ class RealtimeDubPipeline:
         self.translator = FilmTranslator()
         self.tts = ExpressiveVietnameseTTS()
 
-        self._raw_queue: asyncio.Queue[UtteranceChunk] = asyncio.Queue(maxsize=3)
-        self._synth_queue: asyncio.Queue[_Stage1Item] = asyncio.Queue(maxsize=3)
+        self._raw_queue: asyncio.Queue[UtteranceChunk] = asyncio.Queue(maxsize=6)
+        self._synth_queue: asyncio.Queue[_Stage1Item] = asyncio.Queue(maxsize=6)
         self._asr_lock = asyncio.Lock()
         self._asr_task: Optional[asyncio.Task] = None
         self._synth_task: Optional[asyncio.Task] = None
         self._on_result: Optional[Callable[[DubbedUtterance], Awaitable[None]]] = None
+        self._on_stream_chunk: Optional[Callable[[dict, bytes], Awaitable[None]]] = None
         self._on_cast_change: Optional[Callable[[], Awaitable[None]]] = None
         self._seq = 0
         self._running = False
@@ -139,6 +140,9 @@ class RealtimeDubPipeline:
 
     def set_cast_callback(self, cb: Optional[Callable[[], Awaitable[None]]]) -> None:
         self._on_cast_change = cb
+
+    def set_stream_chunk_callback(self, cb: Optional[Callable[[dict, bytes], Awaitable[None]]]) -> None:
+        self._on_stream_chunk = cb
 
     def apply_config(self, patch: dict) -> DubConfig:
         prev_engine = self.config.tts_engine
@@ -181,7 +185,7 @@ class RealtimeDubPipeline:
         )
 
         self._ready = True
-        await _emit("Sẵn sàng lồng tiếng realtime (v2 Bám nhân vật & Ngữ cảnh)!")
+        await _emit("Sẵn sàng lồng tiếng Zero-Delay v4.0 (Bám vai & Khớp miệng 0.0s)!")
         return {
             "asr_warmup_s": round(asr_t, 2),
             "speaker_warmup_s": round(spk_t, 2),
@@ -243,6 +247,62 @@ class RealtimeDubPipeline:
         await self.translator.close()
         await self.tts.close()
 
+    def _enqueue_or_coalesce_raw(self, ch: UtteranceChunk) -> None:
+        """
+        v4.0 Clause-Safe Queue Coalescer:
+        Under heavy Livestream bursts, merge adjacent short utterances instead of dropping dialogue!
+        """
+        if not self._raw_queue.full():
+            try:
+                self._raw_queue.put_nowait(ch)
+                return
+            except asyncio.QueueFull:
+                pass
+
+        drained: list[UtteranceChunk] = []
+        while not self._raw_queue.empty():
+            try:
+                drained.append(self._raw_queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        drained.append(ch)
+
+        # Merge the earliest pair whose combined duration <= 5.6s
+        merged_any = False
+        compact: list[UtteranceChunk] = []
+        i = 0
+        gap = np.zeros(int(16000 * 0.06), dtype=np.float32)
+        while i < len(drained):
+            if (
+                not merged_any
+                and i + 1 < len(drained)
+                and (drained[i].duration_s + drained[i + 1].duration_s) <= 5.6
+            ):
+                comb_audio = np.concatenate([drained[i].audio, gap, drained[i + 1].audio])
+                compact.append(
+                    UtteranceChunk(
+                        audio=comb_audio,
+                        duration_s=len(comb_audio) / 16000.0,
+                        is_forced_split=drained[i + 1].is_forced_split,
+                        start_sample=drained[i].start_sample,
+                        end_sample=drained[i + 1].end_sample,
+                        speech_onset_sample=drained[i].speech_onset_sample,
+                    )
+                )
+                merged_any = True
+                i += 2
+            else:
+                compact.append(drained[i])
+                i += 1
+
+        if len(compact) > self._raw_queue.maxsize:
+            compact = compact[-self._raw_queue.maxsize :]
+        for item in compact:
+            try:
+                self._raw_queue.put_nowait(item)
+            except asyncio.QueueFull:
+                break
+
     def feed_pcm_16k(self, pcm_f32: np.ndarray) -> tuple[float, float]:
         """Feed live 16kHz float32 mono PCM. Returns (rms_level, vad_prob)."""
         if pcm_f32.size == 0:
@@ -253,16 +313,13 @@ class RealtimeDubPipeline:
 
         chunks = self.vad.feed(pcm_f32)
         for ch in chunks:
-            if self._raw_queue.full():
-                try:
-                    self._raw_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-            try:
-                self._raw_queue.put_nowait(ch)
-            except asyncio.QueueFull:
-                pass
+            self._enqueue_or_coalesce_raw(ch)
         return rms, self.vad.last_speech_prob
+
+    def feed_pcm_16k_ex(self, pcm_f32: np.ndarray) -> tuple[float, float, bool, bool]:
+        """Extended feed returning `(rms, vad_prob, in_speech, speech_started_now)` for 32ms vocal cut."""
+        rms, prob = self.feed_pcm_16k(pcm_f32)
+        return rms, prob, self.vad.in_speech, self.vad.speech_started_in_last_feed
 
     def _compute_sync_speed(self, vi_text: str, acoustic: AcousticProfile, backlog: int) -> float:
         base = float(self.config.speech_speed_base)
@@ -437,12 +494,15 @@ class RealtimeDubPipeline:
         if self.config.auto_time_sync:
             slack = 0.88 if total_backlog >= 2 else (0.92 if total_backlog == 1 else 0.96)
             max_dur_budget = max(acoustic_for_tts.duration_s * slack, 0.58)
+        # Auto-switch Turbo -> Nano (`steps=3`) under live backlog >= 2 so Livestream never drifts!
+        eff_tts_engine = "vieneu_nano" if (total_backlog >= 2 and self.config.tts_engine == "vieneu_turbo") else self.config.tts_engine
+        eff_nano_steps = 3 if total_backlog >= 2 else self.config.tts_nano_steps
         tts_res = await self.tts.synthesize(
             vi_text=tr_res.vi_text,
             emotion=tr_res.emotion,
             inline_cue=tr_res.inline_cue,
             acoustic=acoustic_for_tts,
-            engine=self.config.tts_engine,
+            engine=eff_tts_engine,
             voice_mode=self.config.voice_mode,
             emotion_intensity=self.config.emotion_intensity,
             target_speed=target_speed,
@@ -452,7 +512,7 @@ class RealtimeDubPipeline:
             ref_audio_16k=item.audio,
             pinned_voice=pinned_voice,
             pitch_offset_st=pitch_offset_st,
-            nano_steps=self.config.tts_nano_steps,
+            nano_steps=eff_nano_steps,
             max_duration_s=max_dur_budget,
         )
 
@@ -514,6 +574,78 @@ class RealtimeDubPipeline:
             return None
         return await self._run_stage2(stage1)
 
+    def _enqueue_or_coalesce_synth(self, item: _Stage1Item) -> None:
+        """Merge consecutive same-speaker clauses in `_synth_queue` instead of dropping turns."""
+        if not self._synth_queue.full():
+            try:
+                self._synth_queue.put_nowait(item)
+                return
+            except asyncio.QueueFull:
+                pass
+
+        waiting: list[_Stage1Item] = []
+        while not self._synth_queue.empty():
+            try:
+                waiting.append(self._synth_queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        waiting.append(item)
+
+        merged_once = False
+        out: list[_Stage1Item] = []
+        i = 0
+        while i < len(waiting):
+            if i + 1 < len(waiting) and not merged_once:
+                a, b = waiting[i], waiting[i + 1]
+                sid_a = a.speaker_match.profile.speaker_id if a.speaker_match else "spk_1"
+                sid_b = b.speaker_match.profile.speaker_id if b.speaker_match else "spk_1"
+                if sid_a == sid_b and a.asr_res.language == b.asr_res.language and (a.acoustic.duration_s + b.acoustic.duration_s) <= 6.2:
+                    sep = "" if a.asr_res.language in ("ja", "zh") else " "
+                    comb_txt = f"{a.asr_res.text.strip()}{sep}{b.asr_res.text.strip()}"
+                    comb_ac = AcousticProfile(
+                        duration_s=a.acoustic.duration_s + b.acoustic.duration_s,
+                        rms_db=max(a.acoustic.rms_db, b.acoustic.rms_db),
+                        peak_db=max(a.acoustic.peak_db, b.acoustic.peak_db),
+                        dynamic_range_db=max(a.acoustic.dynamic_range_db, b.acoustic.dynamic_range_db),
+                        f0_median_hz=a.acoustic.f0_median_hz or b.acoustic.f0_median_hz,
+                        f0_std_hz=max(a.acoustic.f0_std_hz, b.acoustic.f0_std_hz),
+                        voiced_ratio=0.5 * (a.acoustic.voiced_ratio + b.acoustic.voiced_ratio),
+                        speech_rate_wps=0.5 * (a.acoustic.speech_rate_wps + b.acoustic.speech_rate_wps),
+                        gender=a.acoustic.gender,
+                        acoustic_emotion=b.acoustic.acoustic_emotion if b.acoustic.acoustic_emotion != "neutral" else a.acoustic.acoustic_emotion,
+                        energy_norm=max(a.acoustic.energy_norm, b.acoustic.energy_norm),
+                    )
+                    comb_asr = ASRResult(
+                        text=comb_txt,
+                        language=a.asr_res.language,
+                        confidence=min(a.asr_res.confidence, b.asr_res.confidence),
+                        latency_s=a.asr_res.latency_s + b.asr_res.latency_s,
+                        is_hallucination=False,
+                    )
+                    out.append(
+                        _Stage1Item(
+                            t_start=a.t_start,
+                            audio=np.concatenate([a.audio, b.audio]),
+                            acoustic=comb_ac,
+                            asr_res=comb_asr,
+                            speaker_match=b.speaker_match or a.speaker_match,
+                            backlog=max(a.backlog, b.backlog),
+                        )
+                    )
+                    merged_once = True
+                    i += 2
+                    continue
+            out.append(waiting[i])
+            i += 1
+
+        if len(out) > self._synth_queue.maxsize:
+            out = out[-self._synth_queue.maxsize :]
+        for x in out:
+            try:
+                self._synth_queue.put_nowait(x)
+            except asyncio.QueueFull:
+                break
+
     async def _asr_worker_loop(self) -> None:
         while self._running:
             try:
@@ -527,12 +659,7 @@ class RealtimeDubPipeline:
                         backlog = self._raw_queue.qsize() + max(len(sub_chunks) - 1 - idx, 0)
                         item = await self._run_stage1(sub, backlog=backlog)
                         if item is not None and self._running:
-                            if self._synth_queue.full():
-                                try:
-                                    self._synth_queue.get_nowait()
-                                except asyncio.QueueEmpty:
-                                    pass
-                            await self._synth_queue.put(item)
+                            self._enqueue_or_coalesce_synth(item)
                 finally:
                     self._stage1_busy = False
             except asyncio.CancelledError:
@@ -544,6 +671,51 @@ class RealtimeDubPipeline:
         while self._running:
             try:
                 item = await self._synth_queue.get()
+                # Opportunistically coalesce if an immediate same-speaker short clause is already queued right behind
+                if not self._synth_queue.empty():
+                    nxt = self._synth_queue.get_nowait()
+                    sid_a = item.speaker_match.profile.speaker_id if item.speaker_match else "spk_1"
+                    sid_b = nxt.speaker_match.profile.speaker_id if nxt.speaker_match else "spk_1"
+                    if (
+                        sid_a == sid_b
+                        and item.asr_res.language == nxt.asr_res.language
+                        and (item.acoustic.duration_s + nxt.acoustic.duration_s) <= 4.4
+                    ):
+                        sep = "" if item.asr_res.language in ("ja", "zh") else " "
+                        item = _Stage1Item(
+                            t_start=item.t_start,
+                            audio=np.concatenate([item.audio, nxt.audio]),
+                            acoustic=AcousticProfile(
+                                duration_s=item.acoustic.duration_s + nxt.acoustic.duration_s,
+                                rms_db=max(item.acoustic.rms_db, nxt.acoustic.rms_db),
+                                peak_db=max(item.acoustic.peak_db, nxt.acoustic.peak_db),
+                                dynamic_range_db=max(item.acoustic.dynamic_range_db, nxt.acoustic.dynamic_range_db),
+                                f0_median_hz=item.acoustic.f0_median_hz or nxt.acoustic.f0_median_hz,
+                                f0_std_hz=max(item.acoustic.f0_std_hz, nxt.acoustic.f0_std_hz),
+                                voiced_ratio=0.5 * (item.acoustic.voiced_ratio + nxt.acoustic.voiced_ratio),
+                                speech_rate_wps=0.5 * (item.acoustic.speech_rate_wps + nxt.acoustic.speech_rate_wps),
+                                gender=item.acoustic.gender,
+                                acoustic_emotion=nxt.acoustic.acoustic_emotion if nxt.acoustic.acoustic_emotion != "neutral" else item.acoustic.acoustic_emotion,
+                                energy_norm=max(item.acoustic.energy_norm, nxt.acoustic.energy_norm),
+                            ),
+                            asr_res=ASRResult(
+                                text=f"{item.asr_res.text.strip()}{sep}{nxt.asr_res.text.strip()}",
+                                language=item.asr_res.language,
+                                confidence=min(item.asr_res.confidence, nxt.asr_res.confidence),
+                                latency_s=item.asr_res.latency_s + nxt.asr_res.latency_s,
+                                is_hallucination=False,
+                            ),
+                            speaker_match=nxt.speaker_match or item.speaker_match,
+                            backlog=max(item.backlog, nxt.backlog),
+                        )
+                    else:
+                        # Put `nxt` back at the front cleanly
+                        rest: list[_Stage1Item] = [nxt]
+                        while not self._synth_queue.empty():
+                            rest.append(self._synth_queue.get_nowait())
+                        for r_it in rest:
+                            self._synth_queue.put_nowait(r_it)
+
                 self._stage2_busy = True
                 try:
                     result = await self._run_stage2(item)
