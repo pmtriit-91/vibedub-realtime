@@ -200,6 +200,7 @@ async def test_1_zero_delay_pts_precision_on_real_video_and_8_turn_ja():
         max_jitter_en = max(err for _, _, err in dispatched)
         print(f"  [Part A] Dispatched {len(dispatched)} EN segments | max scheduling error = {max_jitter_en:.2f}ms (<35ms target!)")
         assert max_jitter_en < 35.0, f"EN PTS dispatch error {max_jitter_en:.2f}ms >= 35ms!"
+        await router.release("cinema_test")
 
         # Part B: 8-Turn Japanese Scene with BGM + `好きな子` polysemy + `お兄ちゃん` reciprocal `Anh ↔ Em`
         print("  [Part B] Running 8-Turn Japanese BGM MSE `.mp4` segment through LookaheadEngine...")
@@ -246,10 +247,38 @@ async def test_1_zero_delay_pts_precision_on_real_video_and_8_turn_ja():
             )
         assert genders_out == expected_genders, f"Speaker gender mismatch: got {genders_out} vs {expected_genders}"
 
-        # Now run real-time `1.0x` monotonic PTS playback across first 3 segments to measure true 1x wall-clock error!
+        # Also verify Branch B (No-Sub MSE `.mp4` `process_audio_window`: VAD + MLX Whisper JA + ONNX Speaker ID + Batch Translate)!
+        pipe.reset_cast()
+        await router.acquire_or_heartbeat("mse_ja_nosub", SourceKind.WEB_EXTENSION, label="JA No-Sub MSE", paused=True, takeover=True)
+        segs_ja_nosub = await lookahead.process_audio_window(
+            source_id="mse_ja_nosub",
+            source_kind=SourceKind.WEB_EXTENSION,
+            pts_offset_s=0.0,
+            pcm_16k=decoded_16k,
+            source_lang="auto",
+            dispatch_locally=False,
+        )
+        assert len(segs_ja_nosub) == 8, f"Expected 8 no-sub MSE JA segments, got {len(segs_ja_nosub)}"
+        assert [s.utterance.gender for s in segs_ja_nosub] == expected_genders
+        for s in segs_ja_nosub:
+            assert "Em Yêu Anh" not in s.utterance.vi_text, f"Title-case artifact leaked: {s.utterance.vi_text}"
+        print("  [Part B2] No-Sub MSE `.mp4` (`process_audio_window`) -> 8/8 turns + 100% Nam/Nữ + clean casing!")
+
+        # Re-grant `mse_ja` and run real-time `1.0x` monotonic PTS playback across first 3 segments!
+        await router.acquire_or_heartbeat("mse_ja", SourceKind.WEB_EXTENSION, label="JA Anime MSE", paused=False, takeover=True)
+        # Re-populate `mse_ja` under fresh epoch after takeover
+        segs_ja_live = await lookahead.process_cues_window(
+            source_id="mse_ja",
+            source_kind=SourceKind.WEB_EXTENSION,
+            cues=ja_cues[:3],
+            window_pcm_16k=decoded_16k,
+            window_pts_offset_s=0.0,
+            stitch=False,
+            source_lang="ja",
+            dispatch_locally=True,
+        )
         expected_count = 3
-        await router.on_pause("mse_ja", False, playhead_s=0.0)
-        lookahead.update_clock("mse_ja", max(segs_ja[0].pts_start - 0.08, 0.0), paused=False, playback_rate=1.0)
+        lookahead.update_clock("mse_ja", max(segs_ja_live[0].pts_start - 0.08, 0.0), paused=False, playback_rate=1.0)
         await asyncio.wait_for(all_done.wait(), timeout=12.0)
 
         for seg, actual_pts, err_ms in dispatched[:3]:
@@ -347,7 +376,16 @@ async def test_2_surround_51_center_isolation_stream_tts_and_ram_budget():
 
     # 3. Verify Web Extension `/ws/web-lookahead` & Cinema `/api/cinema/open-path` + HTTP 206 Range in live Server
     port = 18779
-    env = dict(os.environ, VIBEDUB_PORT=str(port), HF_HUB_DISABLE_XET="1", PYTHONUNBUFFERED="1")
+    tmp_cfg = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
+    tmp_cfg.close()
+    os.unlink(tmp_cfg.name)
+    env = dict(
+        os.environ,
+        VIBEDUB_PORT=str(port),
+        VIBEDUB_CONFIG_FILE=tmp_cfg.name,
+        HF_HUB_DISABLE_XET="1",
+        PYTHONUNBUFFERED="1",
+    )
     srv = subprocess.Popen([sys.executable, "-m", "vibedub.server"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         async with httpx.AsyncClient(proxy=None, trust_env=False, timeout=20.0) as client:
@@ -383,27 +421,94 @@ async def test_2_surround_51_center_isolation_stream_tts_and_ram_budget():
                     ack = json.loads(await asyncio.wait_for(ws_ext.recv(), timeout=5.0))
                 assert ack["granted"] is True and "Web Zero-Delay" in ack["badge"]
 
+                # Test Branch A `diarize_only` MSE audio + `cues_window`: Male speaker MUST get Male voice with 0 ASR load!
+                male_en_pcm = _synth_say_16k("Daniel", "Where have you been all day? Stay right behind me!")
+                await ws_ext.send(
+                    json.dumps(
+                        {
+                            "type": "mse_segment",
+                            "source_id": "web_tab_test",
+                            "pts_offset_s": 10.0,
+                            "format": "f32le_16k",
+                            "diarize_only": True,
+                            "data_b64": base64.b64encode(male_en_pcm.tobytes()).decode("ascii"),
+                        }
+                    )
+                )
                 await ws_ext.send(
                     json.dumps(
                         {
                             "type": "cues_window",
                             "source_id": "web_tab_test",
-                            "lang": "ja",
-                            "cues": [{"pts_start": 2.5, "pts_end": 4.8, "text": "お兄ちゃんには好きな子がいるの？"}],
+                            "lang": "en",
+                            "cues": [
+                                {
+                                    "pts_start": 10.05,
+                                    "pts_end": round(10.0 + len(male_en_pcm) / 16000.0, 2),
+                                    "text": "Where have you been all day? Stay right behind me!",
+                                }
+                            ],
                         }
                     )
                 )
                 dub_msg = json.loads(await asyncio.wait_for(ws_ext.recv(), timeout=12.0))
                 while dub_msg.get("type") != "scheduled_dub":
                     dub_msg = json.loads(await asyncio.wait_for(ws_ext.recv(), timeout=12.0))
-                assert dub_msg["pts_start"] == 2.5 and len(base64.b64decode(dub_msg["wav_b64"])) > 8000
-                print(f"  `/ws/web-lookahead` Extension E2E OK -> PTS={dub_msg['pts_start']}s | VI: {dub_msg['vi_text']}")
+                assert dub_msg["pts_start"] == 10.05 and len(base64.b64decode(dub_msg["wav_b64"])) > 8000
+                assert dub_msg["gender"] == "male" and dub_msg["asr_ms"] == 0, (
+                    f"Expected male diarized voice with 0ms ASR on Branch A cues+MSE, got: {dub_msg}"
+                )
+                print(
+                    f"  `/ws/web-lookahead` Branch A (Sub + MSE Diarize, 0 ASR) OK -> "
+                    f"gender={dub_msg['gender']} | voice={dub_msg['voice_used']} | VI: {dub_msg['vi_text']}"
+                )
 
                 # Verify Swift `?v=4` native audio WS receives `router_control` (`suspend_live_tap: True` while Web Extension is active!)
                 async with websockets.connect(f"ws://127.0.0.1:{port}/ws/audio?v=4", proxy=None) as ws_swift:
                     ctrl = json.loads(await asyncio.wait_for(ws_swift.recv(), timeout=5.0))
                     assert ctrl["type"] == "router_control" and ctrl["suspend_live_tap"] is True
                     print(f"  `/ws/audio?v=4` Swift Router Control OK -> suspend_live_tap={ctrl['suspend_live_tap']} ({ctrl['badge']})")
+
+            # Also verify `/api/test-voice` with non-Latin-1 Vietnamese voice (`Hải Đăng` on `vieneu_turbo`) never 500s!
+            await client.post(f"http://127.0.0.1:{port}/api/config", json={"tts_engine": "vieneu_turbo"})
+            r_tv_turbo = await client.post(
+                f"http://127.0.0.1:{port}/api/test-voice",
+                json={"text": "Đừng sợ, có anh ở đây rồi.", "emotion": "tender", "gender": "male"},
+            )
+            assert r_tv_turbo.status_code == 200 and len(r_tv_turbo.content) > 10000, (
+                f"`/api/test-voice` failed on `vieneu_turbo` (`Hải Đăng` Unicode header): status={r_tv_turbo.status_code}"
+            )
+
+            # Once Web Extension disconnects, verify Live Tap (`?v=4`) streams stateful `vieneu_turbo` sub-chunks!
+            async with websockets.connect(f"ws://127.0.0.1:{port}/ws/audio?v=4", proxy=None) as ws_live:
+                await ws_live.send(json.dumps({"type": "start"}))
+                live_pcm = np.concatenate(
+                    [
+                        np.zeros(4800, dtype=np.float32),
+                        _synth_say_16k("Daniel", "Do not worry at all, stay right behind me and we will get out safely!"),
+                        np.zeros(9600, dtype=np.float32),
+                    ]
+                )
+                for off in range(0, len(live_pcm), 512):
+                    await ws_live.send(live_pcm[off : off + 512].tobytes())
+                got_subtitle_hdr = False
+                got_wav_chunks = 0
+                got_vocal_cut = False
+                deadline = time.monotonic() + 18.0
+                while time.monotonic() < deadline and got_wav_chunks < 2:
+                    m_live = await asyncio.wait_for(ws_live.recv(), timeout=12.0)
+                    if isinstance(m_live, bytes):
+                        got_wav_chunks += 1
+                    else:
+                        d_live = json.loads(m_live)
+                        if d_live.get("type") == "vocal_cut" and d_live.get("active"):
+                            got_vocal_cut = True
+                        elif d_live.get("type") == "subtitle":
+                            got_subtitle_hdr = True
+                assert got_vocal_cut and got_subtitle_hdr and got_wav_chunks >= 2, (
+                    f"Expected 32ms vocal_cut + streamed Turbo WAV sub-chunks on `/ws/audio?v=4`, got cut={got_vocal_cut}, sub={got_subtitle_hdr}, chunks={got_wav_chunks}"
+                )
+                print(f"  `/ws/audio?v=4` Live Clause-Streaming OK -> 32ms vocal_cut={got_vocal_cut}, streamed {got_wav_chunks}+ WAV chunks!")
 
         # Check RAM footprint (`ru_maxrss` on macOS is in bytes)
         rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0 * 1024.0)
@@ -416,6 +521,11 @@ async def test_2_surround_51_center_isolation_stream_tts_and_ram_budget():
             srv.wait(timeout=5)
         except subprocess.TimeoutExpired:
             srv.kill()
+        try:
+            if os.path.exists(tmp_cfg.name):
+                os.unlink(tmp_cfg.name)
+        except OSError:
+            pass
 
 
 async def main():

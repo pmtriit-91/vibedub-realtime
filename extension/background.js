@@ -171,7 +171,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message?.type === "popup_set_settings") {
       const next = { ...(await getSettings()), ...(message.patch || {}) };
       await chrome.storage.local.set(next);
-      await updateBadge(next.enabled, true);
+      const { backendOnline = false } = await chrome.storage.session.get("backendOnline");
+      await updateBadge(next.enabled, !!backendOnline);
 
       if (message.patch?.sourceLang) {
         try {

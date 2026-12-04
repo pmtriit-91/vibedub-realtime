@@ -180,16 +180,26 @@ class SourceRouter:
         active = self.active_lease
         return active is not None and active.kind == SourceKind.APP_HLS_SYNC
 
-    def _elect_winner_unlocked(self, now: float) -> Optional[str]:
-        valid = [
-            s
-            for s in self._sources.values()
-            if s.kind == SourceKind.LIVE_TAP or (now - s.last_heartbeat) <= self.heartbeat_timeout_s
-        ]
+    def _is_lease_alive(self, lease: SourceLease, now: float) -> bool:
+        if lease.kind == SourceKind.LIVE_TAP:
+            return True
+        limit = max(self.heartbeat_timeout_s * 12.0, 30.0) if lease.paused else self.heartbeat_timeout_s
+        return (now - lease.last_heartbeat) <= limit
+
+    def _elect_winner_unlocked(self, now: float, preferred_id: Optional[str] = None) -> Optional[str]:
+        valid = [s for s in self._sources.values() if self._is_lease_alive(s, now)]
         if not valid:
             return None
-        # Prefer highest priority (smallest IntEnum); tie-break: non-paused first, then freshest heartbeat
-        valid.sort(key=lambda s: (int(s.kind), 1 if s.paused else 0, -s.last_heartbeat))
+        sticky_id = preferred_id if preferred_id is not None else self._active_id
+        # Strict priority first; then non-paused; then sticky active owner (prevents multi-tab ping-pong); then freshest heartbeat
+        valid.sort(
+            key=lambda s: (
+                int(s.kind),
+                1 if s.paused else 0,
+                0 if (sticky_id and s.source_id == sticky_id) else 1,
+                -s.last_heartbeat,
+            )
+        )
         return valid[0].source_id
 
     def _build_native_control_payload(self) -> dict:
@@ -245,6 +255,7 @@ class SourceRouter:
         playhead_s: Optional[float] = None,
         playback_rate: Optional[float] = None,
         paused: Optional[bool] = None,
+        takeover: bool = False,
     ) -> RouterDecision:
         now = time.monotonic()
         flushed: list[tuple[str, str, float, int]] = []
@@ -285,7 +296,8 @@ class SourceRouter:
                     lease.paused = bool(paused)
                 lease.last_heartbeat = now
 
-            winner_id = self._elect_winner_unlocked(now)
+            pref_id = source_id if takeover else self._active_id
+            winner_id = self._elect_winner_unlocked(now, preferred_id=pref_id)
             preempted: list[str] = []
             changed_active = winner_id != prev_active
             if changed_active:
@@ -385,7 +397,7 @@ class SourceRouter:
         async with self._lock:
             prev_active = self._active_id
             for sid, lease in list(self._sources.items()):
-                if lease.kind != SourceKind.LIVE_TAP and (now - lease.last_heartbeat) > self.heartbeat_timeout_s:
+                if not self._is_lease_alive(lease, now):
                     self._sources.pop(sid, None)
                     expired.append(sid)
                     flushed.append((sid, "heartbeat_timeout", lease.playhead_s, lease.play_epoch + 1))

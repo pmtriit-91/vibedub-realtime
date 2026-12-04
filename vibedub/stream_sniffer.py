@@ -170,6 +170,11 @@ class AppStreamSniffer:
                 paused=st.paused,
             )
             self.lookahead.update_clock(self.SOURCE_ID, st.playhead_s, paused=st.paused, playback_rate=1.0)
+        else:
+            await self.router.acquire_or_heartbeat(
+                source_id=self.SOURCE_ID,
+                kind=SourceKind.APP_HLS_SYNC,
+            )
         return st
 
     async def _prefetch_loop(self, url: str, label: str) -> None:
@@ -231,7 +236,13 @@ class AppStreamSniffer:
                             dispatch_locally=True,
                         )
 
-                await asyncio.sleep(0.5 if fetched_any else 1.2)
+                await self.router.acquire_or_heartbeat(
+                    source_id=self.SOURCE_ID,
+                    kind=SourceKind.APP_HLS_SYNC,
+                    label=label,
+                    media_ref=url,
+                )
+                await asyncio.sleep(0.5 if fetched_any else 1.0)
             except asyncio.CancelledError:
                 break
             except Exception as exc:

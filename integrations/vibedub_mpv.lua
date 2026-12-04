@@ -18,7 +18,8 @@ end
 
 local function apply_mid_side_vocal_cut(on)
     if on and not vocal_cut_applied then
-        mp.commandv("af", "add", "@vibedub:lavfi=[stereotools=mlev=0.25:slev=1.0]")
+        mp.commandv("af", "remove", "@vibedub")
+        mp.commandv("af", "add", "@vibedub:lavfi=[stereotools=mlev=0.28:slev=1.0]")
         vocal_cut_applied = true
     elseif (not on) and vocal_cut_applied then
         mp.commandv("af", "remove", "@vibedub")
@@ -81,6 +82,13 @@ mp.observe_property("time-pos", "number", function(_, val)
     local now = mp.get_time()
     if (now - last_push) >= 0.45 then
         last_push = now
+        post_sync("tick")
+    end
+end)
+
+-- Giữ nhịp heartbeat nhẹ mỗi 1.2s ngay cả khi đang Pause để không mất bộ đệm đọc trước +12s
+mp.add_periodic_timer(1.2, function()
+    if enabled and mp.get_property_bool("pause", false) then
         post_sync("tick")
     end
 end)

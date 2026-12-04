@@ -11,11 +11,28 @@
   let videoHooked = false;
 
   let currentSession = null;
+  let streamStartOffset = 0.0;
+  let userDraggingSeek = false;
   const scheduledSegments = new Map();
   const playedIds = new Set();
-  const activeNodes = new Set();
+  const scheduledEntries = new Map(); // id -> { node, startTimer, started, aborted }
 
   const isNative = () => !!(window.webkit?.messageHandlers?.vibedub);
+
+  function getTruePlayhead(video) {
+    return streamStartOffset + (video ? video.currentTime || 0 : 0);
+  }
+
+  function formatClock(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+    }
+    return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+  }
 
   function ensureCinemaWebAudio(video) {
     if (!audioCtx) {
@@ -97,14 +114,20 @@
     midGain.gain.setTargetAtTime(active ? 0.40 : 1.0, now, 0.020);
   }
 
-  function flushDubNodes() {
-    for (const n of activeNodes) {
+  function flushDubNodes(hardFlush = false) {
+    for (const entry of scheduledEntries.values()) {
+      entry.aborted = true;
+      if (entry.startTimer) clearTimeout(entry.startTimer);
       try {
-        n.stop(0);
-        n.disconnect();
+        entry.node.stop(0);
+        entry.node.disconnect();
       } catch (_) {}
     }
-    activeNodes.clear();
+    scheduledEntries.clear();
+    if (hardFlush) {
+      scheduledSegments.clear();
+      playedIds.clear();
+    }
     setMidSideCut(false);
     const subOverlay = $("cinemaSubOverlay");
     if (subOverlay) subOverlay.hidden = true;
@@ -136,28 +159,41 @@
     const video = $("cinemaVideo");
     const badge = $("cinemaAheadStat");
     if (!video || !badge) return;
-    const cur = video.currentTime || 0;
+    const cur = getTruePlayhead(video);
     let maxEnd = cur;
     for (const s of scheduledSegments.values()) {
       if (s.pts_end > maxEnd) maxEnd = s.pts_end;
     }
     const ahead = Math.max(0, maxEnd - cur);
     badge.textContent = `Đệm đọc trước: +${ahead.toFixed(1)}s`;
+
+    const seekWrap = $("cinemaSeekBarWrap");
+    const dur = Number(currentSession?.duration_s || video.duration || 0);
+    if (seekWrap && Number.isFinite(dur) && dur > 0) {
+      seekWrap.hidden = false;
+      const seekRange = $("cinemaSeekRange");
+      if (seekRange && !userDraggingSeek) {
+        seekRange.max = String(dur);
+        seekRange.value = String(Math.min(cur, dur));
+      }
+      if ($("cinemaTimeCur")) $("cinemaTimeCur").textContent = formatClock(cur);
+      if ($("cinemaTimeDur")) $("cinemaTimeDur").textContent = formatClock(dur);
+    }
   }
 
   function pumpCinemaSchedule() {
     const video = $("cinemaVideo");
+    updateBufferBadge();
     if (!video || video.paused || !audioCtx || !currentSession) return;
     if (audioCtx.state === "suspended") {
       audioCtx.resume().catch(() => {});
     }
 
-    const curT = video.currentTime;
+    const curT = getTruePlayhead(video);
     const rate = video.playbackRate || 1.0;
-    updateBufferBadge();
 
     for (const [id, seg] of scheduledSegments.entries()) {
-      if (playedIds.has(id)) continue;
+      if (playedIds.has(id) || scheduledEntries.has(id)) continue;
       const dt = seg.pts_start - curT;
       if (dt < -0.55) {
         playedIds.add(id);
@@ -165,7 +201,6 @@
         continue;
       }
       if (dt <= 2.4) {
-        playedIds.add(id);
         const wallDelay = Math.max(dt / rate, 0);
         const startAt = audioCtx.currentTime + wallDelay;
 
@@ -173,11 +208,15 @@
         src.buffer = seg.audioBuf;
         src.playbackRate.value = rate;
         src.connect(dubGain);
-        activeNodes.add(src);
+
+        const entry = { node: src, startTimer: null, started: false, aborted: false };
+        scheduledEntries.set(id, entry);
         src.start(startAt);
 
-        setTimeout(() => {
-          if (!video || video.paused || !currentSession) return;
+        entry.startTimer = setTimeout(() => {
+          if (entry.aborted || !video || video.paused || !currentSession) return;
+          entry.started = true;
+          playedIds.add(id);
           setMidSideCut(true);
           const ov = $("cinemaSubOverlay");
           if (ov) {
@@ -190,9 +229,12 @@
         }, Math.round(wallDelay * 1000));
 
         src.onended = () => {
-          activeNodes.delete(src);
+          scheduledEntries.delete(id);
+          if (entry.aborted) return;
+          playedIds.add(id);
           scheduledSegments.delete(id);
-          if (activeNodes.size === 0) {
+          const anyPlaying = [...scheduledEntries.values()].some((e) => e.started && !e.aborted);
+          if (!anyPlaying) {
             setMidSideCut(false);
             const ov = $("cinemaSubOverlay");
             if (ov) ov.hidden = true;
@@ -202,15 +244,16 @@
     }
   }
 
-  async function syncServerClock(seeked = false) {
+  async function syncServerClock(seeked = false, explicitPts = null) {
     const video = $("cinemaVideo");
     if (!video || !currentSession) return;
+    const pts = explicitPts !== null ? explicitPts : getTruePlayhead(video);
     try {
       const resp = await fetch("/api/cinema/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          playhead_s: video.currentTime || 0,
+          playhead_s: pts,
           paused: video.paused,
           playback_rate: video.playbackRate || 1.0,
           seeked,
@@ -225,15 +268,16 @@
 
   function applyLoadedMedia(media) {
     currentSession = media;
-    scheduledSegments.clear();
-    playedIds.clear();
-    flushDubNodes();
+    streamStartOffset = 0.0;
+    flushDubNodes(true);
 
     const emptyBox = $("cinemaEmptyState");
     const stageWrap = $("cinemaPlayerWrap");
+    const seekWrap = $("cinemaSeekBarWrap");
     const video = $("cinemaVideo");
     if (emptyBox) emptyBox.hidden = true;
     if (stageWrap) stageWrap.hidden = false;
+    if (seekWrap) seekWrap.hidden = !(media.duration_s > 0);
 
     $("cinemaTitle").textContent = media.title || "Cinema Zero-Delay";
     $("cinemaModePill").textContent = media.has_surround_center
@@ -359,13 +403,36 @@
       video.removeAttribute("src");
       video.load();
       currentSession = null;
-      scheduledSegments.clear();
-      playedIds.clear();
-      flushDubNodes();
+      streamStartOffset = 0.0;
+      flushDubNodes(true);
       $("cinemaPlayerWrap").hidden = true;
+      if ($("cinemaSeekBarWrap")) $("cinemaSeekBarWrap").hidden = true;
       $("cinemaEmptyState").hidden = false;
       $("cinemaStatusMsg").textContent = "";
       await fetch("/api/cinema/stop", { method: "POST" });
+    });
+
+    const seekRange = $("cinemaSeekRange");
+    seekRange?.addEventListener("input", () => {
+      userDraggingSeek = true;
+      if ($("cinemaTimeCur")) $("cinemaTimeCur").textContent = formatClock(Number(seekRange.value));
+    });
+    seekRange?.addEventListener("change", () => {
+      userDraggingSeek = false;
+      if (!currentSession) return;
+      const targetS = Math.max(0, Number(seekRange.value) || 0);
+      if (currentSession.needs_fmp4_remux || !currentSession.is_local_file) {
+        // Seek remuxed `.mkv` / `5.1` surround stream via `&start=` pipe offset!
+        streamStartOffset = targetS;
+        flushDubNodes(true);
+        syncServerClock(true, targetS);
+        video.src = `${currentSession.stream_url}&start=${targetS.toFixed(2)}`;
+        video.load();
+        video.play().catch(() => {});
+      } else {
+        streamStartOffset = 0.0;
+        video.currentTime = targetS;
+      }
     });
 
     video.addEventListener("play", () => {
@@ -374,19 +441,18 @@
       pumpCinemaSchedule();
     });
     video.addEventListener("pause", () => {
-      flushDubNodes();
+      // Preserve pre-buffered scheduledSegments across pause!
+      flushDubNodes(false);
       syncServerClock(false);
     });
     video.addEventListener("seeking", () => {
-      scheduledSegments.clear();
-      playedIds.clear();
-      flushDubNodes();
+      flushDubNodes(true);
       syncServerClock(true);
     });
     video.addEventListener("timeupdate", () => pumpCinemaSchedule());
 
     setInterval(() => {
-      if (currentSession && !video.paused) {
+      if (currentSession) {
         syncServerClock(false);
       }
     }, 1200);
@@ -396,10 +462,10 @@
   window.__vibedubCinema = {
     onScheduledDub: ingestScheduledDub,
     onFlush: (msg) => {
-      if (msg.source_id === "cinema_player") {
-        scheduledSegments.clear();
-        playedIds.clear();
-        flushDubNodes();
+      if (msg.source_id === "cinema_player" && msg.reason !== "pause") {
+        flushDubNodes(true);
+      } else if (msg.source_id === "cinema_player" && msg.reason === "pause") {
+        flushDubNodes(false);
       }
     },
     openLocalPath,

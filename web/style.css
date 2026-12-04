@@ -1004,8 +1004,40 @@ input[type="range"] {
 
 .cinema-stage-wrap[hidden],
 .cinema-dropzone[hidden],
-.cinema-sub-overlay[hidden] {
+.cinema-sub-overlay[hidden],
+.cinema-seek-bar[hidden] {
   display: none !important;
+}
+
+.summary-heading {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.cinema-seek-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.cinema-seek-bar input[type="range"] {
+  flex: 1;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.cinema-time {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 42px;
+  text-align: center;
 }
 
 .cinema-stage-bar {

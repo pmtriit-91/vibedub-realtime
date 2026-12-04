@@ -345,6 +345,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
     private struct QueuedDubClip {
         let meta: [String: Any]?
         let buffer: AVAudioPCMBuffer
+        let isStreamSubchunk: Bool
     }
 
     private var tapID: AudioObjectID = kAudioObjectUnknown
@@ -365,6 +366,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
     private var routerAcousticSyncOnly = false
     private var dubQueue: [QueuedDubClip] = []
     private var latestPendingMeta: [String: Any]?
+    private var latestPendingIsStreamSubchunk = false
     private let stateLock = NSLock()
     private var duckTimer: DispatchSourceTimer?
     private var currentMovieGain: Float = 1.0
@@ -959,6 +961,12 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
                         if msgType == "subtitle" {
                             self.stateLock.lock()
                             self.latestPendingMeta = obj
+                            self.latestPendingIsStreamSubchunk = false
+                            self.stateLock.unlock()
+                        } else if msgType == "stream_subchunk" {
+                            self.stateLock.lock()
+                            self.latestPendingMeta = nil
+                            self.latestPendingIsStreamSubchunk = true
                             self.stateLock.unlock()
                         } else if msgType == "vocal_cut" {
                             if (obj["active"] as? Bool) == true {
@@ -1034,12 +1042,21 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
 
         stateLock.lock()
         let meta = latestPendingMeta
+        let isSubchunk = latestPendingIsStreamSubchunk
         latestPendingMeta = nil
-        // Hard anti-pileup cap: never allow >3 unplayed clips waiting behind the active clip!
-        if dubQueue.count >= 3 {
-            dubQueue.removeFirst()
+        latestPendingIsStreamSubchunk = false
+        // Hard anti-pileup cap: count complete utterances (never drop mid-sentence `.infer_stream()` sub-chunks!)
+        if !isSubchunk {
+            let fullUtterancesWaiting = dubQueue.reduce(0) { $0 + ($1.isStreamSubchunk ? 0 : 1) }
+            if fullUtterancesWaiting >= 3 {
+                dubQueue.removeFirst()
+                while let first = dubQueue.first, first.isStreamSubchunk {
+                    dubQueue.removeFirst()
+                }
+            }
         }
-        dubQueue.append(QueuedDubClip(meta: meta, buffer: pcmBuf))
+        dubQueue.append(QueuedDubClip(meta: meta, buffer: pcmBuf, isStreamSubchunk: isSubchunk))
+        let waitingUtterances = dubQueue.reduce(0) { $0 + ($1.isStreamSubchunk ? 0 : 1) }
         let shouldKick = !isDubCurrentlyPlaying
         if shouldKick {
             isDubCurrentlyPlaying = true
@@ -1050,10 +1067,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
             playNextFromQueue()
         } else {
             // Unified v4.0 speed control: Python WSOLA already fits speech duration; avoid double-accelerating!
-            stateLock.lock()
-            let waiting = dubQueue.count
-            stateLock.unlock()
-            timePitch.rate = waiting >= 3 ? 1.06 : 1.0
+            timePitch.rate = waitingUtterances >= 3 ? 1.06 : 1.0
         }
     }
 
@@ -1063,6 +1077,7 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         isDubCurrentlyPlaying = false
         dubQueue.removeAll()
         latestPendingMeta = nil
+        latestPendingIsStreamSubchunk = false
         liveSpeechHoldUntil = 0.0
         stateLock.unlock()
         timePitch.rate = 1.0
@@ -1109,11 +1124,11 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
             return
         }
         let nextClip = dubQueue.removeFirst()
-        let remainingWaiting = dubQueue.count
+        let remainingUtterances = dubQueue.reduce(0) { $0 + ($1.isStreamSubchunk ? 0 : 1) }
         stateLock.unlock()
 
         ensureEngineRunning()
-        timePitch.rate = remainingWaiting >= 3 ? 1.06 : 1.0
+        timePitch.rate = remainingUtterances >= 3 ? 1.06 : 1.0
 
         // Show subtitle HUD at the EXACT millisecond this audio buffer begins playing!
         if let meta = nextClip.meta {

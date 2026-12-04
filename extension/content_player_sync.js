@@ -12,6 +12,9 @@
   let activeVideo = null;
   let currentMediaUrl = "";
   let hasSubTrack = false;
+  let cachedSubCues = [];
+  let sentCueCursor = -1;
+  let lastSubUrl = "";
   let syncHoldTimer = null;
   let holdingForFirstCue = false;
 
@@ -25,10 +28,10 @@
   let useElementDuckFallback = false;
   let baseVideoVolume = 1.0;
 
-  // Scheduled dubbed segments & active sources
+  // Scheduled dubbed segments & active sources (pause-safe: tracks timers & abort flags!)
   const readySegments = new Map(); // seg_id -> seg
   const playedSegIds = new Set();
-  const activeBufferNodes = new Set();
+  const scheduledEntries = new Map(); // seg_id -> { node, startTimer, started, aborted }
 
   // Shadow-DOM non-intrusive Cinema Overlay (never leaks CSS to host page)
   let overlayHost = null;
@@ -168,7 +171,7 @@
         media_url: currentMediaUrl || location.href,
         playhead_s: activeVideo ? Number(activeVideo.currentTime.toFixed(3)) : 0,
         playback_rate: activeVideo ? activeVideo.playbackRate || 1.0 : 1.0,
-        paused: activeVideo ? activeVideo.paused : true,
+        paused: activeVideo ? (activeVideo.paused && !holdingForFirstCue) : false,
       });
     } catch (_) {}
   }
@@ -291,15 +294,99 @@
     }
   }
 
-  function stopAllDubPlayback() {
-    for (const node of activeBufferNodes) {
+  function stopAllDubPlayback(hardFlush = false) {
+    for (const entry of scheduledEntries.values()) {
+      entry.aborted = true;
+      if (entry.startTimer) clearTimeout(entry.startTimer);
       try {
-        node.stop(0);
-        node.disconnect();
+        entry.node.stop(0);
+        entry.node.disconnect();
       } catch (_) {}
     }
-    activeBufferNodes.clear();
+    scheduledEntries.clear();
+    if (hardFlush) {
+      readySegments.clear();
+      playedSegIds.clear();
+    }
     setVocalCutActive(false);
+    if (subBoxEl) subBoxEl.classList.remove("visible");
+  }
+
+  function parseTsClient(h, m, s, ms) {
+    return (h ? Number(h) : 0) * 3600 + Number(m) * 60 + Number(s) + Number(ms) / 1000;
+  }
+
+  function parseVttOrSrtClient(rawText) {
+    const out = [];
+    const blocks = String(rawText || "").trim().split(/\r?\n\r?\n+/);
+    const tsRe = /(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})/;
+    for (const blk of blocks) {
+      const lines = blk.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (!lines.length || /^(WEBVTT|NOTE|STYLE)/i.test(lines[0])) continue;
+      let tsIdx = -1;
+      let m = null;
+      for (let i = 0; i < Math.min(lines.length, 3); i++) {
+        m = tsRe.exec(lines[i]);
+        if (m) {
+          tsIdx = i;
+          break;
+        }
+      }
+      if (!m) continue;
+      const ps = parseTsClient(m[1], m[2], m[3], m[4]);
+      const pe = parseTsClient(m[5], m[6], m[7], m[8]);
+      const txt = lines
+        .slice(tsIdx + 1)
+        .map((l) => l.replace(/<[^>]+>|\{\\[^}]+\}/g, "").trim())
+        .filter(Boolean)
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (txt && pe > ps + 0.05) {
+        out.push({ pts_start: Number(ps.toFixed(3)), pts_end: Number(pe.toFixed(3)), text: txt });
+      }
+    }
+    return out;
+  }
+
+  function parseJson3Client(rawJson) {
+    try {
+      const data = typeof rawJson === "string" ? JSON.parse(rawJson) : rawJson;
+      const events = data?.events || [];
+      const out = [];
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        if (!Array.isArray(ev.segs)) continue;
+        const txt = ev.segs.map((s) => s.utf8 || "").join("").replace(/\s+/g, " ").trim();
+        if (!txt || txt === "[Music]" || txt === "[Applause]" || txt === "♪") continue;
+        const ps = Number(ev.tStartMs || 0) / 1000;
+        let pe = ps + Number(ev.dDurationMs || 2000) / 1000;
+        if (i + 1 < events.length && events[i + 1].tStartMs != null) {
+          const nxt = Number(events[i + 1].tStartMs) / 1000;
+          if (nxt > ps + 0.12) pe = Math.min(pe, nxt);
+        }
+        out.push({ pts_start: Number(ps.toFixed(3)), pts_end: Number(Math.max(pe, ps + 0.25).toFixed(3)), text: txt });
+      }
+      return out;
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function pumpSubtitleWindow(forceFromPlayhead = false) {
+    if (!settings.enabled || !hasSubTrack || cachedSubCues.length === 0) return;
+    const curT = activeVideo ? activeVideo.currentTime || 0 : 0;
+    if (forceFromPlayhead || sentCueCursor < curT - 0.5 || sentCueCursor > curT + 30.0) {
+      sentCueCursor = Math.max(curT - 0.4, 0);
+    }
+    if (sentCueCursor >= curT + 12.0) return;
+    const winStart = Math.max(sentCueCursor, curT - 0.4);
+    const winEnd = curT + 22.0;
+    const winCues = cachedSubCues.filter((c) => c.pts_end > winStart && c.pts_start <= winEnd).slice(0, 18);
+    sentCueCursor = winEnd;
+    if (winCues.length > 0) {
+      sendToBackend({ type: "cues_window", cues: winCues, stitch: true });
+    }
   }
 
   function base64ToArrayBuffer(b64) {
@@ -316,9 +403,7 @@
     }
 
     if (payload.type === "flush_audio") {
-      readySegments.clear();
-      playedSegIds.clear();
-      stopAllDubPlayback();
+      stopAllDubPlayback(true);
       return;
     }
 
@@ -355,7 +440,7 @@
     const rate = activeVideo.playbackRate || 1.0;
 
     for (const [segId, seg] of readySegments.entries()) {
-      if (playedSegIds.has(segId)) continue;
+      if (playedSegIds.has(segId) || scheduledEntries.has(segId)) continue;
       const deltaVideoS = seg.pts_start - vTime;
       if (deltaVideoS < -0.55) {
         // Stale cue behind playhead
@@ -365,7 +450,6 @@
       }
       // Schedule into WebAudio hardware clock when within 2.5s of playhead for sample-accurate 0.0ms start!
       if (deltaVideoS <= 2.5) {
-        playedSegIds.add(segId);
         const delayWallS = Math.max(deltaVideoS / rate, 0);
         const startAt = audioCtx.currentTime + delayWallS;
 
@@ -374,11 +458,14 @@
         srcNode.playbackRate.value = rate;
         srcNode.connect(dubMasterGain);
 
-        activeBufferNodes.add(srcNode);
+        const entry = { node: srcNode, startTimer: null, started: false, aborted: false };
+        scheduledEntries.set(segId, entry);
         srcNode.start(startAt);
 
-        setTimeout(() => {
-          if (!activeVideo || activeVideo.paused || !settings.enabled) return;
+        entry.startTimer = setTimeout(() => {
+          if (entry.aborted || !activeVideo || activeVideo.paused || !settings.enabled) return;
+          entry.started = true;
+          playedSegIds.add(segId);
           setVocalCutActive(true);
           if (settings.showWebSub) {
             ensureOverlay();
@@ -390,9 +477,12 @@
         }, Math.round(delayWallS * 1000));
 
         srcNode.onended = () => {
-          activeBufferNodes.delete(srcNode);
+          scheduledEntries.delete(segId);
+          if (entry.aborted) return;
+          playedSegIds.add(segId);
           readySegments.delete(segId);
-          if (activeBufferNodes.size === 0) {
+          const anyPlaying = [...scheduledEntries.values()].some((e) => e.started && !e.aborted);
+          if (!anyPlaying) {
             setVocalCutActive(false);
             if (subBoxEl) subBoxEl.classList.remove("visible");
           }
@@ -422,10 +512,19 @@
       }
       if (cues.length > 0) {
         hasSubTrack = true;
-        sendToBackend({ type: "cues_window", cues, stitch: true });
+        cachedSubCues = cues;
+        sentCueCursor = -1;
+        pumpSubtitleWindow(true);
         break;
       }
     }
+  }
+
+  function isAudibleContentVideo(video) {
+    if (!video) return false;
+    if (video.muted || video.volume === 0) return false;
+    if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < 2.5) return false;
+    return true;
   }
 
   function bindVideoElement(video) {
@@ -433,16 +532,30 @@
     video.__vibedubBound = true;
 
     const activateThisVideo = () => {
+      const nextUrl = video.currentSrc || location.href;
+      if (currentMediaUrl && nextUrl !== currentMediaUrl) {
+        hasSubTrack = false;
+        cachedSubCues = [];
+        sentCueCursor = -1;
+        stopAllDubPlayback(true);
+      }
       activeVideo = video;
-      currentMediaUrl = video.currentSrc || location.href;
+      currentMediaUrl = nextUrl;
       setupWebAudioForVideo(video);
       harvestDomTextTracks(video);
     };
 
     video.addEventListener("play", () => {
+      if (!isAudibleContentVideo(video)) return;
       activateThisVideo();
       if (!settings.enabled) return;
-      sendToBackend({ type: "hello", has_subtitles: hasSubTrack, paused: false });
+      sendToBackend({
+        type: "hello",
+        has_subtitles: hasSubTrack,
+        paused: false,
+        takeover: !document.hidden,
+      });
+      pumpSubtitleWindow(false);
 
       // Smart 1.2–1.45s initial sync hold ONLY when zero lookahead segments are buffered near playhead
       const hasUpcoming = [...readySegments.values()].some(
@@ -464,28 +577,43 @@
       }
     });
 
+    video.addEventListener("volumechange", () => {
+      if (activeVideo === video && (video.muted || video.volume === 0)) {
+        stopAllDubPlayback(false);
+        sendToBackend({ type: "pause", paused: true });
+      } else if (!video.paused && isAudibleContentVideo(video) && settings.enabled) {
+        activateThisVideo();
+        sendToBackend({ type: "hello", has_subtitles: hasSubTrack, paused: false, takeover: !document.hidden });
+        pumpSubtitleWindow(false);
+      }
+    });
+
     video.addEventListener("pause", () => {
       if (holdingForFirstCue) return; // Ignore our own brief initial sync gate pause
-      stopAllDubPlayback();
-      sendToBackend({ type: "pause", paused: true });
+      stopAllDubPlayback(false); // Preserve pre-buffered readySegments across pause!
+      if (activeVideo === video) {
+        sendToBackend({ type: "pause", paused: true });
+      }
     });
 
     video.addEventListener("seeking", () => {
-      readySegments.clear();
-      playedSegIds.clear();
-      stopAllDubPlayback();
+      if (activeVideo !== video) return;
+      stopAllDubPlayback(true);
       sendToBackend({ type: "seek", playhead_s: Number(video.currentTime.toFixed(3)) });
+      pumpSubtitleWindow(true);
     });
 
     video.addEventListener("timeupdate", () => {
-      if (activeVideo === video && !video.paused) {
+      if (activeVideo === video && !video.paused && isAudibleContentVideo(video)) {
+        pumpSubtitleWindow(false);
         scheduleDueSegments();
       }
     });
 
-    if (!video.paused) {
+    if (!video.paused && isAudibleContentVideo(video)) {
       activateThisVideo();
-      sendToBackend({ type: "hello", has_subtitles: hasSubTrack, paused: false });
+      sendToBackend({ type: "hello", has_subtitles: hasSubTrack, paused: false, takeover: !document.hidden });
+      pumpSubtitleWindow(false);
     }
   }
 
@@ -496,28 +624,42 @@
 
     const { eventType, detail } = evt.data;
     if (eventType === "subtitle_payload") {
-      hasSubTrack = true;
+      let parsed = [];
       if (detail.format === "vtt") {
-        sendToBackend({ type: "cues_window", raw_vtt: detail.raw, stitch: true });
+        parsed = parseVttOrSrtClient(detail.raw);
       } else if (detail.format === "json3") {
-        sendToBackend({ type: "cues_window", raw_json3: detail.raw, stitch: true });
-      } else if (detail.format === "cues") {
-        sendToBackend({ type: "cues_window", cues: detail.cues, stitch: true });
+        parsed = parseJson3Client(detail.raw);
+      } else if (detail.format === "cues" && Array.isArray(detail.cues)) {
+        parsed = detail.cues;
+      }
+      if (parsed.length > 0) {
+        hasSubTrack = true;
+        if (detail.url && detail.url !== lastSubUrl) {
+          lastSubUrl = detail.url;
+          cachedSubCues = parsed;
+          sentCueCursor = -1;
+        } else if (parsed.length >= cachedSubCues.length) {
+          cachedSubCues = parsed;
+        }
+        pumpSubtitleWindow(false);
       }
       return;
     }
 
     if (eventType === "mse_audio_segment" && detail?.data_b64) {
-      // Only send future lookahead segments (or current segment on seek) within +28s of playhead
+      if (activeVideo && !isAudibleContentVideo(activeVideo)) return;
+      // Send future lookahead segments within +28s of playhead:
+      // - If `hasSubTrack == true` (Branch A): `diarize_only: true` feeds 192-d ONNX Speaker Tracker (0 Whisper GPU load!)
+      // - If `hasSubTrack == false` (Branch B): runs full VAD + MLX Whisper + Batch Translation!
       const curT = activeVideo ? activeVideo.currentTime : 0;
       if (detail.pts_end < curT - 0.5 || detail.pts_start > curT + 28.0) return;
-      if (hasSubTrack) return; // Subtitle branch already active -> save Whisper GPU cycles!
 
       sendToBackend({
         type: "mse_segment",
         pts_offset_s: detail.pts_start,
         mime: detail.mime,
         data_b64: detail.data_b64,
+        diarize_only: hasSubTrack,
       });
     }
   });
@@ -540,10 +682,21 @@
     scanVideos();
   }
 
-  // Heartbeat every 1.2s while a video is actively playing in this tab
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && activeVideo && !activeVideo.paused && isAudibleContentVideo(activeVideo) && settings.enabled) {
+      sendToBackend({ type: "hello", has_subtitles: hasSubTrack, paused: false, takeover: true });
+    }
+  });
+
+  // Heartbeat every 1.2s while a video session exists in this tab (paused-aware & sticky, zero ping-pong!)
   setInterval(() => {
-    if (activeVideo && !activeVideo.paused && settings.enabled) {
-      sendToBackend({ type: "heartbeat", has_subtitles: hasSubTrack, paused: false });
+    if (activeVideo && activeVideo.isConnected && settings.enabled && isAudibleContentVideo(activeVideo)) {
+      sendToBackend({
+        type: "heartbeat",
+        has_subtitles: hasSubTrack,
+        paused: activeVideo.paused && !holdingForFirstCue,
+        takeover: false,
+      });
     }
   }, 1200);
 

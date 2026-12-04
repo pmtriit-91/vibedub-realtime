@@ -945,11 +945,21 @@ def _naturalize_vietnamese_dialogue(
     if not t:
         return ""
 
-    # Normalize Google Translate all-words Title-Case artifacts on short lines ("Anh Yêu Em." -> "Anh yêu em.")
-    words_alpha = [re.sub(r"[^\w]", "", w) for w in t.split()]
-    words_alpha = [w for w in words_alpha if w and w[0].isalpha()]
-    if 2 <= len(words_alpha) <= 6 and all(w[0].isupper() for w in words_alpha) and not re.search(r"[A-Z]{2,}", source_text):
-        t = t[0].upper() + t[1:].lower()
+    # Normalize Google Translate all-words Title-Case artifacts per sentence ("Em Yêu Anh!" -> "Em yêu anh!")
+    if not re.search(r"[A-Z]{2,}", source_text):
+        sent_parts = re.split(r"([\.\!\?…]+(?:\s+|$))", t)
+        norm_parts: list[str] = []
+        for idx_p, part in enumerate(sent_parts):
+            if idx_p % 2 == 0 and part.strip():
+                s_str = part.strip()
+                w_alpha = [re.sub(r"[^\w]", "", w) for w in s_str.split()]
+                w_alpha = [w for w in w_alpha if w and w[0].isalpha()]
+                if 2 <= len(w_alpha) <= 6 and all(w[0].isupper() for w in w_alpha):
+                    s_str = s_str[0].upper() + s_str[1:].lower()
+                norm_parts.append(s_str)
+            else:
+                norm_parts.append(part)
+        t = "".join(norm_parts)
 
     if source_lang == "ja" and pair is not None:
         t = _apply_japanese_film_fixes(source_text, t, pair)

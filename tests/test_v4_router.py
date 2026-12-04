@@ -283,10 +283,59 @@ seg11.m4s
     print("  PASSED!")
 
 
+async def test_4_multi_tab_sticky_and_paused_lease_survival():
+    print("\n=== v4 Router Test 4: Multi-Tab Sticky Lease (Zero Ping-Pong), Explicit Takeover & Paused Survival ===")
+    cfg = DubConfig()
+    pipe = RealtimeDubPipeline(cfg)
+    router = SourceRouter(heartbeat_timeout_s=0.20)
+    lookahead = LookaheadEngine(pipe, router)
+    flushes: list[tuple[str, str, int]] = []
+
+    async def _on_flush(sid: str, reason: str, pts: float, ep: int) -> None:
+        flushes.append((sid, reason, ep))
+
+    router.on_flush_source(_on_flush)
+    router.start_watchdog(interval_s=0.04)
+    try:
+        # 1. Two Chrome tabs both heartbeating at WEB_EXTENSION priority -> ZERO ping-pong preemption!
+        await router.acquire_or_heartbeat("web_tab_A", SourceKind.WEB_EXTENSION, paused=False, takeover=True)
+        assert router.active_lease is not None and router.active_lease.source_id == "web_tab_A"
+        for _ in range(4):
+            await asyncio.sleep(0.03)
+            await router.acquire_or_heartbeat("web_tab_B", SourceKind.WEB_EXTENSION, paused=False, takeover=False)
+            await asyncio.sleep(0.03)
+            await router.acquire_or_heartbeat("web_tab_A", SourceKind.WEB_EXTENSION, paused=False, takeover=False)
+        assert router.active_lease is not None and router.active_lease.source_id == "web_tab_A"
+        assert flushes == [], f"Unexpected multi-tab ping-pong flushes: {flushes}"
+
+        # 2. User explicitly focuses/plays Tab B (`takeover=True`) -> clean single handoff, then sticky!
+        d_take = await router.acquire_or_heartbeat("web_tab_B", SourceKind.WEB_EXTENSION, paused=False, takeover=True)
+        assert d_take.granted is True and router.active_lease.source_id == "web_tab_B"
+        flushes.clear()
+        await router.acquire_or_heartbeat("web_tab_A", SourceKind.WEB_EXTENSION, paused=False, takeover=False)
+        assert router.active_lease.source_id == "web_tab_B" and flushes == []
+
+        # 3. Pause Cinema Player for >2x `heartbeat_timeout_s` -> lease & pre-buffered segments MUST survive!
+        d_cin = await router.acquire_or_heartbeat("cinema_player", SourceKind.CINEMA_OR_MPV, paused=False, takeover=True)
+        async with lookahead._lock:
+            lookahead._scheduled.append(
+                _dummy_seg("cin_future_1", "cinema_player", SourceKind.CINEMA_OR_MPV, d_cin.play_epoch, 25.0)
+            )
+        await router.on_pause("cinema_player", True, playhead_s=20.0)
+        await asyncio.sleep(0.35)  # > 0.20s heartbeat_timeout_s!
+        assert router.active_lease is not None and router.active_lease.source_id == "cinema_player"
+        assert lookahead.pending_count("cinema_player") == 1, "Paused Cinema session lost buffered lookahead segments!"
+        print("  PASSED! Zero multi-tab ping-pong + clean takeover + paused lookahead buffer preserved!")
+    finally:
+        await router.stop_watchdog()
+        await pipe.close()
+
+
 async def main():
     await test_1_exclusive_priority_zero_double_dub_and_fast_fallback()
     await test_2_seek_and_pause_queue_invalidation_zero_stale_playback()
     test_3_acoustic_clock_lock_15ms_and_80ms_pause_seek_plus_parsers()
+    await test_4_multi_tab_sticky_and_paused_lease_survival()
     print("\n============================================================")
     print("ALL VIBEDUB v4 SOURCE ROUTER & ACOUSTIC SYNC TESTS PASSED!")
     print("============================================================")

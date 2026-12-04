@@ -42,6 +42,7 @@ class DubbedUtterance:
     speaker_color: str = "#38bdf8"
     speaker_similarity: float = 1.0
     pronoun_pair: str = ""
+    streamed_to_native: bool = False
 
     def to_meta_dict(self) -> dict:
         return {
@@ -109,7 +110,7 @@ class RealtimeDubPipeline:
         self._asr_task: Optional[asyncio.Task] = None
         self._synth_task: Optional[asyncio.Task] = None
         self._on_result: Optional[Callable[[DubbedUtterance], Awaitable[None]]] = None
-        self._on_stream_chunk: Optional[Callable[[dict, bytes], Awaitable[None]]] = None
+        self._on_stream_chunk: Optional[Callable[[dict, bytes, bool], Awaitable[bool]]] = None
         self._on_cast_change: Optional[Callable[[], Awaitable[None]]] = None
         self._seq = 0
         self._running = False
@@ -141,7 +142,7 @@ class RealtimeDubPipeline:
     def set_cast_callback(self, cb: Optional[Callable[[], Awaitable[None]]]) -> None:
         self._on_cast_change = cb
 
-    def set_stream_chunk_callback(self, cb: Optional[Callable[[dict, bytes], Awaitable[None]]]) -> None:
+    def set_stream_chunk_callback(self, cb: Optional[Callable[[dict, bytes, bool], Awaitable[bool]]]) -> None:
         self._on_stream_chunk = cb
 
     def apply_config(self, patch: dict) -> DubConfig:
@@ -497,6 +498,116 @@ class RealtimeDubPipeline:
         # Auto-switch Turbo -> Nano (`steps=3`) under live backlog >= 2 so Livestream never drifts!
         eff_tts_engine = "vieneu_nano" if (total_backlog >= 2 and self.config.tts_engine == "vieneu_turbo") else self.config.tts_engine
         eff_nano_steps = 3 if total_backlog >= 2 else self.config.tts_nano_steps
+
+        # v4.0 Live Clause-Streaming path: when running Live Tap with VieNeu v3 Turbo (or custom streaming backend),
+        # emit stateful 48kHz audio chunks immediately (~115ms TTFA) while assembling the full utterance record!
+        use_live_stream = (
+            self._running
+            and self._on_stream_chunk is not None
+            and self.config.voice_mode != "clone_actor"
+            and (eff_tts_engine == "vieneu_turbo" or eff_tts_engine in self.tts._custom_stream_backends)
+        )
+        if use_live_stream:
+            import io
+            import soundfile as sf
+
+            self._seq += 1
+            cur_seq = self._seq
+            pcm_parts: list[np.ndarray] = []
+            first_ttfa_ms = 0
+            total_ttfa_ms = 0
+            stream_sr = 48000
+            voice_used = ""
+            engine_used = eff_tts_engine
+            any_sent_native = False
+            t_tts0 = time.time()
+
+            async for s_ch in self.tts.synthesize_stream(
+                vi_text=tr_res.vi_text,
+                emotion=tr_res.emotion,
+                inline_cue=tr_res.inline_cue,
+                acoustic=acoustic_for_tts,
+                engine=eff_tts_engine,
+                voice_mode=self.config.voice_mode,
+                emotion_intensity=self.config.emotion_intensity,
+                target_speed=target_speed,
+                volume_scale=self.config.dub_volume,
+                pinned_voice=pinned_voice,
+                pitch_offset_st=pitch_offset_st,
+                nano_steps=eff_nano_steps,
+                backlog=total_backlog,
+            ):
+                if not self._running:
+                    return None
+                stream_sr = s_ch.sample_rate
+                voice_used = s_ch.voice_used
+                engine_used = s_ch.engine_used
+                arr_c, _ = sf.read(io.BytesIO(s_ch.wav_bytes), dtype="float32")
+                pcm_parts.append(np.asarray(arr_c, dtype=np.float32))
+                if s_ch.is_first:
+                    first_ttfa_ms = int(s_ch.ttfa_s * 1000)
+                    total_ttfa_ms = int((time.time() - item.t_start) * 1000)
+                stream_meta = {
+                    "type": "subtitle" if s_ch.is_first else "stream_subchunk",
+                    "seq": cur_seq,
+                    "source_lang": asr_res.language,
+                    "source_text": asr_res.text,
+                    "vi_text": tr_res.vi_text,
+                    "emotion": tr_res.emotion,
+                    "emotion_vi": EMOTION_LABELS_VI.get(tr_res.emotion, "Tự nhiên"),
+                    "gender": speaker_gender,
+                    "voice_used": voice_used,
+                    "tts_engine": engine_used,
+                    "translator_engine": tr_res.engine_used,
+                    "audio_duration_s": max(len(tr_res.vi_text.split()) / 3.2, s_ch.duration_s),
+                    "asr_ms": int(asr_res.latency_s * 1000),
+                    "translate_ms": int(tr_res.latency_s * 1000),
+                    "tts_ms": first_ttfa_ms,
+                    "total_ms": total_ttfa_ms,
+                    "timestamp": time.time(),
+                    "speaker_id": speaker_id,
+                    "speaker_name": speaker_name,
+                    "speaker_color": speaker_color,
+                    "speaker_similarity": speaker_sim,
+                    "pronoun_pair": tr_res.pronoun_pair,
+                }
+                sent_ok = await self._on_stream_chunk(stream_meta, s_ch.wav_bytes, s_ch.is_first)
+                if sent_ok:
+                    any_sent_native = True
+
+            if pcm_parts:
+                full_pcm = np.concatenate(pcm_parts) if len(pcm_parts) > 1 else pcm_parts[0]
+                full_buf = io.BytesIO()
+                sf.write(full_buf, full_pcm, stream_sr, format="WAV", subtype="PCM_16")
+                full_wav = full_buf.getvalue()
+                full_dur = round(len(full_pcm) / float(stream_sr), 2)
+                return DubbedUtterance(
+                    seq=cur_seq,
+                    source_lang=asr_res.language,
+                    source_text=asr_res.text,
+                    vi_text=tr_res.vi_text,
+                    emotion=tr_res.emotion,
+                    emotion_vi=EMOTION_LABELS_VI.get(tr_res.emotion, "Tự nhiên"),
+                    gender=speaker_gender,
+                    voice_used=voice_used,
+                    tts_engine=engine_used,
+                    translator_engine=tr_res.engine_used,
+                    wav_bytes=full_wav,
+                    sample_rate=stream_sr,
+                    audio_duration_s=full_dur,
+                    asr_ms=int(asr_res.latency_s * 1000),
+                    translate_ms=int(tr_res.latency_s * 1000),
+                    tts_ms=first_ttfa_ms or int((time.time() - t_tts0) * 1000),
+                    total_ms=total_ttfa_ms or int((time.time() - item.t_start) * 1000),
+                    timestamp=time.time(),
+                    speaker_id=speaker_id,
+                    speaker_name=speaker_name,
+                    speaker_color=speaker_color,
+                    speaker_similarity=speaker_sim,
+                    pronoun_pair=tr_res.pronoun_pair,
+                    streamed_to_native=any_sent_native,
+                )
+
         tts_res = await self.tts.synthesize(
             vi_text=tr_res.vi_text,
             emotion=tr_res.emotion,

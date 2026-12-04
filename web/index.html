@@ -178,8 +178,8 @@
         <!-- 4. Advanced Engines (Collapsible) -->
         <details class="panel advanced-panel">
           <summary class="panel-head clickable">
-            <h2>⚙ Tùy chọn nâng cao (AI / VAD / Ollama)</h2>
-            <span class="chevron">▾</span>
+            <span class="summary-heading">⚙ Tùy chọn nâng cao (AI / VAD / Ollama)</span>
+            <span class="chevron" aria-hidden="true">▾</span>
           </summary>
 
           <div class="advanced-body">
@@ -302,10 +302,11 @@
           <div class="tab-panel-inner cinema-panel-inner">
             <div class="cinema-url-bar">
               <input
-                type="url"
+                type="text"
                 id="cinemaUrlInput"
+                aria-label="Đường dẫn file phim hoặc URL video"
                 class="select-input cinema-url-input"
-                placeholder="Dán link YouTube, Bilibili, VK, .mp4 hoặc link luồng .m3u8..."
+                placeholder="Dán link YouTube, Bilibili, VK, .mp4, .m3u8 hoặc đường dẫn file .mkv..."
               />
               <button type="button" class="btn-primary btn-sm" id="btnCinemaOpenUrl">▶ Chiếu 0.0s</button>
               <button
@@ -352,6 +353,19 @@
                   <div id="cinemaSubVi" class="cinema-sub-vi"></div>
                   <div id="cinemaSubOrig" class="cinema-sub-orig"></div>
                 </div>
+              </div>
+              <div id="cinemaSeekBarWrap" class="cinema-seek-bar" hidden>
+                <span id="cinemaTimeCur" class="cinema-time">00:00</span>
+                <input
+                  type="range"
+                  id="cinemaSeekRange"
+                  aria-label="Thanh tua thời gian phim"
+                  min="0"
+                  max="100"
+                  step="0.5"
+                  value="0"
+                />
+                <span id="cinemaTimeDur" class="cinema-time">00:00</span>
               </div>
             </div>
           </div>

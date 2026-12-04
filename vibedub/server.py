@@ -42,7 +42,7 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = ROOT_DIR / "web"
-CONFIG_FILE = ROOT_DIR / ".vibedub_config.json"
+CONFIG_FILE = Path(os.environ.get("VIBEDUB_CONFIG_FILE") or (ROOT_DIR / ".vibedub_config.json"))
 
 
 class ServerState:
@@ -69,12 +69,13 @@ class ServerState:
         self.history: list[dict] = []
         self.warmup_task: Optional[asyncio.Task] = None
 
-        # Wire SourceRouter & LookaheadEngine callbacks
+        # Wire SourceRouter, LookaheadEngine & Live Stream Chunk callbacks
         self.router.on_state_change(self._on_router_state_change)
         self.router.on_native_control(self._on_router_native_control)
         self.router.on_flush_source(self._on_router_flush)
         self.lookahead.on_segment_ready(self._on_lookahead_segment_ready)
         self.lookahead.on_segment_play(self._on_lookahead_segment_play)
+        self.pipeline.set_stream_chunk_callback(self.on_dubbed_stream_chunk)
 
     def save_config(self) -> None:
         try:
@@ -176,6 +177,18 @@ class ServerState:
     async def broadcast_cast(self) -> None:
         await self.broadcast_ui(self.cast_payload())
 
+    async def on_dubbed_stream_chunk(self, meta: dict, wav_bytes: bytes, is_first: bool) -> bool:
+        if not self.router.is_live_tap_allowed():
+            return False
+        if self.audio_client is not None and self.audio_client_v4:
+            try:
+                await self.audio_client.send_text(json.dumps(meta, ensure_ascii=False))
+                await self.audio_client.send_bytes(wav_bytes)
+                return True
+            except Exception:
+                return False
+        return False
+
     async def on_dubbed_utterance(self, utt: DubbedUtterance, source_id: str = "live_tap") -> None:
         # Gate Live Tap emissions if a higher-priority Zero-Delay source took exclusive control mid-synthesis!
         if source_id == "live_tap" and not self.router.is_live_tap_allowed():
@@ -186,8 +199,8 @@ class ServerState:
         if len(self.history) > 80:
             self.history = self.history[-80:]
 
-        # 1. Send metadata + raw WAV bytes to native Swift audio player (lowest latency!)
-        if self.audio_client is not None:
+        # 1. Send metadata + raw WAV bytes to native Swift audio player (skip if already streamed chunk-by-chunk!)
+        if self.audio_client is not None and not utt.streamed_to_native:
             try:
                 await self.audio_client.send_text(json.dumps(meta, ensure_ascii=False))
                 await self.audio_client.send_bytes(utt.wav_bytes)
@@ -641,11 +654,22 @@ async def test_voice(body: dict):
         pinned_voice=pinned_voice,
         nano_steps=state.config.tts_nano_steps,
     )
+    try:
+        res.voice_used.encode("latin-1")
+        safe_voice_hdr = res.voice_used
+    except UnicodeEncodeError:
+        import unicodedata
+
+        safe_voice_hdr = (
+            unicodedata.normalize("NFKD", res.voice_used.replace("Đ", "D").replace("đ", "d"))
+            .encode("ascii", "ignore")
+            .decode("ascii")
+        )
     return Response(
         content=res.wav_bytes,
         media_type="audio/wav",
         headers={
-            "X-Voice-Used": res.voice_used,
+            "X-Voice-Used": safe_voice_hdr,
             "X-Latency-Ms": str(int(res.latency_s * 1000)),
         },
     )
@@ -766,16 +790,18 @@ async def ws_web_lookahead(ws: WebSocket):
                     pcm_16k = await asyncio.to_thread(decode_media_bytes_to_16k, raw_bytes)
 
                 if len(pcm_16k) >= 1600:
-                    asyncio.create_task(
-                        state.lookahead.process_audio_window(
-                            source_id=sid,
-                            source_kind=SourceKind.WEB_EXTENSION,
-                            pts_offset_s=pts_off,
-                            pcm_16k=pcm_16k,
-                            source_lang=hdr.get("source_lang"),
-                            dispatch_locally=False,
+                    state.lookahead.store_speaker_audio(sid, pts_off, pcm_16k)
+                    if not bool(hdr.get("diarize_only", False)):
+                        asyncio.create_task(
+                            state.lookahead.process_audio_window(
+                                source_id=sid,
+                                source_kind=SourceKind.WEB_EXTENSION,
+                                pts_offset_s=pts_off,
+                                pcm_16k=pcm_16k,
+                                source_lang=hdr.get("source_lang"),
+                                dispatch_locally=False,
+                            )
                         )
-                    )
                 continue
 
             if msg.get("text") is None:
@@ -798,6 +824,7 @@ async def ws_web_lookahead(ws: WebSocket):
                     playhead_s=data.get("playhead_s"),
                     playback_rate=data.get("playback_rate"),
                     paused=data.get("paused"),
+                    takeover=bool(data.get("takeover", mtype == "hello")),
                 )
                 if data.get("playhead_s") is not None:
                     state.lookahead.update_clock(
@@ -846,6 +873,13 @@ async def ws_web_lookahead(ws: WebSocket):
                     playback_rate=data.get("playback_rate"),
                     paused=data.get("paused"),
                 )
+                if data.get("playhead_s") is not None:
+                    state.lookahead.update_clock(
+                        sid,
+                        float(data["playhead_s"]),
+                        paused=bool(data.get("paused", False)),
+                        playback_rate=float(data.get("playback_rate") or 1.0),
+                    )
                 if not dec.granted or not state.pipeline.is_ready:
                     continue
                 pts_off = float(data.get("pts_offset_s") or 0.0)
@@ -858,16 +892,18 @@ async def ws_web_lookahead(ws: WebSocket):
                 else:
                     pcm_16k = await asyncio.to_thread(decode_media_bytes_to_16k, raw_bytes)
                 if len(pcm_16k) >= 1600:
-                    asyncio.create_task(
-                        state.lookahead.process_audio_window(
-                            source_id=sid,
-                            source_kind=SourceKind.WEB_EXTENSION,
-                            pts_offset_s=pts_off,
-                            pcm_16k=pcm_16k,
-                            source_lang=data.get("source_lang"),
-                            dispatch_locally=False,
+                    state.lookahead.store_speaker_audio(sid, pts_off, pcm_16k)
+                    if not bool(data.get("diarize_only", False)):
+                        asyncio.create_task(
+                            state.lookahead.process_audio_window(
+                                source_id=sid,
+                                source_kind=SourceKind.WEB_EXTENSION,
+                                pts_offset_s=pts_off,
+                                pcm_16k=pcm_16k,
+                                source_lang=data.get("source_lang"),
+                                dispatch_locally=False,
+                            )
                         )
-                    )
 
             elif mtype == "cues_window":
                 dec = await state.router.acquire_or_heartbeat(
@@ -881,6 +917,13 @@ async def ws_web_lookahead(ws: WebSocket):
                     playback_rate=data.get("playback_rate"),
                     paused=data.get("paused"),
                 )
+                if data.get("playhead_s") is not None:
+                    state.lookahead.update_clock(
+                        sid,
+                        float(data["playhead_s"]),
+                        paused=bool(data.get("paused", False)),
+                        playback_rate=float(data.get("playback_rate") or 1.0),
+                    )
                 if not dec.granted or not state.pipeline.is_ready:
                     continue
 

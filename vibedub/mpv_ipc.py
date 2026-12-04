@@ -7,8 +7,8 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from .cinema_scout import decode_scout_audio_slice, _probe_media
-from .lookahead_engine import LookaheadEngine
+from .cinema_scout import _extract_embedded_subtitles, _probe_media, decode_scout_audio_slice
+from .lookahead_engine import LookaheadEngine, SubCue
 from .source_router import SourceKind, SourceRouter
 
 
@@ -34,6 +34,7 @@ class MPVIPCBridge:
         self.media_path: str = ""
         self.duration_s: float = 0.0
         self.has_center_51: bool = False
+        self.cues: list[SubCue] = []
         self.playhead_s: float = 0.0
         self.paused: bool = True
         self.speed: float = 1.0
@@ -108,6 +109,16 @@ class MPVIPCBridge:
                 st.get("codec_type") == "audio" and int(st.get("channels") or 2) >= 6
                 for st in (probe.get("streams") or [])
             )
+            self.cues = []
+            for st in (probe.get("streams") or []):
+                if st.get("codec_type") == "subtitle":
+                    cname = (st.get("codec_name") or "").lower()
+                    if cname in ("subrip", "srt", "ass", "ssa", "webvtt", "mov_text"):
+                        slang = ((st.get("tags") or {}).get("language") or "").lower()
+                        if not slang.startswith("vi"):
+                            lang_hint = "ja" if slang.startswith(("ja", "jpn")) else ("zh" if slang.startswith(("zh", "chi")) else ("ru" if slang.startswith("ru") else ("en" if slang.startswith("en") else "auto")))
+                            self.cues = await asyncio.to_thread(_extract_embedded_subtitles, path, int(st.get("index", 0)), lang_hint)
+                            break
             self._scout_cursor_s = max(float(time_pos or 0.0), 0.0)
 
         if speed is not None and speed > 0:
@@ -134,9 +145,11 @@ class MPVIPCBridge:
             kind=SourceKind.CINEMA_OR_MPV,
             label=f"IINA/MPV: {Path(self.media_path).name[:32]}",
             media_ref=self.media_path,
+            has_subtitles=len(self.cues) > 0,
             playhead_s=self.playhead_s,
             playback_rate=self.speed,
             paused=self.paused,
+            takeover=path_changed or (event == "file-loaded"),
         )
         self.lookahead.update_clock(
             self.SOURCE_ID,
@@ -162,12 +175,13 @@ class MPVIPCBridge:
             for idx, prop in enumerate(("path", "time-pos", "pause", "speed"), start=1):
                 await self.send_mpv_command(["observe_property", idx, prop])
 
-            # Apply MPV Mid-Side vocal attenuation filter automatically so BGM stays crisp!
+            # Ensure single clean @vibedub Mid-Side vocal cut filter (remove prior label if Lua already attached)
+            await self.send_mpv_command(["af", "remove", "@vibedub"])
             await self.send_mpv_command(
                 [
                     "af",
                     "add",
-                    "@vibedub:lavfi=[stereotools=mlev=0.26:slev=1.0]",
+                    "@vibedub:lavfi=[stereotools=mlev=0.28:slev=1.0]",
                 ]
             )
 
@@ -226,7 +240,21 @@ class MPVIPCBridge:
                 if cur_path != self.media_path or abs(self._scout_cursor_s - win_start) > 0.5:
                     continue
                 self._scout_cursor_s = win_start + win_dur
-                if len(pcm_16k) >= 1600:
+                if self.cues:
+                    win_cues = [
+                        c for c in self.cues if c.pts_end > win_start and c.pts_start < (win_start + win_dur + 0.30)
+                    ]
+                    if win_cues:
+                        await self.lookahead.process_cues_window(
+                            source_id=self.SOURCE_ID,
+                            source_kind=SourceKind.CINEMA_OR_MPV,
+                            cues=win_cues,
+                            window_pcm_16k=pcm_16k,
+                            window_pts_offset_s=win_start,
+                            stitch=False,
+                            dispatch_locally=True,
+                        )
+                elif len(pcm_16k) >= 1600:
                     await self.lookahead.process_audio_window(
                         source_id=self.SOURCE_ID,
                         source_kind=SourceKind.CINEMA_OR_MPV,

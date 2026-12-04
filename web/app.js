@@ -31,6 +31,7 @@
   let wsUI = null;
   let browserAudioQueue = [];
   let browserPlaying = false;
+  let currentBrowserAudio = null;
   let castRenderPending = false;
 
   const isNativeApp = () => !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.vibedub);
@@ -539,14 +540,40 @@
     }
   }
 
+  function flushBrowserAudio() {
+    browserAudioQueue.length = 0;
+    if (currentBrowserAudio) {
+      try {
+        currentBrowserAudio.pause();
+        currentBrowserAudio.src = "";
+      } catch (_) {}
+      currentBrowserAudio = null;
+    }
+    browserPlaying = false;
+  }
+
   function pumpBrowserAudio() {
     if (browserPlaying || browserAudioQueue.length === 0) return;
     browserPlaying = true;
     const b64 = browserAudioQueue.shift();
     const audio = new Audio(`data:audio/wav;base64,${b64}`);
-    audio.onended = () => { browserPlaying = false; pumpBrowserAudio(); };
-    audio.onerror = () => { browserPlaying = false; pumpBrowserAudio(); };
-    audio.play().catch(() => { browserPlaying = false; pumpBrowserAudio(); });
+    audio.volume = Math.min(Math.max(Number(state.config.dub_volume ?? 1.0), 0.05), 1.0);
+    currentBrowserAudio = audio;
+    audio.onended = () => {
+      if (currentBrowserAudio === audio) currentBrowserAudio = null;
+      browserPlaying = false;
+      pumpBrowserAudio();
+    };
+    audio.onerror = () => {
+      if (currentBrowserAudio === audio) currentBrowserAudio = null;
+      browserPlaying = false;
+      pumpBrowserAudio();
+    };
+    audio.play().catch(() => {
+      if (currentBrowserAudio === audio) currentBrowserAudio = null;
+      browserPlaying = false;
+      pumpBrowserAudio();
+    });
   }
 
   function connectUIWebSocket() {
@@ -584,6 +611,7 @@
       } else if (msg.type === "scheduled_dub") {
         window.__vibedubCinema?.onScheduledDub(msg);
       } else if (msg.type === "flush_audio") {
+        flushBrowserAudio();
         window.__vibedubCinema?.onFlush(msg);
       } else if (msg.type === "config") {
         syncUIWithConfig(msg.config);

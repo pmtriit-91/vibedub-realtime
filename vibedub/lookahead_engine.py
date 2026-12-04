@@ -308,6 +308,7 @@ class LookaheadEngine:
 
         self._scheduled: list[ScheduledDubSegment] = []
         self._covered_ranges: dict[tuple[str, int], list[tuple[float, float]]] = {}
+        self._speaker_audio_cache: dict[str, list[tuple[float, float, np.ndarray]]] = {}
         self._clocks: dict[str, _SourceClockState] = {}
         self._seg_counter = 0
         self._lock = asyncio.Lock()
@@ -403,9 +404,47 @@ class LookaheadEngine:
                     self._covered_ranges.pop(key, None)
             if reason in ("released", "heartbeat_timeout", "reset"):
                 self._clocks.pop(source_id, None)
+                self._speaker_audio_cache.pop(source_id, None)
             elif reason == "seek":
                 self.update_clock(source_id, new_pts_s, paused=False)
         self._wakeup.set()
+
+    def store_speaker_audio(self, source_id: str, pts_offset_s: float, pcm_16k: np.ndarray) -> None:
+        """
+        Store decoded 16kHz PCM slices from MSE `SourceBuffer` in a bounded rolling ring (~60s max)
+        so Branch A Subtitle Cue Stitcher (`cues_window`) can run 192-d ONNX Speaker Diarization
+        (Male/Female + multi-character voice pinning) with ZERO Whisper ASR GPU load!
+        """
+        arr = np.asarray(pcm_16k, dtype=np.float32).reshape(-1)
+        if arr.size < 1600:
+            return
+        start_s = max(float(pts_offset_s), 0.0)
+        end_s = start_s + (arr.size / 16000.0)
+        chunks = self._speaker_audio_cache.setdefault(source_id, [])
+        # Replace overlapping chunk at same start_s
+        chunks[:] = [(a, b, w) for (a, b, w) in chunks if abs(a - start_s) > 0.20]
+        chunks.append((start_s, end_s, arr))
+        chunks.sort(key=lambda x: x[0])
+        if len(chunks) > 16:
+            del chunks[:-16]
+
+    def _slice_cached_speaker_audio(self, source_id: str, pts_start: float, pts_end: float) -> np.ndarray:
+        chunks = self._speaker_audio_cache.get(source_id)
+        if not chunks or pts_end <= pts_start:
+            return np.zeros(0, dtype=np.float32)
+        pieces: list[np.ndarray] = []
+        for seg_a, seg_b, arr in chunks:
+            ov_a = max(pts_start, seg_a)
+            ov_b = min(pts_end, seg_b)
+            if ov_b - ov_a >= 0.08:
+                i0 = max(int(round((ov_a - seg_a) * 16000)), 0)
+                i1 = min(int(round((ov_b - seg_a) * 16000)), len(arr))
+                if i1 > i0:
+                    pieces.append(arr[i0:i1])
+        if not pieces:
+            return np.zeros(0, dtype=np.float32)
+        joined = np.concatenate(pieces) if len(pieces) > 1 else pieces[0]
+        return joined if len(joined) >= 1600 else np.zeros(0, dtype=np.float32)
 
     def _is_duplicate_span(self, source_id: str, play_epoch: int, pts_start: float, pts_end: float) -> bool:
         key = (source_id, play_epoch)
@@ -513,6 +552,14 @@ class LookaheadEngine:
         play_epoch = lease.play_epoch
 
         clean_cues = stitch_subtitle_cues(cues) if stitch else list(cues)
+        if len(clean_cues) > 20 and window_pcm_16k is None:
+            cur_pts = max(self.get_playhead(source_id), lease.playhead_s)
+            clean_cues = [
+                c for c in clean_cues if c.pts_end >= (cur_pts - 0.8) and c.pts_start <= (cur_pts + 24.0)
+            ][:20]
+            if not clean_cues:
+                return []
+
         spans: list[LookaheadSpan] = []
         for c in clean_cues:
             audio_slice = np.zeros(0, dtype=np.float32)
@@ -521,6 +568,8 @@ class LookaheadEngine:
                 s1 = min(int(round((c.pts_end - window_pts_offset_s) * 16000)), len(window_pcm_16k))
                 if s1 - s0 >= 1600:
                     audio_slice = window_pcm_16k[s0:s1]
+            if len(audio_slice) < 1600:
+                audio_slice = self._slice_cached_speaker_audio(source_id, c.pts_start, c.pts_end)
             spans.append(
                 LookaheadSpan(
                     pts_start=c.pts_start,

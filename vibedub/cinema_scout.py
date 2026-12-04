@@ -409,6 +409,7 @@ class CinemaScout:
             has_subtitles=info.has_embedded_subs,
             playhead_s=0.0,
             paused=False,
+            takeover=True,
         )
         self.lookahead.update_clock(self.SOURCE_ID, 0.0, paused=False, playback_rate=1.0)
         self._scout_task = asyncio.create_task(self._scout_loop(info))
@@ -454,15 +455,33 @@ class CinemaScout:
                 dur_limit = info.duration_s if info.duration_s > 0 else 1e9
                 if self._scout_cursor_s >= dur_limit - 0.15:
                     self._first_ready_evt.set()
-                    await asyncio.sleep(0.25)
+                    await self.router.acquire_or_heartbeat(
+                        source_id=self.SOURCE_ID,
+                        kind=SourceKind.CINEMA_OR_MPV,
+                        label=f"Cinema: {info.title[:36]}",
+                        media_ref=info.session_id,
+                        has_subtitles=info.has_embedded_subs,
+                        playhead_s=self._playhead_s,
+                        paused=self._paused,
+                    )
+                    await asyncio.sleep(0.5)
                     continue
 
                 ahead = self._scout_cursor_s - self._playhead_s
                 if ahead >= self.LOOKAHEAD_TARGET_S:
                     self._first_ready_evt.set()
+                    await self.router.acquire_or_heartbeat(
+                        source_id=self.SOURCE_ID,
+                        kind=SourceKind.CINEMA_OR_MPV,
+                        label=f"Cinema: {info.title[:36]}",
+                        media_ref=info.session_id,
+                        has_subtitles=info.has_embedded_subs,
+                        playhead_s=self._playhead_s,
+                        paused=self._paused,
+                    )
                     self._wakeup.clear()
                     try:
-                        await asyncio.wait_for(self._wakeup.wait(), timeout=0.35)
+                        await asyncio.wait_for(self._wakeup.wait(), timeout=0.45)
                     except asyncio.TimeoutError:
                         pass
                     continue
