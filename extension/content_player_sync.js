@@ -97,6 +97,37 @@
     return safeBase;
   }
 
+  function advanceEntryPlaybackState(entry, nowCtx, videoCurrentTime, baseRate, rescheduleFuture = false) {
+    const safeBase = normalizePlaybackRate(baseRate);
+    const prevRate = Number.isFinite(entry.currentRate) && entry.currentRate > 0 ? entry.currentRate : safeBase;
+    const lastCtx = Number.isFinite(entry.lastRateCtxTime) ? entry.lastRateCtxTime : nowCtx;
+    const dtWall = Math.max(0, nowCtx - lastCtx);
+    const bufDur = Math.max(0.05, Number(entry.bufDurationS) || 0.05);
+
+    entry.playedBufS = Math.min(bufDur, (Number(entry.playedBufS) || 0) + dtWall * prevRate);
+    entry.lastRateCtxTime = nowCtx;
+    const remBuf = Math.max(0.0, bufDur - entry.playedBufS);
+
+    if (rescheduleFuture) {
+      entry.currentRate = safeBase;
+      entry.endAtCtxTime = nowCtx + remBuf / safeBase;
+      return { nextRate: safeBase, driftSeconds: 0, remainingBufferS: remBuf };
+    }
+
+    const anchorPts = Number.isFinite(entry.anchorVideoPts) ? entry.anchorVideoPts : videoCurrentTime;
+    const elapsedVideoS = videoCurrentTime - anchorPts;
+    const drift = elapsedVideoS - entry.playedBufS;
+    let nextRate = prevRate;
+    if (Math.abs(drift) <= HARD_SYNC_DRIFT_SECONDS) {
+      nextRate = computeDriftMicroAdjustRate(prevRate, safeBase, drift);
+    } else {
+      nextRate = safeBase;
+    }
+    entry.currentRate = nextRate;
+    entry.endAtCtxTime = nowCtx + remBuf / Math.max(nextRate, MIN_PLAYBACK_RATE);
+    return { nextRate, driftSeconds: drift, remainingBufferS: remBuf };
+  }
+
   function splitSubtitleSentenceUnits(text, variant = "vi") {
     const norm = String(text || "").replace(/\s+/g, " ").trim();
     if (!norm) return [];
@@ -368,6 +399,7 @@
     normalizePlaybackRate,
     computeHandoffSchedule,
     computeDriftMicroAdjustRate,
+    advanceEntryPlaybackState,
     paginateSubtitleText,
     calculateSubtitlePageWeight,
     selectWeightedPageIndex,
@@ -432,6 +464,17 @@
       pointer-events: none;
       z-index: 2147483645;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    :host([popover]) {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      margin: 0;
+      padding: 0;
+      border: none;
+      background: transparent;
+      overflow: visible;
     }
     .vd-hover-pill {
       position: absolute;
@@ -849,15 +892,16 @@
   }
 
   function resolvePlayerContainer(video) {
-    if (document.fullscreenElement && document.fullscreenElement instanceof HTMLElement) {
-      if (!video || document.fullscreenElement.contains(video)) {
-        return document.fullscreenElement;
+    const fsEl = document.fullscreenElement;
+    if (fsEl && fsEl instanceof HTMLElement && fsEl.tagName !== "VIDEO") {
+      if (!video || fsEl.contains(video)) {
+        return fsEl;
       }
     }
     const ytPlayer = video?.closest?.(".html5-video-player") || document.querySelector(".html5-video-player");
     if (ytPlayer instanceof HTMLElement) return ytPlayer;
     const parent = video?.parentElement;
-    if (parent instanceof HTMLElement) {
+    if (parent instanceof HTMLElement && parent.tagName !== "VIDEO") {
       const pos = window.getComputedStyle(parent).position;
       if (pos === "static") {
         parent.style.position = "relative";
@@ -868,14 +912,36 @@
   }
 
   function reparentPreservingState(targetParent, node) {
-    if (!targetParent || !node || node.parentNode === targetParent) return;
+    if (!targetParent || !node || targetParent.tagName === "VIDEO" || node.parentNode === targetParent) return;
     if ("moveBefore" in Element.prototype && node.isConnected) {
       try {
         targetParent.moveBefore(node, null);
         return;
       } catch (_) {}
     }
-    targetParent.appendChild(node);
+    targetParent.insertBefore(node, null);
+  }
+
+  function syncTopLayerForRawVideoFullscreen(video) {
+    if (!ghostHost) return;
+    const isRawVideoFs = !!(
+      document.fullscreenElement &&
+      document.fullscreenElement.tagName === "VIDEO" &&
+      (!video || document.fullscreenElement === video)
+    );
+    if (isRawVideoFs) {
+      if (!ghostHost.hasAttribute("popover")) {
+        ghostHost.setAttribute("popover", "manual");
+      }
+      try {
+        ghostHost.showPopover?.();
+      } catch (_) {}
+    } else if (ghostHost.hasAttribute("popover")) {
+      try {
+        ghostHost.hidePopover?.();
+      } catch (_) {}
+      ghostHost.removeAttribute("popover");
+    }
   }
 
   function ensureGhostUI(video = activeVideo) {
@@ -899,6 +965,7 @@
     }
 
     reparentPreservingState(container, ghostHost);
+    syncTopLayerForRawVideoFullscreen(video);
 
     // Mount YouTube control bar button when on YouTube `.ytp-right-controls`
     const rightControls = container.querySelector?.(".ytp-right-controls") || document.querySelector(".ytp-right-controls");
@@ -1606,6 +1673,11 @@
           startTimer: null,
           startAtCtxTime: startAt,
           endAtCtxTime: startAt + wallDurS,
+          bufDurationS: seg.audioBuf.duration,
+          playedBufS: 0.0,
+          lastRateCtxTime: startAt,
+          currentRate: handoff.initialPlaybackRate,
+          anchorVideoPts: seg.pts_start,
           playStartVideoTime: seg.pts_start,
           started: false,
           aborted: false,
@@ -1617,7 +1689,11 @@
           if (entry.aborted || !activeVideo || activeVideo.paused || !settings.enabled) return;
           entry.started = true;
           entry.playStartVideoTime = activeVideo.currentTime;
+          entry.anchorVideoPts =
+            Math.abs(entry.playStartVideoTime - seg.pts_start) <= 1.35 ? seg.pts_start : entry.playStartVideoTime;
           entry.startAtCtxTime = audioCtx.currentTime;
+          entry.lastRateCtxTime = audioCtx.currentTime;
+          entry.playedBufS = 0.0;
           playedSegIds.add(segId);
           activePresentingSeg = seg;
           setVocalCutActive(true);
@@ -1676,26 +1752,11 @@
         continue;
       }
 
-      if (rescheduleFuture) {
-        entry.node.playbackRate.value = baseRate;
-        const elapsedWall = Math.max(0, nowCtx - entry.startAtCtxTime);
-        const remBuf = Math.max(0.05, entry.seg.audioBuf.duration - elapsedWall * baseRate);
-        entry.endAtCtxTime = nowCtx + remBuf / baseRate;
-        continue;
-      }
-
       const curNodeRate = entry.node.playbackRate.value || baseRate;
-      const speedRatio = curNodeRate / baseRate;
-      const elapsedVideo = vTime - entry.playStartVideoTime;
-      const elapsedAudioWall = Math.max(0, nowCtx - entry.startAtCtxTime);
-      const elapsedAudioVideoS = (elapsedAudioWall * curNodeRate) / Math.max(speedRatio, 0.25);
-      const drift = elapsedVideo - elapsedAudioVideoS;
-
-      if (Math.abs(drift) <= HARD_SYNC_DRIFT_SECONDS) {
-        const nextRate = computeDriftMicroAdjustRate(curNodeRate, baseRate, drift);
-        if (Math.abs(nextRate - curNodeRate) >= 0.004) {
-          entry.node.playbackRate.value = nextRate;
-        }
+      entry.currentRate = curNodeRate;
+      const upd = advanceEntryPlaybackState(entry, nowCtx, vTime, baseRate, rescheduleFuture);
+      if (rescheduleFuture || Math.abs(upd.nextRate - curNodeRate) >= 0.004) {
+        entry.node.playbackRate.value = upd.nextRate;
       }
     }
 

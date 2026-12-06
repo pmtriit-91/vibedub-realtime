@@ -24,7 +24,7 @@ from .dub_cache import (
 from .pipeline import DubbedUtterance, RealtimeDubPipeline
 from .source_router import SourceKind, SourceRouter
 from .speaker_tracker import SpeakerMatch
-from .term_ledger import analyze_translation_context
+from .term_ledger import analyze_translation_context, compute_segment_context_hash
 from .translator import BatchTurnInput, TranslationResult
 from .vad import StreamingVADSegmenter
 
@@ -578,6 +578,7 @@ class LookaheadEngine:
         self._scheduled: list[ScheduledDubSegment] = []
         self._covered_ranges: dict[tuple[str, int], list[tuple[float, float]]] = {}
         self._speaker_audio_cache: dict[str, list[tuple[float, float, np.ndarray]]] = {}
+        self._media_context_corpus: dict[str, list[str]] = {}
         self._clocks: dict[str, _SourceClockState] = {}
         self._inflight_jobs: dict[str, _LookaheadJob] = {}
         self._job_counter = 0
@@ -815,11 +816,44 @@ class LookaheadEngine:
                 self._wakeup.set()
                 return
 
-            # Cancel all in-flight tasks from older epochs or outside the new seek window immediately!
+            if reason == "seek":
+                # 1. Cancel ONLY queued/in-flight jobs and segments outside [new_pts_s - 2s, new_pts_s + window_s]
+                self.cancel_outside_window(source_id, new_pts_s, window_s=self.lookahead_window_s, back_grace_s=2.0)
+                max_pts = float(new_pts_s) + self.lookahead_window_s
+
+                # 2. Promote surviving in-window lookahead jobs to `new_epoch` so short seeks never discard ready work
+                for job in list(self._inflight_jobs.values()):
+                    if job.source_id == source_id and not job.cancelled:
+                        job.play_epoch = new_epoch
+
+                # 3. Drop pre-seek (< new_pts_s) or out-of-window local scheduled segments; promote future in-window ones
+                kept_sched: list[ScheduledDubSegment] = []
+                for s in self._scheduled:
+                    if s.source_id != source_id:
+                        kept_sched.append(s)
+                    elif s.pts_start >= float(new_pts_s) - 0.05 and s.pts_start <= max_pts:
+                        s.play_epoch = new_epoch
+                        kept_sched.append(s)
+                self._scheduled = kept_sched
+
+                for key in list(self._covered_ranges.keys()):
+                    if key[0] == source_id and key[1] < new_epoch:
+                        self._covered_ranges.pop(key, None)
+                if any(s.source_id == source_id for s in self._scheduled):
+                    cov = self._covered_ranges.setdefault((source_id, new_epoch), [])
+                    for s in self._scheduled:
+                        if s.source_id == source_id:
+                            cov.append((s.pts_start, s.pts_end))
+
+                self.update_clock(source_id, new_pts_s, paused=False)
+                self._wakeup.set()
+                return
+
+            # Non-seek epoch invalidation (`released`, `heartbeat_timeout`, `reset`, `preempted`, `media_change`)
             for jid, job in list(self._inflight_jobs.items()):
                 if job.source_id == source_id and (
                     job.play_epoch < new_epoch
-                    or reason in ("released", "heartbeat_timeout", "reset", "preempted")
+                    or reason in ("released", "heartbeat_timeout", "reset", "preempted", "media_change")
                 ):
                     if not job.cancelled:
                         job.cancelled = True
@@ -827,9 +861,6 @@ class LookaheadEngine:
                             job.task.cancel()
                         self._cancelled_jobs_count += 1
                     self._inflight_jobs.pop(jid, None)
-
-            if reason == "seek":
-                self.cancel_outside_window(source_id, new_pts_s, window_s=self.lookahead_window_s, back_grace_s=2.0)
 
             self._scheduled = [
                 s
@@ -842,8 +873,6 @@ class LookaheadEngine:
             if reason in ("released", "heartbeat_timeout", "reset"):
                 self._clocks.pop(source_id, None)
                 self._speaker_audio_cache.pop(source_id, None)
-            elif reason == "seek":
-                self.update_clock(source_id, new_pts_s, paused=False)
         self._wakeup.set()
 
     def store_speaker_audio(self, source_id: str, pts_offset_s: float, pcm_16k: np.ndarray) -> None:
@@ -914,15 +943,23 @@ class LookaheadEngine:
             cursor += sub_dur
         return out or [span]
 
+    def _effective_job_epoch(self, source_id: str, fallback_epoch: int, job_id: Optional[str]) -> int:
+        if job_id is not None:
+            job = self._inflight_jobs.get(job_id)
+            if job is not None:
+                return job.play_epoch
+        return fallback_epoch
+
     def _is_job_aborted(self, source_id: str, play_epoch: int, job_id: Optional[str]) -> bool:
         cur_lease = self.router.active_lease
-        if cur_lease is None or cur_lease.source_id != source_id or cur_lease.play_epoch != play_epoch:
+        if cur_lease is None or cur_lease.source_id != source_id:
             return True
         if job_id is not None:
             job = self._inflight_jobs.get(job_id)
-            if job is not None and job.cancelled:
+            if job is None or job.cancelled:
                 return True
-        return False
+            return cur_lease.play_epoch != job.play_epoch
+        return cur_lease.play_epoch != play_epoch
 
     async def process_audio_window(
         self,
@@ -1036,8 +1073,13 @@ class LookaheadEngine:
 
         unique_spans: list[LookaheadSpan] = []
         async with self._lock:
+            eff_ep = self._effective_job_epoch(source_id, play_epoch, job_id)
+            cur_lease_chk = self.router.active_lease
+            min_valid_pts = (cur_lease_chk.playhead_s - 2.0) if (cur_lease_chk and cur_lease_chk.source_id == source_id) else -2.0
             for sp in spans:
-                if not self._is_duplicate_span(source_id, play_epoch, sp.pts_start, sp.pts_end):
+                if sp.pts_end < min_valid_pts:
+                    continue
+                if not self._is_duplicate_span(source_id, eff_ep, sp.pts_start, sp.pts_end):
                     unique_spans.append(sp)
         if not unique_spans:
             return []
@@ -1177,21 +1219,56 @@ class LookaheadEngine:
         cur_lease_now = self.router.active_lease
         media_key = normalize_media_key(cur_lease_now.media_ref if cur_lease_now else "", source_id)
         enrolled_names = [c["name"] for c in self.pipeline.speakers.list_characters()]
+
+        # Accumulate per-media context corpus so domain classification (`ai_systems` / `technical_tutorial` /
+        # `entertainment`) stays stable across arbitrary sliding windows & rewinds!
+        corpus = self._media_context_corpus.setdefault(media_key, [])
+        for b in batch_inputs:
+            clean_txt = b.text.strip()
+            if clean_txt and clean_txt not in corpus:
+                corpus.append(clean_txt)
+        if len(corpus) > 48:
+            del corpus[:-48]
+        if len(self._media_context_corpus) > 16:
+            oldest_mk = next(iter(self._media_context_corpus))
+            if oldest_mk != media_key:
+                self._media_context_corpus.pop(oldest_mk, None)
+
         ctx_analysis = analyze_translation_context(
-            texts=[b.text.strip() for b in batch_inputs if b.text.strip()],
+            texts=corpus or [b.text.strip() for b in batch_inputs if b.text.strip()],
             media_id=media_key,
             source_lang=lang_cfg,
             enrolled_names=enrolled_names,
         )
-        context_hash = f"{ctx_analysis.context_hash}:{cfg.pronoun_style}"
+        salt = f"{cfg.pronoun_style}:{cfg.translator_engine}"
+        seg_ctx_hashes = [
+            compute_segment_context_hash(ctx_analysis.profile, ctx_analysis.term_ledger, b_in.text, extra_salt=salt)
+            for b_in in batch_inputs
+        ]
 
-        # Check persistent SQLite Translation Cache first
+        # Check persistent SQLite Translation Cache per segment (supports both full & partial window cache hits!)
         cached_tr_results: list[Optional[TranslationResult]] = []
-        all_tr_cached = True
-        for b_in in batch_inputs:
-            seg_k = build_segment_key(b_in.text, speaker_id=b_in.speaker_id, pronoun_pair=f"{b_in.manual_pronoun_self}:{b_in.manual_pronoun_addr}")
-            hit_tr = self.dub_cache.get_translation(media_key, seg_k, context_hash)
+        uncached_indices: list[int] = []
+        for idx_b, (b_in, seg_ctx_h) in enumerate(zip(batch_inputs, seg_ctx_hashes)):
+            seg_k = build_segment_key(
+                b_in.text,
+                speaker_id=b_in.speaker_id,
+                pronoun_pair=f"{b_in.manual_pronoun_self}:{b_in.manual_pronoun_addr}",
+            )
+            hit_tr = self.dub_cache.get_translation(media_key, seg_k, seg_ctx_h)
             if hit_tr is not None:
+                # Keep RelationshipTracker warm on cached dialogue cues so adjacent uncached turns inherit pronouns
+                self.pipeline.translator.relationships.resolve(
+                    source_text=b_in.text.strip(),
+                    source_lang=hit_tr.source_lang or lang_cfg,
+                    pronoun_style=cfg.pronoun_style,
+                    speaker_id=b_in.speaker_id,
+                    speaker_gender=b_in.speaker_gender or "female",
+                    addressee_id=b_in.addressee_id,
+                    addressee_gender=b_in.addressee_gender,
+                    manual_self=b_in.manual_pronoun_self,
+                    manual_addr=b_in.manual_pronoun_addr,
+                )
                 cached_tr_results.append(
                     TranslationResult(
                         source_text=hit_tr.source_text,
@@ -1203,18 +1280,20 @@ class LookaheadEngine:
                         engine_used="sqlite_cache",
                         pronoun_pair=hit_tr.pronoun_pair,
                         quality_score=int(hit_tr.quality_score),
-                        context_hash=context_hash,
+                        domain_profile=ctx_analysis.profile.content_type,
+                        context_hash=seg_ctx_h,
                     )
                 )
             else:
                 cached_tr_results.append(None)
-                all_tr_cached = False
+                uncached_indices.append(idx_b)
 
-        if all_tr_cached:
+        if not uncached_indices:
             tr_results = [r for r in cached_tr_results if r is not None]
         else:
-            tr_results = await self.pipeline.translator.translate_batch(
-                turns=batch_inputs,
+            uncached_turns = [batch_inputs[i] for i in uncached_indices]
+            fresh_trs = await self.pipeline.translator.translate_batch(
+                turns=uncached_turns,
                 source_lang=lang_cfg,
                 engine=cfg.translator_engine,
                 ollama_model=cfg.ollama_model,
@@ -1224,7 +1303,10 @@ class LookaheadEngine:
                 media_id=media_key,
                 context_analysis=ctx_analysis,
             )
-            for b_in, tr_r in zip(batch_inputs, tr_results):
+            for orig_i, tr_r in zip(uncached_indices, fresh_trs):
+                b_in = batch_inputs[orig_i]
+                seg_ctx_h = seg_ctx_hashes[orig_i]
+                cached_tr_results[orig_i] = tr_r
                 if tr_r.vi_text:
                     seg_k = build_segment_key(
                         b_in.text,
@@ -1234,7 +1316,7 @@ class LookaheadEngine:
                     self.dub_cache.put_translation(
                         media_key=media_key,
                         segment_key=seg_k,
-                        context_hash=context_hash,
+                        context_hash=seg_ctx_h,
                         source_lang=tr_r.source_lang,
                         source_text=tr_r.source_text,
                         vi_text=tr_r.vi_text,
@@ -1243,14 +1325,18 @@ class LookaheadEngine:
                         pronoun_pair=tr_r.pronoun_pair,
                         quality_score=float(tr_r.quality_score),
                     )
+            tr_results = [r if r is not None else TranslationResult("", lang_cfg, "", "neutral", "", 0.0, "sqlite_cache") for r in cached_tr_results]
 
         # Stage 3: Synthesize Expressive Vietnamese TTS (or 0ms SQLite WAV Cache hit!)
         created_segments: list[ScheduledDubSegment] = []
-        for idx, ((sp, _, asr_res, _), b_in, tr_res, smeta) in enumerate(
-            zip(prepared, batch_inputs, tr_results, speaker_meta_list)
+        for idx, ((sp, _, asr_res, _), b_in, tr_res, smeta, seg_ctx_h) in enumerate(
+            zip(prepared, batch_inputs, tr_results, speaker_meta_list, seg_ctx_hashes)
         ):
             if self._is_job_aborted(source_id, play_epoch, job_id):
                 return created_segments
+            cur_lease_loop = self.router.active_lease
+            if cur_lease_loop and cur_lease_loop.source_id == source_id and sp.pts_end < (cur_lease_loop.playhead_s - 2.0):
+                continue
             if not tr_res.vi_text:
                 continue
 
@@ -1278,7 +1364,7 @@ class LookaheadEngine:
 
             can_use_audio_cache = cfg.voice_mode != "clone_actor"
             cached_wav = (
-                self.dub_cache.get_audio(media_key, seg_k, context_hash, voice_cache_id, speed_bkt)
+                self.dub_cache.get_audio(media_key, seg_k, seg_ctx_h, voice_cache_id, speed_bkt)
                 if can_use_audio_cache
                 else None
             )
@@ -1322,7 +1408,7 @@ class LookaheadEngine:
                     self.dub_cache.put_audio(
                         media_key=media_key,
                         segment_key=seg_k,
-                        context_hash=context_hash,
+                        context_hash=seg_ctx_h,
                         voice_id=voice_cache_id,
                         speed_bucket=speed_bkt,
                         vi_text=tr_res.vi_text,
@@ -1333,6 +1419,10 @@ class LookaheadEngine:
                         duration_s=duration_s,
                         wav_bytes=wav_bytes,
                     )
+
+            if self._is_job_aborted(source_id, play_epoch, job_id):
+                return created_segments
+            eff_seg_epoch = self._effective_job_epoch(source_id, play_epoch, job_id)
 
             self.pipeline._seq += 1
             self._seg_counter += 1
@@ -1368,7 +1458,7 @@ class LookaheadEngine:
                 seg_id=f"seg_{self._seg_counter}",
                 source_id=source_id,
                 source_kind=source_kind,
-                play_epoch=play_epoch,
+                play_epoch=eff_seg_epoch,
                 pts_start=sp.pts_start,
                 pts_end=max(sp.pts_end, sp.pts_start + duration_s),
                 wav_bytes=wav_bytes,
@@ -1379,10 +1469,12 @@ class LookaheadEngine:
             )
             created_segments.append(seg)
 
-            if dispatch_locally:
-                async with self._lock:
+            async with self._lock:
+                self._covered_ranges.setdefault((source_id, eff_seg_epoch), []).append((sp.pts_start, sp.pts_end))
+                if dispatch_locally:
                     self._scheduled.append(seg)
                     self._scheduled.sort(key=lambda s: s.pts_start)
+            if dispatch_locally:
                 self._wakeup.set()
 
             for cb in self._on_segment_ready:

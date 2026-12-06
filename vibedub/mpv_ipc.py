@@ -245,7 +245,7 @@ class MPVIPCBridge:
                         c for c in self.cues if c.pts_end > win_start and c.pts_start < (win_start + win_dur + 0.30)
                     ]
                     if win_cues:
-                        await self.lookahead.process_cues_window(
+                        await self.lookahead.submit_cues_window(
                             source_id=self.SOURCE_ID,
                             source_kind=SourceKind.CINEMA_OR_MPV,
                             cues=win_cues,
@@ -255,7 +255,7 @@ class MPVIPCBridge:
                             dispatch_locally=True,
                         )
                 elif len(pcm_16k) >= 1600:
-                    await self.lookahead.process_audio_window(
+                    await self.lookahead.submit_audio_window(
                         source_id=self.SOURCE_ID,
                         source_kind=SourceKind.CINEMA_OR_MPV,
                         pts_offset_s=win_start,

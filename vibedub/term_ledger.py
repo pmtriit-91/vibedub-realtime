@@ -190,15 +190,26 @@ _COMMON_CAPITALIZED_WORDS: set[str] = {
     "Which", "While", "Who", "Whole", "Whom", "Whose", "Why", "Will", "With", "Within",
     "Without", "Wonderful", "Work", "World", "Would", "Yeah", "Year", "Yes", "Yesterday",
     "Yet", "You", "Your", "Yours", "Yourself", "God", "Lord", "Sir", "Madam", "Dad",
+    "Live", "Cloud", "Pro", "Studio", "Core", "Max", "Mini", "Ultra", "Plus", "Flash",
+    "Nano", "Turbo", "Code", "Server", "Client", "Data", "Auto", "Real", "System",
+    "Systems", "Model", "Models", "Agent", "Agents", "Tool", "Tools", "Service",
+    "Services", "App", "Apps", "Web", "Local", "Voice", "Audio", "Video", "Stream",
+    "Player", "Mode", "Sync", "Cache", "Engine", "Router", "Runtime", "Build", "Test",
 }
 
+_ASCII_LEFT_B = r"(?<![A-Za-z0-9_])"
+_ASCII_RIGHT_B = r"(?![A-Za-z0-9_])"
+_CJK_ADJ_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
 _API_SDK_RE = re.compile(
-    r"\b[A-Z][A-Za-z0-9]*(?:[./-][A-Za-z0-9]+)*(?:\s+[A-Z][A-Za-z0-9]*(?:[./-][A-Za-z0-9]+)*){0,2}\s+(?:API|SDK)s?\b"
+    rf"{_ASCII_LEFT_B}[A-Z][A-Za-z0-9]*(?:[./-][A-Za-z0-9]+)*(?:\s+[A-Z][A-Za-z0-9]*(?:[./-][A-Za-z0-9]+)*){{0,2}}\s+(?:API|SDK)s?{_ASCII_RIGHT_B}"
 )
-_ACRONYM_RE = re.compile(r"\b[A-Z]{2,}(?:[/-][A-Z0-9]{1,6})*s?\b")
-_VERSIONED_TECH_RE = re.compile(r"\b(?:GPT-[0-9A-Za-z.-]+|Claude\s+\d+(?:\.\d+)?|Gemini\s+\d+(?:\.\d+)?|Qwen[0-9.-]*|Llama-?\d+(?:\.\d+)?|OAuth\d*)\b")
+_ACRONYM_RE = re.compile(rf"{_ASCII_LEFT_B}[A-Z]{{2,}}(?:[/-][A-Z0-9]{{1,6}})*s?{_ASCII_RIGHT_B}")
+_VERSIONED_TECH_RE = re.compile(
+    rf"{_ASCII_LEFT_B}(?:GPT-[0-9A-Za-z.-]+|Claude\s+\d+(?:\.\d+)?|Gemini\s+\d+(?:\.\d+)?|Qwen[0-9.-]*|Llama-?\d+(?:\.\d+)?|OAuth\d*){_ASCII_RIGHT_B}"
+)
 _CAMEL_OR_DOT_FRAMEWORK_RE = re.compile(
-    r"\b(?:[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[A-Z][A-Za-z0-9]+\.(?:js|ts|py|rs|go|io|ai)|iOS|macOS)\b"
+    rf"{_ASCII_LEFT_B}(?:[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[A-Z][A-Za-z0-9]+\.(?:js|ts|py|rs|go|io|ai)|iOS|macOS){_ASCII_RIGHT_B}"
 )
 # Vocative or mid-sentence capitalized proper names (e.g. "Phil, have you...", "... about you Becca?")
 _VOCATIVE_NAME_RE = re.compile(r"(?:^\s*|\b(?:hi|hey|hello|thanks|sorry|about\s+you)\s+)([A-Z][a-z]{2,14})(?=\s*[,?!])")
@@ -220,7 +231,7 @@ class AmbiguousTechnicalTermPolicy:
 AMBIGUOUS_TECHNICAL_TERM_POLICIES: list[AmbiguousTechnicalTermPolicy] = [
     AmbiguousTechnicalTermPolicy(
         source="agent",
-        aliases=["agent", "agents"],
+        aliases=["agent", "agents", "エージェント", "智能体"],
         policy="translate",
         preferred_vi="tác nhân AI",
         forbidden_vi=["tổng đài viên", "đại lý", "người môi giới", "nhân viên tổng đài", "điệp viên"],
@@ -228,7 +239,7 @@ AMBIGUOUS_TECHNICAL_TERM_POLICIES: list[AmbiguousTechnicalTermPolicy] = [
     ),
     AmbiguousTechnicalTermPolicy(
         source="memory",
-        aliases=["memory"],
+        aliases=["memory", "メモリ"],
         policy="translate",
         preferred_vi="bộ nhớ",
         forbidden_vi=["ký ức", "kỷ niệm"],
@@ -236,7 +247,7 @@ AMBIGUOUS_TECHNICAL_TERM_POLICIES: list[AmbiguousTechnicalTermPolicy] = [
     ),
     AmbiguousTechnicalTermPolicy(
         source="tool",
-        aliases=["tool", "tools"],
+        aliases=["tool", "tools", "ツール"],
         policy="translate",
         preferred_vi="công cụ",
         forbidden_vi=["dụng cụ cầm tay"],
@@ -244,7 +255,7 @@ AMBIGUOUS_TECHNICAL_TERM_POLICIES: list[AmbiguousTechnicalTermPolicy] = [
     ),
     AmbiguousTechnicalTermPolicy(
         source="shell",
-        aliases=["shell", "shell session", "shell sessions"],
+        aliases=["shell", "shell session", "shell sessions", "シェル"],
         policy="preserve_with_vi_hint",
         preferred_vi="shell",
         forbidden_vi=["vỏ sò", "vỏ ốc", "đạn pháo"],
@@ -252,7 +263,7 @@ AMBIGUOUS_TECHNICAL_TERM_POLICIES: list[AmbiguousTechnicalTermPolicy] = [
     ),
     AmbiguousTechnicalTermPolicy(
         source="token",
-        aliases=["token", "tokens"],
+        aliases=["token", "tokens", "トークン"],
         policy="preserve_with_vi_hint",
         preferred_vi="token",
         forbidden_vi=["đồng xu", "thẻ bài", "vật kỷ niệm"],
@@ -260,7 +271,7 @@ AMBIGUOUS_TECHNICAL_TERM_POLICIES: list[AmbiguousTechnicalTermPolicy] = [
     ),
     AmbiguousTechnicalTermPolicy(
         source="prompt",
-        aliases=["prompt", "prompts", "system prompt"],
+        aliases=["prompt", "prompts", "system prompt", "プロンプト", "提示词"],
         policy="preserve_with_vi_hint",
         preferred_vi="prompt",
         forbidden_vi=["lời nhắc nhở"],
@@ -460,46 +471,53 @@ def create_term_ledger(entries: list[TermLedgerEntry], now: Optional[float] = No
 _TECHNICAL_PATTERNS: tuple[re.Pattern, ...] = tuple(
     re.compile(p, re.IGNORECASE)
     for p in (
-        r"\bAPIs?\b",
-        r"\bSDKs?\b",
-        r"\bCI/CD\b",
-        r"\bworkflows?\b",
-        r"\bdeploy(?:ed|ment|s|ing)?\b",
-        r"\bdatabases?\b",
-        r"\bshell\b",
-        r"\bcontainers?\b",
-        r"\bDocker\b",
-        r"\bKubernetes\b",
-        r"\bGitHub\b",
-        r"\bTypeScript\b",
-        r"\bPython\b",
-        r"\bSQLite\b",
-        r"\bbackend\b",
-        r"\bfrontend\b",
-        r"\bterminal\b",
-        r"\brepository\b",
+        rf"{_ASCII_LEFT_B}APIs?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}SDKs?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}CI/CD{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}workflows?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}deploy(?:ed|ment|s|ing)?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}databases?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}shell{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}containers?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}Docker{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}Kubernetes{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}GitHub{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}TypeScript{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}JavaScript{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}Python{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}SQLite{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}backend{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}frontend{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}terminal{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}repository{_ASCII_RIGHT_B}",
+        r"デプロイ|データベース|コンテナ|ワークフロー|エンドポイント|フレームワーク",
+        r"部署|数据库|容器|工作流|框架|接口|代码",
+        r"\b(?:деплой|баз[аы]\s+данных|контейнер|бэкенд|фронтенд|репозитори[йя])\b",
     )
 )
 
 _AI_SYSTEMS_PATTERNS: tuple[re.Pattern, ...] = tuple(
     re.compile(p, re.IGNORECASE)
     for p in (
-        r"\bAI\b",
-        r"\bagents?\b",
-        r"\bautonomous\b",
-        r"\bLLMs?\b",
-        r"\bprompts?\b",
-        r"\bRAG\b",
-        r"\bMCP\b",
-        r"\bmodels?\b",
-        r"\bembeddings?\b",
-        r"\binference\b",
-        r"\btool\s+call(?:s|ing)?\b",
-        r"\baction\s+planning\b",
-        r"\bOpenAI\b",
-        r"\bAnthropic\b",
-        r"\bGemini\b",
-        r"\bClaude\b",
+        rf"{_ASCII_LEFT_B}AI{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}agents?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}autonomous{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}LLMs?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}prompts?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}RAG{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}MCP{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}models?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}embeddings?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}inference{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}tool\s+call(?:s|ing)?{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}action\s+planning{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}OpenAI{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}Anthropic{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}Gemini{_ASCII_RIGHT_B}",
+        rf"{_ASCII_LEFT_B}Claude{_ASCII_RIGHT_B}",
+        r"エージェント|プロンプト|推論|言語モデル|生成AI",
+        r"智能体|大模型|提示词|推理|语言模型|人工智能",
+        r"\b(?:нейросет[ьи]|промпт|языков[а-я]+\s+модел[ьи]|ИИ)\b",
     )
 )
 
@@ -724,6 +742,34 @@ def compute_context_hash(profile: TranslationContextProfile, ledger: TermLedger)
                 "vi": e.preferred_vi or "",
             }
             for e in sorted(ledger.entries, key=lambda x: x.canonical_source.lower())
+        ],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def compute_segment_context_hash(
+    profile: TranslationContextProfile,
+    ledger: TermLedger,
+    segment_text: str,
+    extra_salt: str = "",
+) -> str:
+    """
+    Compute a deterministic, sliding-window-invariant context hash for a single segment:
+    Hashes `(content_type, extra_salt, relevant_terms_appearing_in_segment_text)` so rewinding
+    to any timestamp hits SQLite `DubCache` regardless of how adjacent window boundaries shift.
+    """
+    relevant = [e for e in ledger.entries if _source_contains_entry(segment_text, e)]
+    payload = {
+        "content_type": profile.content_type,
+        "salt": extra_salt,
+        "terms": [
+            {
+                "s": e.canonical_source,
+                "p": e.policy,
+                "vi": e.preferred_vi or "",
+            }
+            for e in sorted(relevant, key=lambda x: x.canonical_source.lower())
         ],
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -1061,8 +1107,13 @@ def _contains_whole_term(text: str, term: str) -> bool:
     clean = canonicalize_term(term)
     if not clean or not text:
         return False
+    if _CJK_ADJ_RE.search(clean):
+        return clean in text
     escaped = re.sub(r"\\\s+", r"\\s+", re.escape(clean))
-    pat = re.compile(rf"(?<![A-Za-z0-9_/-]){escaped}(?![A-Za-z0-9_/-])", re.IGNORECASE)
+    if clean.isascii():
+        pat = re.compile(rf"(?<![A-Za-z0-9_/-]){escaped}(?![A-Za-z0-9_/-])", re.IGNORECASE)
+    else:
+        pat = re.compile(rf"(?<![A-Za-zÀ-ỹА-яЁё0-9_/-]){escaped}(?![A-Za-zÀ-ỹА-яЁё0-9_/-])", re.IGNORECASE)
     return bool(pat.search(text))
 
 
@@ -1070,8 +1121,13 @@ def _contains_whole_term_case_sensitive(text: str, term: str) -> bool:
     clean = canonicalize_term(term)
     if not clean or not text:
         return False
+    if _CJK_ADJ_RE.search(clean):
+        return clean in text
     escaped = re.sub(r"\\\s+", r"\\s+", re.escape(clean))
-    pat = re.compile(rf"(?<![A-Za-z0-9_/-]){escaped}(?![A-Za-z0-9_/-])")
+    if clean.isascii():
+        pat = re.compile(rf"(?<![A-Za-z0-9_/-]){escaped}(?![A-Za-z0-9_/-])")
+    else:
+        pat = re.compile(rf"(?<![A-Za-zÀ-ỹА-яЁё0-9_/-]){escaped}(?![A-Za-zÀ-ỹА-яЁё0-9_/-])")
     return bool(pat.search(text))
 
 
@@ -1080,16 +1136,31 @@ def _replace_whole_term_case_sensitive(text: str, source: str, placeholder: str)
     if not clean or not text:
         return text
     escaped = re.sub(r"\\\s+", r"\\s+", re.escape(clean))
-    pat = re.compile(rf"(?<![\w]){escaped}(?![\w])")
-    return pat.sub(placeholder, text)
+    if clean.isascii():
+        pat = re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])")
+    else:
+        pat = re.compile(rf"(?<![A-Za-zÀ-ỹА-яЁё0-9_]){escaped}(?![A-Za-zÀ-ỹА-яЁё0-9_])")
+
+    def _repl(m: re.Match) -> str:
+        s_idx, e_idx = m.start(), m.end()
+        left_pad = " " if (s_idx > 0 and _CJK_ADJ_RE.match(text[s_idx - 1])) else ""
+        right_pad = " " if (e_idx < len(text) and _CJK_ADJ_RE.match(text[e_idx])) else ""
+        return f"{left_pad}{placeholder}{right_pad}"
+
+    return pat.sub(_repl, text)
 
 
 def _replace_whole_term_loose(text: str, source: str, replacement: str) -> str:
     clean = canonicalize_term(source)
     if not clean or not text:
         return text
+    if _CJK_ADJ_RE.search(clean):
+        return text.replace(clean, f" {replacement} ")
     escaped = re.sub(r"\\\s+", r"\\s+", re.escape(clean))
-    pat = re.compile(rf"(?<![\w]){escaped}(?![\w])", re.IGNORECASE)
+    if clean.isascii():
+        pat = re.compile(rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", re.IGNORECASE)
+    else:
+        pat = re.compile(rf"(?<![A-Za-zÀ-ỹА-яЁё0-9_]){escaped}(?![A-Za-zÀ-ỹА-яЁё0-9_])", re.IGNORECASE)
     return pat.sub(replacement, text)
 
 

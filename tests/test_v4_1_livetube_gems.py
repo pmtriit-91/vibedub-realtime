@@ -142,6 +142,19 @@ async def test_1_term_ledger_placeholders_context_profile_and_mqm_judge():
         assert "__VD_TERM_" not in vi_out
         assert "AI AI" not in vi_out, f"Duplicate AI token after patching 'AI agent': {vi_out}"
         assert "tổng đài viên" not in vi_out.lower() and "đại lý" not in vi_out.lower()
+
+        # 1F. Mixed-script CJK + English SDK/API/Framework boundary guard (non-space Hiragana/Hanzi adjacency!)
+        ja_mixed = "今日はTypeScriptとGemini Live APIを使ってAIエージェントを作ります。"
+        ja_ctx = analyze_translation_context([ja_mixed], media_id="yt:ja_ai_dev", source_lang="ja")
+        assert ja_ctx.profile.content_type == "ai_systems", f"Expected ai_systems on mixed JA tech talk, got {ja_ctx.profile.content_type}"
+        ja_sources = {e.source: e.type for e in ja_ctx.term_ledger.entries}
+        assert ja_sources.get("TypeScript") == "framework" and ja_sources.get("Gemini Live API") == "api", f"Bad JA ledger: {ja_sources}"
+        assert "Live" not in ja_sources, f"'Live' inside 'Gemini Live API' must not be misclassified as person: {ja_sources}"
+        ja_plan = create_placeholder_plan([ja_mixed], ja_ctx.term_ledger)
+        assert "TypeScript" not in ja_plan.protected_texts[0] and "Gemini Live API" not in ja_plan.protected_texts[0]
+        ja_res = await tr.translate(ja_mixed, "ja", media_id="yt:ja_ai_dev")
+        print("  Live Mixed-Script JA->VI ->", ja_res.vi_text)
+        assert "TypeScript" in ja_res.vi_text and "Gemini Live API" in ja_res.vi_text and "tác nhân AI" in ja_res.vi_text
     finally:
         await tr.close()
     print("  PASSED!")
@@ -229,12 +242,25 @@ def test_2_ghost_interface_and_weighted_subtitle_paginator_js():
       const rBehind = ex.computeDriftMicroAdjustRate(1.5, 1.5, 0.60);
       if (!(rBehind > 1.5 && rBehind <= 1.5 * 1.12)) throw new Error('Positive drift should speed up smoothly: ' + rBehind);
 
-      // Verify Shadow DOM Ghost Interface markup & YouTube .ytp-right-controls selector presence
-      if (!extCode.includes('.ytp-right-controls') || !extCode.includes('attachShadow({ mode: "open" })') || !extCode.includes('vd-visualizer')) {
-        throw new Error('Shadow DOM Ghost Interface elements missing in content_player_sync.js');
+      // 5. Stateful playedBufS integration across multi-ratechange (1.0x -> 2.0x) and real drift convergence
+      const mockEntry = { bufDurationS: 4.0, playedBufS: 0.0, lastRateCtxTime: 10.0, currentRate: 1.0, anchorVideoPts: 20.0, endAtCtxTime: 14.0 };
+      // Play 1.5s wall time at 1.0x -> 1.5s buffer consumed, 2.5s remaining; switch to 2.0x -> endAtCtxTime must be 11.5 + 2.5/2.0 = 12.75!
+      const updRateSwitch = ex.advanceEntryPlaybackState(mockEntry, 11.5, 21.5, 2.0, true);
+      if (Math.abs(updRateSwitch.remainingBufferS - 2.5) > 1e-4 || Math.abs(mockEntry.endAtCtxTime - 12.75) > 1e-4) {
+        throw new Error('Multi-ratechange remaining buffer math broken: ' + JSON.stringify({ updRateSwitch, mockEntry }));
       }
-      if (!cinCode.includes('attachShadow({ mode: "open" })') || !cinCode.includes('cg-popover')) {
-        throw new Error('Shadow DOM Ghost Interface elements missing in web/cinema.js');
+      // Video stalls for 0.45s while WebAudio keeps playing at 2.0x over 0.25s wall (playedBufS = 1.5 + 0.5 = 2.0s, video at 21.55 -> elapsedVideo=1.55s, drift=-0.45s)
+      const updStall = ex.advanceEntryPlaybackState(mockEntry, 11.75, 21.55, 2.0, false);
+      if (!(updStall.driftSeconds < -0.40 && updStall.nextRate < 2.0)) {
+        throw new Error('Video stall negative drift failed to slow WebAudio: ' + JSON.stringify(updStall));
+      }
+
+      // Verify Shadow DOM Ghost Interface markup, raw <video> fullscreen Top-Layer popover guard & YouTube .ytp-right-controls selector
+      if (!extCode.includes('.ytp-right-controls') || !extCode.includes('attachShadow({ mode: "open" })') || !extCode.includes('vd-visualizer') || !extCode.includes('showPopover')) {
+        throw new Error('Shadow DOM Ghost Interface / Top-Layer fullscreen elements missing in content_player_sync.js');
+      }
+      if (!cinCode.includes('attachShadow({ mode: "open" })') || !cinCode.includes('cg-popover') || !cinCode.includes('showPopover')) {
+        throw new Error('Shadow DOM Ghost Interface / Top-Layer fullscreen elements missing in web/cinema.js');
       }
 
       console.log(JSON.stringify({ pagesCount: pages.length, stitchedCount: stitched.length, hGrace, rBehind }));
@@ -439,26 +465,55 @@ async def test_5_persistent_sqlite_dub_cache_and_seek_job_cancellation():
             assert all(s.cache_hit and s.utterance.tts_ms == 0 for s in segs_rewind)
             assert elapsed_rewind_ms < 25.0, f"SQLite cache hit took too long: {elapsed_rewind_ms:.2f}ms"
 
-            # 5C. Out-of-window Seek Job Cancellation:
-            # Submit an out-of-window far-future job at [10.0s..16.0s], then immediately SEEK to 120.0s!
+            # 5B-2. Mid-scene partial-window rewind (seeking to 5.0s where window contains ONLY Cue 2 + 1 new Cue 3):
+            # Cue 2 MUST still hit SQLite cache (segment-scoped context_hash!), and ONLY Cue 3 invokes TTS!
+            await router.on_seek("web_seek_test", 5.0)
+            segs_partial = await lookahead.process_cues_window(
+                source_id="web_seek_test",
+                source_kind=SourceKind.WEB_EXTENSION,
+                cues=[
+                    cues_scene[1],
+                    SubCue(pts_start=9.0, pts_end=11.8, text="And SQLite caches every dubbed turn cleanly.", lang="en"),
+                ],
+                stitch=False,
+                source_lang="en",
+                dispatch_locally=False,
+            )
+            assert len(segs_partial) == 2
+            assert segs_partial[0].cache_hit is True and segs_partial[1].cache_hit is False
+            assert synth_calls == 3, f"Expected exactly 1 new TTS call for Cue 3 only, got {synth_calls - 2}"
+
+            # 5C. Selective Out-of-Window Seek Job Cancellation (`[playhead - 2s, playhead + window_s]`):
+            # Submit BOTH an out-of-window job [20.0s..24.0s] AND an in-window job [122.0s..126.0s], then SEEK to 120.0s!
             far_job = lookahead.submit_cues_window(
                 source_id="web_seek_test",
                 source_kind=SourceKind.WEB_EXTENSION,
                 cues=[
-                    SubCue(pts_start=10.0, pts_end=13.0, text="First uncached sentence before user jumps ahead.", lang="en"),
-                    SubCue(pts_start=13.2, pts_end=16.0, text="Second uncached sentence that must be cancelled.", lang="en"),
+                    SubCue(pts_start=20.0, pts_end=22.0, text="First uncached sentence before user jumps ahead.", lang="en"),
+                    SubCue(pts_start=22.2, pts_end=24.5, text="Second uncached sentence that must be cancelled.", lang="en"),
+                ],
+                stitch=False,
+                source_lang="en",
+                dispatch_locally=False,
+            )
+            near_job = lookahead.submit_cues_window(
+                source_id="web_seek_test",
+                source_kind=SourceKind.WEB_EXTENSION,
+                cues=[
+                    SubCue(pts_start=122.0, pts_end=125.5, text="In-window sentence right after seek target 120s.", lang="en"),
                 ],
                 stitch=False,
                 source_lang="en",
                 dispatch_locally=False,
             )
             await asyncio.sleep(0.02)
-            # Jump playhead to 120.0s -> [10..16s] is outside [118s .. 140s], so `far_job` MUST be cancelled immediately!
-            await router.on_seek("web_seek_test", 120.0)
-            res_cancelled = await far_job
+            # Jump playhead to 120.0s -> [118s .. 140s]: `far_job` MUST be cancelled while `near_job` MUST survive & emit under `ep_120`!
+            ep_120 = await router.on_seek("web_seek_test", 120.0)
+            res_cancelled, res_survived = await asyncio.gather(far_job, near_job)
             st_la = lookahead.stats()
             print("  Seek cancellation stats:", st_la)
             assert res_cancelled == [] or len(res_cancelled) < 2
+            assert len(res_survived) == 1 and res_survived[0].play_epoch == ep_120, f"In-window job should survive seek: {res_survived}"
             assert st_la["cancelled_jobs"] >= 1, f"Expected cancelled_jobs >= 1 on seek, got {st_la}"
         finally:
             await lookahead.stop_scheduler()

@@ -71,6 +71,37 @@
     return safeBase;
   }
 
+  function advanceEntryPlaybackState(entry, nowCtx, videoCurrentTime, baseRate, rescheduleFuture = false) {
+    const safeBase = normalizePlaybackRate(baseRate);
+    const prevRate = Number.isFinite(entry.currentRate) && entry.currentRate > 0 ? entry.currentRate : safeBase;
+    const lastCtx = Number.isFinite(entry.lastRateCtxTime) ? entry.lastRateCtxTime : nowCtx;
+    const dtWall = Math.max(0, nowCtx - lastCtx);
+    const bufDur = Math.max(0.05, Number(entry.bufDurationS) || 0.05);
+
+    entry.playedBufS = Math.min(bufDur, (Number(entry.playedBufS) || 0) + dtWall * prevRate);
+    entry.lastRateCtxTime = nowCtx;
+    const remBuf = Math.max(0.0, bufDur - entry.playedBufS);
+
+    if (rescheduleFuture) {
+      entry.currentRate = safeBase;
+      entry.endAtCtxTime = nowCtx + remBuf / safeBase;
+      return { nextRate: safeBase, driftSeconds: 0, remainingBufferS: remBuf };
+    }
+
+    const anchorPts = Number.isFinite(entry.anchorVideoPts) ? entry.anchorVideoPts : videoCurrentTime;
+    const elapsedVideoS = videoCurrentTime - anchorPts;
+    const drift = elapsedVideoS - entry.playedBufS;
+    let nextRate = prevRate;
+    if (Math.abs(drift) <= HARD_SYNC_DRIFT_SECONDS) {
+      nextRate = computeDriftMicroAdjustRate(prevRate, safeBase, drift);
+    } else {
+      nextRate = safeBase;
+    }
+    entry.currentRate = nextRate;
+    entry.endAtCtxTime = nowCtx + remBuf / Math.max(nextRate, MIN_PLAYBACK_RATE);
+    return { nextRate, driftSeconds: drift, remainingBufferS: remBuf };
+  }
+
   function splitSubtitleSentenceUnits(text, variant = "vi") {
     const norm = String(text || "").replace(/\s+/g, " ").trim();
     if (!norm) return [];
@@ -190,6 +221,7 @@
     normalizePlaybackRate,
     computeHandoffSchedule,
     computeDriftMicroAdjustRate,
+    advanceEntryPlaybackState,
     paginateSubtitleText,
     calculateSubtitlePageWeight,
     selectWeightedPageIndex,
@@ -234,6 +266,49 @@
       pointer-events: none;
       z-index: 30;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    :host([popover]) {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      margin: 0;
+      padding: 0;
+      border: none;
+      background: transparent;
+      overflow: visible;
+    }
+    #cg-fs-sub {
+      position: absolute;
+      bottom: 9%;
+      left: 50%;
+      transform: translateX(-50%);
+      width: min(86%, 920px);
+      text-align: center;
+      pointer-events: none;
+      display: none;
+    }
+    #cg-fs-sub.visible { display: block; }
+    .cg-fs-box {
+      display: inline-block;
+      padding: 8px 16px;
+      border-radius: 10px;
+      background: rgba(8, 10, 15, 0.80);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+    }
+    .cg-fs-vi {
+      color: #facc15;
+      font-size: clamp(18px, 1.15rem + 0.65vw, 26px);
+      font-weight: 700;
+      line-height: 1.35;
+      text-shadow: 0 2px 6px rgba(0, 0, 0, 0.95);
+    }
+    .cg-fs-orig {
+      color: #cbd5e1;
+      font-size: clamp(13px, 0.85rem + 0.35vw, 18px);
+      margin-top: 4px;
+      line-height: 1.35;
     }
     .cg-btn {
       position: absolute;
@@ -316,7 +391,11 @@
   `;
 
   function ensureCinemaGhostUI() {
-    const box = document.fullscreenElement || document.querySelector(".cinema-video-box");
+    const fsEl = document.fullscreenElement;
+    const isRawVideoFs = !!(fsEl && fsEl.tagName === "VIDEO");
+    const box = (fsEl && fsEl instanceof HTMLElement && !isRawVideoFs)
+      ? fsEl
+      : document.querySelector(".cinema-video-box");
     if (!(box instanceof HTMLElement)) return;
     if (!ghostHost) {
       ghostHost = document.createElement("div");
@@ -350,9 +429,18 @@
               <option value="off">Tắt phụ đề</option>
             </select>
           </div>
+          <div class="cg-row" style="margin-top:4px;margin-bottom:6px;">
+            <button type="button" id="cg-btn-fs" style="width:100%;padding:5px 8px;border-radius:7px;border:1px solid #3f3f46;background:#1c1f28;color:#e2e8f0;font-size:11px;font-weight:600;cursor:pointer;">⛶ Toàn màn hình kèm phụ đề</button>
+          </div>
           <div class="cg-foot">
             <span id="cg-spk">🎭 Sẵn sàng</span>
             <span id="cg-rate">1.0x</span>
+          </div>
+        </div>
+        <div id="cg-fs-sub">
+          <div class="cg-fs-box">
+            <div id="cg-fs-vi" class="cg-fs-vi"></div>
+            <div id="cg-fs-orig" class="cg-fs-orig"></div>
           </div>
         </div>
       `;
@@ -363,12 +451,22 @@
       const chk = ghostShadow.getElementById("cg-chk-dub");
       const vol = ghostShadow.getElementById("cg-vol");
       const subSel = ghostShadow.getElementById("cg-submode");
+      const fsBtn = ghostShadow.getElementById("cg-btn-fs");
 
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         pop.classList.toggle("open");
       });
       pop.addEventListener("click", (e) => e.stopPropagation());
+      fsBtn?.addEventListener("click", () => {
+        const wrapBox = document.querySelector(".cinema-video-box");
+        if (document.fullscreenElement) {
+          document.exitFullscreen?.().catch(() => {});
+        } else {
+          wrapBox?.requestFullscreen?.().catch(() => {});
+        }
+        pop.classList.remove("open");
+      });
       chk.addEventListener("change", () => {
         cinemaDubEnabled = chk.checked;
         btn.classList.toggle("off", !cinemaDubEnabled);
@@ -396,16 +494,27 @@
         }
       });
     }
-    if (ghostHost.parentNode !== box) {
+    if (ghostHost.parentNode !== box && box.tagName !== "VIDEO") {
       if ("moveBefore" in Element.prototype && ghostHost.isConnected) {
         try {
           box.moveBefore(ghostHost, null);
         } catch (_) {
-          box.appendChild(ghostHost);
+          box.insertBefore(ghostHost, null);
         }
       } else {
-        box.appendChild(ghostHost);
+        box.insertBefore(ghostHost, null);
       }
+    }
+    if (isRawVideoFs) {
+      if (!ghostHost.hasAttribute("popover")) ghostHost.setAttribute("popover", "manual");
+      try {
+        ghostHost.showPopover?.();
+      } catch (_) {}
+    } else if (ghostHost.hasAttribute("popover")) {
+      try {
+        ghostHost.hidePopover?.();
+      } catch (_) {}
+      ghostHost.removeAttribute("popover");
     }
   }
 
@@ -533,6 +642,7 @@
     if (!ov) return;
     if (!cinemaDubEnabled || cinemaSubMode === "off" || !activeCinemaSeg) {
       ov.hidden = true;
+      ghostShadow?.getElementById("cg-fs-sub")?.classList.remove("visible");
       lastCinemaSubKey = "hidden";
       return;
     }
@@ -563,11 +673,23 @@
     const pageIdx = selectWeightedPageIndex(bundle.weights, ratio);
     const viTxt = bundle.viPages[pageIdx] || "";
     const origTxt = cinemaSubMode === "bilingual" ? bundle.origPages[pageIdx] || "" : "";
-    const renderKey = `${cinemaSubMode}:${seg.seg_id}:${pageIdx}:${viTxt}:${origTxt}`;
+    const isRawVideoFs = !!(document.fullscreenElement && document.fullscreenElement.tagName === "VIDEO");
+    const renderKey = `${cinemaSubMode}:${isRawVideoFs ? "vfs" : "box"}:${seg.seg_id}:${pageIdx}:${viTxt}:${origTxt}`;
     if (renderKey === lastCinemaSubKey) return;
     lastCinemaSubKey = renderKey;
 
-    ov.hidden = false;
+    ov.hidden = isRawVideoFs;
+    const fsSub = ghostShadow?.getElementById("cg-fs-sub");
+    if (fsSub) {
+      fsSub.classList.toggle("visible", isRawVideoFs);
+      const fsVi = ghostShadow.getElementById("cg-fs-vi");
+      const fsOrig = ghostShadow.getElementById("cg-fs-orig");
+      if (fsVi) fsVi.textContent = seg.speaker_name ? `[${seg.speaker_name}] ${viTxt}` : viTxt;
+      if (fsOrig) {
+        fsOrig.textContent = origTxt;
+        fsOrig.style.display = cinemaSubMode === "bilingual" && origTxt ? "block" : "none";
+      }
+    }
     const spkEl = $("cinemaSubSpeaker");
     if (spkEl) {
       spkEl.textContent = seg.speaker_name || "";
@@ -606,6 +728,7 @@
     setCinemaVisualizer(false);
     const subOverlay = $("cinemaSubOverlay");
     if (subOverlay) subOverlay.hidden = true;
+    ghostShadow?.getElementById("cg-fs-sub")?.classList.remove("visible");
     lastCinemaSubKey = "hidden";
   }
 
@@ -726,6 +849,11 @@
           startTimer: null,
           startAtCtxTime: startAt,
           endAtCtxTime: startAt + wallDur,
+          bufDurationS: seg.audioBuf.duration,
+          playedBufS: 0.0,
+          lastRateCtxTime: startAt,
+          currentRate: handoff.initialPlaybackRate,
+          anchorVideoPts: seg.pts_start,
           playStartTrueTime: seg.pts_start,
           started: false,
           aborted: false,
@@ -737,7 +865,11 @@
           if (entry.aborted || !video || video.paused || !currentSession || !cinemaDubEnabled) return;
           entry.started = true;
           entry.playStartTrueTime = getTruePlayhead(video);
+          entry.anchorVideoPts =
+            Math.abs(entry.playStartTrueTime - seg.pts_start) <= 1.35 ? seg.pts_start : entry.playStartTrueTime;
           entry.startAtCtxTime = audioCtx.currentTime;
+          entry.lastRateCtxTime = audioCtx.currentTime;
+          entry.playedBufS = 0.0;
           playedIds.add(id);
           activeCinemaSeg = seg;
           setMidSideCut(true);
@@ -763,6 +895,7 @@
             setCinemaVisualizer(false);
             const ov = $("cinemaSubOverlay");
             if (ov) ov.hidden = true;
+            ghostShadow?.getElementById("cg-fs-sub")?.classList.remove("visible");
             lastCinemaSubKey = "hidden";
           }
         };
@@ -796,26 +929,11 @@
         continue;
       }
 
-      if (rescheduleFuture) {
-        entry.node.playbackRate.value = baseRate;
-        const elapsedWall = Math.max(0, nowCtx - entry.startAtCtxTime);
-        const remBuf = Math.max(0.05, entry.seg.audioBuf.duration - elapsedWall * baseRate);
-        entry.endAtCtxTime = nowCtx + remBuf / baseRate;
-        continue;
-      }
-
       const curNodeRate = entry.node.playbackRate.value || baseRate;
-      const speedRatio = curNodeRate / baseRate;
-      const elapsedVideo = curTrueT - entry.playStartTrueTime;
-      const elapsedAudioWall = Math.max(0, nowCtx - entry.startAtCtxTime);
-      const elapsedAudioVideoS = (elapsedAudioWall * curNodeRate) / Math.max(speedRatio, 0.25);
-      const drift = elapsedVideo - elapsedAudioVideoS;
-
-      if (Math.abs(drift) <= HARD_SYNC_DRIFT_SECONDS) {
-        const nextRate = computeDriftMicroAdjustRate(curNodeRate, baseRate, drift);
-        if (Math.abs(nextRate - curNodeRate) >= 0.004) {
-          entry.node.playbackRate.value = nextRate;
-        }
+      entry.currentRate = curNodeRate;
+      const upd = advanceEntryPlaybackState(entry, nowCtx, curTrueT, baseRate, rescheduleFuture);
+      if (rescheduleFuture || Math.abs(upd.nextRate - curNodeRate) >= 0.004) {
+        entry.node.playbackRate.value = upd.nextRate;
       }
     }
 
