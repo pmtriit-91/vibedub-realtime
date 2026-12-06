@@ -1231,7 +1231,7 @@ final class BackendManager: @unchecked Sendable {
                let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                (obj["app"] as? String) == "vibedub" {
                 let rel = (obj["release"] as? String) ?? ""
-                st = (rel == "4.0.0") ? .currentReady : .staleVersion
+                st = (rel == "4.1.0") ? .currentReady : .staleVersion
             }
             completion(st)
             session.finishTasksAndInvalidate()
@@ -1311,7 +1311,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             backing: .buffered,
             defer: false
         )
-        window.title = "VibeDub v4.0 — Zero-Delay Cinema & Lồng Tiếng Phim Đa Nguồn"
+        window.title = "VibeDub v4.1 — Zero-Delay Cinema & Lồng Tiếng Phim Đa Nguồn"
         window.minSize = NSSize(width: 860, height: 620)
         window.center()
         window.delegate = self

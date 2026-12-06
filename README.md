@@ -1,23 +1,28 @@
-# VibeDub v4.0 — Zero-Delay Multi-Source Movie Translator & Expressive Vietnamese Dubber
+# VibeDub v4.1 — Zero-Delay Multi-Source Movie Translator & Expressive Vietnamese Dubber
 
 100% free, local-first macOS (Apple Silicon) studio app + Manifest V3 Browser Extension that translates and dubs **any video or movie** — from **English, Chinese, Japanese, and Russian → expressive Vietnamese** — with **`0.0s` perceived lip-sync delay** on Web, Local Movies (`.mp4/.mkv`), IINA/MPV, and HLS App Streams, plus ultra-low-latency Clause-Streaming on Live broadcasts (`< 2.2 GB` RAM on Apple M3).
 
-## What's New in v4.0 — Unified Zero-Delay Architecture
+## What's New in v4.1 — Domain-Intelligent Translation, Ghost Interface & Persistent DubCache
 
-- **Single-Active Exclusive `SourceRouter` (Zero Mode Interference):**
-  - Arbitrates 4 input sources under strict exclusive priority (`CINEMA_OR_MPV (1) > WEB_EXTENSION (2) > APP_HLS_SYNC (3) > LIVE_TAP (4)`).
-  - Guarantees **at most 1 source** emits dubbed audio at any instant, automatically suspends duplicate CoreAudio Live Tap / ducking when Web Extension or Cinema Player is active, flushes stale queues in `0ms` on `seek` / `pause`, and falls back cleanly in `< 300ms` when a tab or player closes.
-- **Browser Extension `VibeDub Web Zero-Delay` (`extension/`, Manifest V3 — `0.0s` Delay on Any Website):**
-  - **Branch A (YouTube, Bilibili, `.vtt/.srt` sites):** Intercepts subtitle tracks + runs **Cue Stitcher** to merge fragmented rolling auto-captions into full sentences while diarizing speaker audio ahead of playhead (`0` Whisper GPU load).
-  - **Branch B (No-Sub / Hardsub Anime, VK, JWPlayer, `hls.js`):** Non-destructively hooks `SourceBuffer.prototype.appendBuffer` to read `+10..25s` future buffered audio without touching native player controls, fullscreen, or video frame rate.
-  - **WebAudio Mid-Side Vocal Cut + Sample-Accurate `AudioContext` Scheduler:** Attenuates center vocals (`-14 dB` on `250 Hz – 3.8 kHz`) while keeping **100% stereo BGM**, scheduling 48kHz Vietnamese dubs right on the `<video>` clock (`|T_dub_play - PTS_speech_start| < 35ms`).
-- **Built-in `VibeDub Cinema Player` + `IINA / mpv` IPC Bridge (`0.0s` Delay from `0.00s`):**
-  - Drag-and-drop `.mp4`, `.mkv`, `.webm`, `.mov` or paste any video URL (`YouTube`, `Bilibili`, `VK`, `.m3u8`).
-  - **`+15s` `10x` AI Scout + `5.1 / 7.1` Center-Channel Split:** Automatically isolates the `FC` (Front Center) dialogue channel on surround `.mkv` movies while preserving **100% of Left/Right/Surround/LFE** music and explosions.
-  - **`integrations/vibedub_mpv.lua`:** Syncs `path`, `time-pos`, `pause`, and `seek` with `IINA` / `mpv` over Unix IPC (`/tmp/vibedub-mpv.sock`).
-- **Closed-App HLS Sync (`Phim 4K.app`, `MuMuPlayer`) + Live Clause-Streaming:**
-  - `AppStreamSniffer` + `AcousticClockLock` (`200 Hz` FFT envelope cross-correlation) locks exact playback `PTS` within **`±15ms`** and detects closed-app Pause/Seek in **`< 80ms`**.
-  - Native Swift `MidSideVocalCutDSP` triggers at **`32ms`** right on speech onset; Live fallback upgrades to stateful `.infer_stream()` (`~115ms` TTFA) + clause coalescing (zero dropped turns) + modular `ExpressiveVietnameseTTS.register_backend()` slot.
+- **`TermLedger` + `__VD_TERM_NNN__` Placeholder Protection + `ContextProfile` + Deterministic `MQM Judge` (`vibedub/term_ledger.py`):**
+  - Freezes enrolled character names, brands, frameworks, APIs/SDKs, and acronyms (`TypeScript`, `FastAPI`, `Gemini Live API`, `CI/CD`, `SQLite`) with placeholders before NMT/LLM translation and restores them cleanly afterward.
+  - Infers domain profile (`ai_systems`, `technical_tutorial`, `entertainment`, `conversation`), auto-patches domain mistranslations (`"agent"` → `"tác nhân AI"` instead of `"tổng đài viên / đại lý"` in AI/tech videos while preserving `"đặc vụ"` in spy/drama films), and scores dubbing isochrony (`> 1.35x` expansion warnings).
+- **In-Player Shadow DOM `Ghost Interface` + Weighted Subtitle Paginator (`extension/`, `web/cinema.js`):**
+  - Injects an encapsulated Shadow DOM control button (inside `.ytp-right-controls` on YouTube and a clean hover pill on generic HTML5 video players & Cinema Player), frosted-glass settings popover (dubbing toggle, volume slider, `vi` / `bilingual` / `off` subtitle mode, animated 3-bar visualizer, live speaker/pronoun badge), and fullscreen-compatible subtitle overlay.
+  - Layout-aware multi-page subtitle paginator (`paginateSubtitleText` + `selectWeightedPageIndex`) splits long stitched sentences into crisp 1–2 line pages and turns pages proportionally to elapsed segment time.
+- **Grammar-Aware `Cue Stitcher` Upgrade (`vibedub/lookahead_engine.py`, `extension/content_player_sync.js`):**
+  - Deduplicates rolling YouTube auto-captions, blocks mid-phrase splits across the 120+ `INCOMPLETE_ENDINGS` set (prepositions, pronouns, conjunctions, auxiliaries) and weak commas (`< 3.0s` gap), and merges `< 5`-word orphan fragments within `1.5s`.
+- **Handoff Grace (`1200ms`) + `video.playbackRate` Sync (`0.5x..2.5x`) + Punctuation-Aware `RateEstimator` (`vibedub/rate_estimator.py`):**
+  - Accounts for internal comma (`0.12s`) and strong-stop (`0.22s`) pauses plus `translationExpansionRatio` before TTS synthesis, prevents overlapping/clipped adjacent dubs via `<= 1.2s` handoff grace + micro-catchup, and tracks `ratechange` (`1.25x`, `1.5x`, `2.0x`) with smooth micro-drift recovery (`±12%`, `0.18s` deadband).
+- **Persistent SQLite `DubCache` + Out-of-Window Seek Job Cancellation (`vibedub/dub_cache.py`):**
+  - Stores translated turns and synthesized 48kHz WAV blobs in a bounded WAL SQLite cache (`.vibedub_cache.sqlite3`, auto-pruned by TTL and max MB) keyed by `(media_key, segment_key, context_hash, voice_id, speed_bucket)` for **`0ms` instant hits** on rewind/re-watch, and cancels out-of-window synthesis tasks immediately on `SEEK`.
+
+## Core v4.0 Unified Zero-Delay Architecture
+
+- **Single-Active Exclusive `SourceRouter`:** Arbitrates `CINEMA_OR_MPV (1) > WEB_EXTENSION (2) > APP_HLS_SYNC (3) > LIVE_TAP (4)` with zero double-speaking and `< 300ms` fallback.
+- **Browser Extension `VibeDub Web Zero-Delay` (`extension/`, Manifest V3):** Branch A (Subtitle Cue Stitcher + ONNX speaker diarization with `0` Whisper GPU load) + Branch B (`SourceBuffer.prototype.appendBuffer` `+10..25s` future audio lookahead) + WebAudio Mid-Side Vocal Cut (`-14 dB` center vocals, `100%` stereo BGM).
+- **Built-in `VibeDub Cinema Player` + `IINA / mpv` IPC Bridge:** `+15s` `10x` AI Scout + `5.1 / 7.1` Front-Center dialogue split + `integrations/vibedub_mpv.lua`.
+- **Closed-App HLS Sync + Live Clause-Streaming:** `AppStreamSniffer` + `AcousticClockLock` (`±15ms` lock, `< 80ms` pause/seek) + native Swift `32ms` `MidSideVocalCutDSP` + stateful `.infer_stream()` (`~115ms` TTFA) + modular `ExpressiveVietnameseTTS.register_backend()`.
 
 ## Setup & Build
 
@@ -26,7 +31,7 @@
 uv venv --python 3.12 .venv
 uv pip install --python .venv/bin/python -r requirements.txt
 
-# 2. Compile native macOS VibeDub.app (v4.0)
+# 2. Compile native macOS VibeDub.app (v4.1)
 bash native/build_app.sh
 
 # 3. Launch VibeDub
@@ -46,6 +51,9 @@ cp integrations/vibedub_mpv.lua ~/.config/mpv/scripts/
 ## Verification Test Suites
 
 ```bash
+# v4.1 end-to-end verification: TermLedger + MQM Judge, Ghost Interface & Paginator, Grammar Cue Stitcher, RateEstimator, SQLite DubCache & Seek Cancellation
+HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v4_1_livetube_gems
+
 # v4 SourceRouter priority arbitration, <300ms fallback, seek flush & ±15ms AcousticClockLock
 HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v4_router
 

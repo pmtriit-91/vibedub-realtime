@@ -15,6 +15,8 @@ async function getSettings() {
     sourceLang: "auto",
     vocalCut: true,
     showWebSub: true,
+    subMode: "bilingual",
+    dubVolume: 1.0,
   };
   const stored = await chrome.storage.local.get(defaults);
   return { ...defaults, ...stored };
@@ -121,6 +123,24 @@ chrome.runtime.onConnect.addListener((port) => {
       port.postMessage({ type: "settings", settings, sourceId });
       return;
     }
+    if (msg?.type === "content_set_settings" && msg.patch) {
+      const next = { ...settings, ...msg.patch };
+      if (typeof msg.patch.subMode === "string") {
+        next.showWebSub = msg.patch.subMode !== "off";
+      } else if (typeof msg.patch.showWebSub === "boolean") {
+        next.subMode = msg.patch.showWebSub ? (next.subMode === "off" ? "bilingual" : next.subMode) : "off";
+      }
+      await chrome.storage.local.set(next);
+      const { backendOnline = false } = await chrome.storage.session.get("backendOnline");
+      await updateBadge(next.enabled, !!backendOnline);
+      for (const { port: p, closeSocket } of activeBridges.values()) {
+        try {
+          p.postMessage({ type: "settings", settings: next });
+          if (!next.enabled) closeSocket();
+        } catch (_) {}
+      }
+      return;
+    }
     if (!settings.enabled) return;
 
     await ensureSocket();
@@ -169,7 +189,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     }
 
     if (message?.type === "popup_set_settings") {
-      const next = { ...(await getSettings()), ...(message.patch || {}) };
+      const cur = await getSettings();
+      const patch = { ...(message.patch || {}) };
+      if (typeof patch.showWebSub === "boolean" && !patch.subMode) {
+        patch.subMode = patch.showWebSub ? (cur.subMode === "off" ? "bilingual" : cur.subMode) : "off";
+      }
+      const next = { ...cur, ...patch };
       await chrome.storage.local.set(next);
       const { backendOnline = false } = await chrome.storage.session.get("backendOnline");
       await updateBadge(next.enabled, !!backendOnline);

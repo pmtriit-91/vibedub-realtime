@@ -233,7 +233,7 @@ async def lifespan(app: FastAPI):
             await state.broadcast_ui({
                 "type": "loading",
                 "ready": True,
-                "message": "Sẵn sàng lồng tiếng Zero-Delay v4.0 (Web · Cinema · MPV · App Sync · Live)!",
+                "message": "Sẵn sàng lồng tiếng Zero-Delay v4.1 (Web · Cinema · MPV · App Sync · Live)!",
                 "warmup": info,
                 "voices": state.pipeline.tts.list_voices(state.config.tts_engine),
                 "router": state.router.snapshot(),
@@ -250,11 +250,12 @@ async def lifespan(app: FastAPI):
     await state.mpv.stop()
     await state.sniffer.close()
     await state.lookahead.stop_scheduler()
+    state.lookahead.dub_cache.close()
     await state.router.stop_watchdog()
     await state.pipeline.close()
 
 
-app = FastAPI(title="VibeDub Zero-Delay Unified Server v4.0", lifespan=lifespan)
+app = FastAPI(title="VibeDub Zero-Delay Unified Server v4.1", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -276,6 +277,7 @@ async def health():
         "native_audio_connected": state.audio_client is not None,
         "active_badge": state.router.active_badge,
         "router": state.router.snapshot(),
+        "lookahead": state.lookahead.stats(),
     }
 
 
@@ -292,6 +294,7 @@ async def status():
         "native_audio_connected": state.audio_client is not None,
         "active_badge": state.router.active_badge,
         "router": state.router.snapshot(),
+        "lookahead": state.lookahead.stats(),
         "cinema": state.cinema.current_media.to_dict() if state.cinema.current_media else None,
         "sniffer_active": state.sniffer.is_active,
         "config": state.config.to_dict(),
@@ -359,6 +362,9 @@ async def update_cast_character(body: dict):
     )
     if updated is None:
         return JSONResponse({"ok": False, "error": f"Không tìm thấy nhân vật {speaker_id}"}, status_code=404)
+
+    if updated.get("name"):
+        state.pipeline.translator.register_character_names([str(updated["name"])])
 
     if prev_gender is not None and updated.get("gender") != prev_gender:
         state.pipeline.translator.relationships.clear_auto_for_speaker(speaker_id)
@@ -792,15 +798,13 @@ async def ws_web_lookahead(ws: WebSocket):
                 if len(pcm_16k) >= 1600:
                     state.lookahead.store_speaker_audio(sid, pts_off, pcm_16k)
                     if not bool(hdr.get("diarize_only", False)):
-                        asyncio.create_task(
-                            state.lookahead.process_audio_window(
-                                source_id=sid,
-                                source_kind=SourceKind.WEB_EXTENSION,
-                                pts_offset_s=pts_off,
-                                pcm_16k=pcm_16k,
-                                source_lang=hdr.get("source_lang"),
-                                dispatch_locally=False,
-                            )
+                        state.lookahead.submit_audio_window(
+                            source_id=sid,
+                            source_kind=SourceKind.WEB_EXTENSION,
+                            pts_offset_s=pts_off,
+                            pcm_16k=pcm_16k,
+                            source_lang=hdr.get("source_lang"),
+                            dispatch_locally=False,
                         )
                 continue
 
@@ -894,15 +898,13 @@ async def ws_web_lookahead(ws: WebSocket):
                 if len(pcm_16k) >= 1600:
                     state.lookahead.store_speaker_audio(sid, pts_off, pcm_16k)
                     if not bool(data.get("diarize_only", False)):
-                        asyncio.create_task(
-                            state.lookahead.process_audio_window(
-                                source_id=sid,
-                                source_kind=SourceKind.WEB_EXTENSION,
-                                pts_offset_s=pts_off,
-                                pcm_16k=pcm_16k,
-                                source_lang=data.get("source_lang"),
-                                dispatch_locally=False,
-                            )
+                        state.lookahead.submit_audio_window(
+                            source_id=sid,
+                            source_kind=SourceKind.WEB_EXTENSION,
+                            pts_offset_s=pts_off,
+                            pcm_16k=pcm_16k,
+                            source_lang=data.get("source_lang"),
+                            dispatch_locally=False,
                         )
 
             elif mtype == "cues_window":
@@ -949,17 +951,15 @@ async def ws_web_lookahead(ws: WebSocket):
                     pcm_slice = await asyncio.to_thread(decode_media_bytes_to_16k, base64.b64decode(data["media_b64"]))
 
                 if cues:
-                    asyncio.create_task(
-                        state.lookahead.process_cues_window(
-                            source_id=sid,
-                            source_kind=SourceKind.WEB_EXTENSION,
-                            cues=cues,
-                            window_pcm_16k=pcm_slice,
-                            window_pts_offset_s=pcm_off,
-                            stitch=bool(data.get("stitch", True)),
-                            source_lang=sub_lang,
-                            dispatch_locally=False,
-                        )
+                    state.lookahead.submit_cues_window(
+                        source_id=sid,
+                        source_kind=SourceKind.WEB_EXTENSION,
+                        cues=cues,
+                        window_pcm_16k=pcm_slice,
+                        window_pts_offset_s=pcm_off,
+                        stitch=bool(data.get("stitch", True)),
+                        source_lang=sub_lang,
+                        dispatch_locally=False,
                     )
     except WebSocketDisconnect:
         pass

@@ -587,7 +587,7 @@
         state.nativeConnected = !!msg.native_audio_connected;
         state.cast = msg.cast || [];
         state.relationships = msg.relationships || [];
-        $("statusMessage").textContent = msg.stage || (state.ready ? "Sẵn sàng lồng tiếng Zero-Delay v4.0!" : "Đang nạp AI...");
+        $("statusMessage").textContent = msg.stage || (state.ready ? "Sẵn sàng lồng tiếng Zero-Delay v4.1!" : "Đang nạp AI...");
         if (msg.active_badge) renderRouterBadge(msg.active_badge);
         syncUIWithConfig(msg.config);
         renderVoiceOptions(msg.voices);

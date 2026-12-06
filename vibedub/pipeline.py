@@ -10,6 +10,7 @@ import numpy as np
 from .asr import ASRResult, MLXWhisperASR
 from .audio_analysis import AcousticProfile, analyze_utterance
 from .config import DubConfig, EMOTION_LABELS_VI
+from .rate_estimator import estimate_rate_details
 from .speaker_tracker import SpeakerMatch, SpeakerTracker
 from .translator import FilmTranslator
 from .tts_engine import ExpressiveVietnameseTTS
@@ -186,7 +187,7 @@ class RealtimeDubPipeline:
         )
 
         self._ready = True
-        await _emit("Sẵn sàng lồng tiếng Zero-Delay v4.0 (Bám vai & Khớp miệng 0.0s)!")
+        await _emit("Sẵn sàng lồng tiếng Zero-Delay v4.1 (Bám vai & Khớp miệng 0.0s)!")
         return {
             "asr_warmup_s": round(asr_t, 2),
             "speaker_warmup_s": round(spk_t, 2),
@@ -322,30 +323,34 @@ class RealtimeDubPipeline:
         rms, prob = self.feed_pcm_16k(pcm_f32)
         return rms, prob, self.vad.in_speech, self.vad.speech_started_in_last_feed
 
-    def _compute_sync_speed(self, vi_text: str, acoustic: AcousticProfile, backlog: int) -> float:
+    def _compute_sync_speed(
+        self,
+        vi_text: str,
+        acoustic: AcousticProfile,
+        backlog: int,
+        source_text: str = "",
+    ) -> float:
         base = float(self.config.speech_speed_base)
         if not self.config.auto_time_sync:
             return base
         words = max(len(vi_text.split()), 1)
         if words <= 3 and backlog == 0:
             return 0.96
-        body = vi_text[:-1] if len(vi_text) > 1 else ""
-        n_pauses = body.count(",") + body.count(";") + body.count(".") + body.count("?") + body.count("!")
-        # Calibrated to VieNeu v3 Nano actual pace (~3.05 words/s + ~0.22s per internal comma/clause pause)
-        est_vi_dur = (words / 3.05) + (n_pauses * 0.22)
-        target_budget = max(acoustic.duration_s * 0.90, 0.72)
-        ratio = est_vi_dur / target_budget
-        if ratio > 1.02:
-            desired = max(base, min(ratio, 1.44))
-        elif ratio < 0.68:
+        est = estimate_rate_details(
+            translated_text=vi_text,
+            segment_duration_seconds=max(acoustic.duration_s, 0.72),
+            source_text=source_text,
+            base_speed_multiplier=base,
+            enabled=True,
+            syllables_per_second=3.25,
+            chars_per_second=13.5,
+            target_duration_ratio=0.92,
+            backlog=backlog,
+        )
+        desired = est.speed_multiplier
+        if backlog == 0 and est.speedup_percent == 0 and est.estimated_duration_seconds < est.target_duration_seconds * 0.68:
             desired = max(0.95, base * 0.94)
-        else:
-            desired = base
-        if backlog >= 2:
-            desired *= 1.12
-        elif backlog == 1:
-            desired *= 1.05
-        return float(np.clip(desired, 0.92, 1.46))
+        return float(np.clip(desired, 0.92, 1.48))
 
     def _profile_and_embed_sync(self, audio: np.ndarray) -> tuple[AcousticProfile, Optional[np.ndarray]]:
         """Read-only CPU feature extraction run concurrently with Metal GPU ASR (zero state mutation)."""
@@ -464,7 +469,8 @@ class RealtimeDubPipeline:
             energy_norm=acoustic.energy_norm,
         )
 
-        # 3. Context-Aware Relationship Translation + Emotion Fusion
+        enrolled_names = [c["name"] for c in self.speakers.list_characters()]
+        # 3. Context-Aware Relationship Translation + TermLedger Protection + Emotion Fusion
         tr_res = await self.translator.translate(
             text=asr_res.text,
             source_lang=asr_res.language,
@@ -480,6 +486,7 @@ class RealtimeDubPipeline:
             addressee_gender=addressee_gender,
             manual_pronoun_self=manual_self,
             manual_pronoun_addr=manual_addr,
+            enrolled_names=enrolled_names,
         )
         if not tr_res.vi_text:
             return None
@@ -490,7 +497,9 @@ class RealtimeDubPipeline:
         total_backlog = item.backlog + self._synth_queue.qsize()
         if age_s > 1.8:
             total_backlog = max(total_backlog, 2)
-        target_speed = self._compute_sync_speed(tr_res.vi_text, acoustic_for_tts, total_backlog)
+        target_speed = self._compute_sync_speed(
+            tr_res.vi_text, acoustic_for_tts, total_backlog, source_text=asr_res.text
+        )
         max_dur_budget: Optional[float] = None
         if self.config.auto_time_sync:
             slack = 0.88 if total_backlog >= 2 else (0.92 if total_backlog == 1 else 0.96)

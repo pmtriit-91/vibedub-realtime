@@ -6,13 +6,20 @@ import re
 import ssl
 import time
 from collections import OrderedDict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 import certifi
 import httpx
 
 from .audio_analysis import AcousticProfile
+from .term_ledger import (
+    TranslationContextAnalysis,
+    analyze_translation_context,
+    create_placeholder_plan,
+    judge_and_patch_translations,
+    restore_placeholders,
+)
 
 
 @dataclass
@@ -37,6 +44,12 @@ class TranslationResult:
     latency_s: float
     engine_used: str
     pronoun_pair: str = ""
+    quality_score: int = 100
+    quality_issues: list[dict] = field(default_factory=list)
+    expansion_ratio: float = 1.0
+    domain_profile: str = "conversation"
+    context_hash: str = ""
+    patched: bool = False
 
 
 @dataclass
@@ -946,7 +959,9 @@ def _naturalize_vietnamese_dialogue(
         return ""
 
     # Normalize Google Translate all-words Title-Case artifacts per sentence ("Em Yêu Anh!" -> "Em yêu anh!")
+    # while preserving proper nouns/frameworks that already carry uppercase letters in `source_text`.
     if not re.search(r"[A-Z]{2,}", source_text):
+        src_cased_words = {re.sub(r"[^\w.]", "", w) for w in source_text.split() if any(ch.isupper() for ch in w)}
         sent_parts = re.split(r"([\.\!\?…]+(?:\s+|$))", t)
         norm_parts: list[str] = []
         for idx_p, part in enumerate(sent_parts):
@@ -954,7 +969,11 @@ def _naturalize_vietnamese_dialogue(
                 s_str = part.strip()
                 w_alpha = [re.sub(r"[^\w]", "", w) for w in s_str.split()]
                 w_alpha = [w for w in w_alpha if w and w[0].isalpha()]
-                if 2 <= len(w_alpha) <= 6 and all(w[0].isupper() for w in w_alpha):
+                if (
+                    2 <= len(w_alpha) <= 6
+                    and all(w[0].isupper() for w in w_alpha)
+                    and not any(w in src_cased_words for w in w_alpha)
+                ):
                     s_str = s_str[0].upper() + s_str[1:].lower()
                 norm_parts.append(s_str)
             else:
@@ -1011,7 +1030,7 @@ def _naturalize_vietnamese_dialogue(
     t = re.sub(r"\s+", " ", t).strip()
 
     t = re.sub(
-        r"(^|[\.\!\?]\s+)([a-zàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ])",
+        r"(^|[\.\!\?]\s+)([a-zàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ])(?![a-z0-9]*[A-Z])",
         lambda m: m.group(1) + m.group(2).upper(),
         t,
     )
@@ -1060,7 +1079,14 @@ class FilmTranslator:
         )
         self._history: deque[tuple[str, str, str]] = deque(maxlen=6)
         self._raw_cache: OrderedDict[tuple[str, str], str] = OrderedDict()
+        self._enrolled_names: set[str] = set()
         self.relationships = RelationshipTracker()
+
+    def register_character_names(self, names: list[str]) -> None:
+        for nm in names:
+            clean = (nm or "").strip()
+            if clean:
+                self._enrolled_names.add(clean)
 
     async def close(self) -> None:
         await self._web_client.aclose()
@@ -1083,6 +1109,7 @@ class FilmTranslator:
         self._history.clear()
         if clear_relationships:
             self.relationships.clear()
+            self._enrolled_names.clear()
 
     async def list_ollama_models(self) -> list[str]:
         try:
@@ -1256,11 +1283,18 @@ class FilmTranslator:
         addressee_gender: Optional[str] = None,
         manual_pronoun_self: str = "",
         manual_pronoun_addr: str = "",
+        enrolled_names: Optional[list[str]] = None,
+        media_id: str = "live",
     ) -> TranslationResult:
         t0 = time.time()
         clean_src = text.strip()
         if not clean_src:
             return TranslationResult("", source_lang, "", "neutral", "", 0.0, engine)
+
+        cand_names = list(self._enrolled_names)
+        for nm in (speaker_name, addressee_name, *(enrolled_names or [])):
+            if nm:
+                cand_names.append(nm)
 
         eff_gender = speaker_gender or (acoustic.gender if acoustic else "female")
         pair = self.relationships.resolve(
@@ -1279,6 +1313,17 @@ class FilmTranslator:
             emo, cue = _detect_emotion_and_cue(clean_src, clean_src, acoustic)
             return TranslationResult(clean_src, "vi", clean_src, emo, cue, 0.0, "passthrough", pair.label)
 
+        # v4.1 TermLedger + ContextProfile + Placeholder Protection (__VD_TERM_NNN__)
+        ctx_texts = [src_h for _, src_h, _ in self._history] + [clean_src]
+        ctx_analysis = analyze_translation_context(
+            texts=ctx_texts,
+            media_id=media_id,
+            source_lang=source_lang,
+            enrolled_names=cand_names,
+        )
+        ph_plan = create_placeholder_plan([clean_src], ctx_analysis.term_ledger)
+        protected_src = ph_plan.protected_texts[0]
+
         llm_emo: Optional[str] = None
         used = engine
         vi_text = ""
@@ -1286,17 +1331,26 @@ class FilmTranslator:
         if engine == "ollama":
             try:
                 vi_text, llm_emo = await self._translate_ollama(
-                    clean_src, source_lang, ollama_model, pair, speaker_name, addressee_name
+                    protected_src, source_lang, ollama_model, pair, speaker_name, addressee_name
                 )
             except Exception:
                 used = "cinema_fast (fallback)"
-                vi_text = await self._translate_gtrans(clean_src, source_lang)
+                vi_text = await self._translate_gtrans(protected_src, source_lang)
         else:
-            vi_text = await self._translate_gtrans(clean_src, source_lang)
+            vi_text = await self._translate_gtrans(protected_src, source_lang)
 
+        vi_text = restore_placeholders(vi_text, ph_plan.placeholders)
         vi_text = _naturalize_vietnamese_dialogue(
             vi_text, source_text=clean_src, source_lang=source_lang, pair=pair, speaker_gender=eff_gender
         )
+        judged_list, _ = judge_and_patch_translations(
+            source_texts=[clean_src],
+            translated_texts=[vi_text],
+            analysis=ctx_analysis,
+            durations_s=[acoustic.duration_s if acoustic else None],
+        )
+        judged = judged_list[0]
+        vi_text = judged.translated_text
         emotion, inline_cue = _detect_emotion_and_cue(clean_src, vi_text, acoustic, llm_emo)
 
         if vi_text:
@@ -1311,6 +1365,12 @@ class FilmTranslator:
             latency_s=round(time.time() - t0, 3),
             engine_used=used,
             pronoun_pair=pair.label,
+            quality_score=judged.quality_score,
+            quality_issues=[iss.to_dict() for iss in judged.quality_issues],
+            expansion_ratio=judged.expansion_ratio,
+            domain_profile=ctx_analysis.profile.content_type,
+            context_hash=ctx_analysis.context_hash,
+            patched=judged.patched,
         )
 
     @staticmethod
@@ -1416,16 +1476,35 @@ class FilmTranslator:
         ollama_model: str = "qwen2.5:1.5b",
         pronoun_style: str = "auto",
         window_size: int = 7,
+        enrolled_names: Optional[list[str]] = None,
+        media_id: str = "batch",
+        context_analysis: Optional[TranslationContextAnalysis] = None,
     ) -> list[TranslationResult]:
         """
-        v4.0 Multi-Turn Sliding Batch Scene Translator (Lookahead `+10..20s`):
+        v4.1 Multi-Turn Sliding Batch Scene Translator (Lookahead `+10..20s`):
         1. Pre-scans upcoming turns in the scene window to lock dyadic kinship/gender pronouns
            BEFORE translating Turn 1 (so even Turn 1 gets `Em → Anh` when Turn 2 says `お兄ちゃん`!).
-        2. Translates 5–8 dialogue turns in ONE hedged HTTP round-trip (~115ms for the whole scene!),
-           preserving cross-sentence discourse context (`好きな子` = 'người mình thích', pro-drop subjects).
+        2. Protects proper nouns, character names, brands, frameworks & APIs/SDKs via `__VD_TERM_NNN__`,
+           translates 5–8 dialogue turns in ONE hedged HTTP round-trip (~115ms), and runs deterministic MQM Judge.
         """
         if not turns:
             return []
+
+        all_cand_names = list(self._enrolled_names) + list(enrolled_names or [])
+        for t_item in turns:
+            if t_item.speaker_name:
+                all_cand_names.append(t_item.speaker_name)
+            if t_item.addressee_name:
+                all_cand_names.append(t_item.addressee_name)
+
+        if context_analysis is None:
+            all_src_texts = [src_h for _, src_h, _ in self._history] + [t.text.strip() for t in turns if t.text.strip()]
+            context_analysis = analyze_translation_context(
+                texts=all_src_texts,
+                media_id=media_id,
+                source_lang=source_lang,
+                enrolled_names=all_cand_names,
+            )
 
         results: list[TranslationResult] = []
         win = max(int(window_size), 1)
@@ -1531,18 +1610,22 @@ class FilmTranslator:
             lang_map = {"en": "en", "zh": "zh-CN", "ja": "ja", "ru": "ru", "auto": "auto"}
             sl = lang_map.get(shared_lang, "auto")
 
+            raw_src_window = [item.text.strip() for item, _, _, _, _ in normalized_items]
+            ph_plan = create_placeholder_plan(raw_src_window, context_analysis.term_ledger)
+
             non_empty_indices: list[int] = []
             queries: list[str] = []
             for idx_b, (item, eff_g, lang_i, _, _) in enumerate(normalized_items):
                 clean_s = item.text.strip()
                 if not clean_s or lang_i == "vi":
                     continue
+                protected_s = ph_plan.protected_texts[idx_b]
                 if lang_i == "ja":
-                    q = _preprocess_japanese_source(clean_s)
+                    q = _preprocess_japanese_source(protected_s)
                 elif lang_i == "en":
-                    q = _preprocess_english_source(clean_s)
+                    q = _preprocess_english_source(protected_s)
                 else:
-                    q = clean_s
+                    q = protected_s
                 non_empty_indices.append(idx_b)
                 queries.append(q)
 
@@ -1550,8 +1633,30 @@ class FilmTranslator:
             raw_map = dict(zip(non_empty_indices, raw_vis))
             per_item_lat = round((time.time() - t0) / max(len(batch), 1), 3)
 
+            naturalized_vis: list[str] = []
+            batch_durations: list[Optional[float]] = []
             for idx_b, (item, eff_g, lang_i, _, _) in enumerate(normalized_items):
-                clean_s = item.text.strip()
+                clean_s = raw_src_window[idx_b]
+                pair = pairs[idx_b]
+                batch_durations.append(item.acoustic.duration_s if item.acoustic else None)
+                if not clean_s or lang_i == "vi":
+                    naturalized_vis.append(clean_s)
+                    continue
+                vi_raw = restore_placeholders(raw_map.get(idx_b, ""), ph_plan.placeholders)
+                vi_clean = _naturalize_vietnamese_dialogue(
+                    vi_raw, source_text=clean_s, source_lang=lang_i, pair=pair, speaker_gender=eff_g
+                )
+                naturalized_vis.append(vi_clean)
+
+            judged_batch, _ = judge_and_patch_translations(
+                source_texts=raw_src_window,
+                translated_texts=naturalized_vis,
+                analysis=context_analysis,
+                durations_s=batch_durations,
+            )
+
+            for idx_b, (item, eff_g, lang_i, _, _) in enumerate(normalized_items):
+                clean_s = raw_src_window[idx_b]
                 pair = pairs[idx_b]
                 if not clean_s:
                     results.append(TranslationResult("", lang_i, "", "neutral", "", 0.0, "cinema_batch"))
@@ -1561,23 +1666,27 @@ class FilmTranslator:
                     results.append(TranslationResult(clean_s, "vi", clean_s, emo, cue, 0.0, "passthrough", pair.label))
                     continue
 
-                vi_raw = raw_map.get(idx_b, "")
-                vi_clean = _naturalize_vietnamese_dialogue(
-                    vi_raw, source_text=clean_s, source_lang=lang_i, pair=pair, speaker_gender=eff_g
-                )
-                emo, cue = _detect_emotion_and_cue(clean_s, vi_clean, item.acoustic)
-                if vi_clean:
-                    self._history.append((item.speaker_name, clean_s, vi_clean))
+                judged = judged_batch[idx_b]
+                vi_final = judged.translated_text
+                emo, cue = _detect_emotion_and_cue(clean_s, vi_final, item.acoustic)
+                if vi_final:
+                    self._history.append((item.speaker_name, clean_s, vi_final))
                 results.append(
                     TranslationResult(
                         source_text=clean_s,
                         source_lang=lang_i,
-                        vi_text=vi_clean,
+                        vi_text=vi_final,
                         emotion=emo,
                         inline_cue=cue,
                         latency_s=per_item_lat,
                         engine_used="cinema_batch",
                         pronoun_pair=pair.label,
+                        quality_score=judged.quality_score,
+                        quality_issues=[iss.to_dict() for iss in judged.quality_issues],
+                        expansion_ratio=judged.expansion_ratio,
+                        domain_profile=context_analysis.profile.content_type,
+                        context_hash=context_analysis.context_hash,
+                        patched=judged.patched,
                     )
                 )
 

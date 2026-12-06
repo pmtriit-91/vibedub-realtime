@@ -1,35 +1,43 @@
-# VibeDub v4.0 — Dịch & Lồng Tiếng Phim Zero-Delay Đa Nguồn (100% Free Local cho macOS)
+# VibeDub v4.1 — Dịch & Lồng Tiếng Phim Zero-Delay Đa Nguồn (100% Free Local cho macOS)
 
-Hệ thống dịch bối cảnh, bám vai từng nhân vật và lồng tiếng Việt giàu cảm xúc cho Apple Silicon (`macOS arm64`, ăn chưa tới **`< 2.2 GB RAM`**) với kiến trúc **Zero-Delay Đa Nguồn Hợp Nhất (`0.0 giây` độ trễ cảm nhận — khớp miệng tức thì)**.
+Hệ thống dịch bối cảnh thông minh, bám vai từng nhân vật và lồng tiếng Việt giàu cảm xúc cho Apple Silicon (`macOS arm64`, ăn chưa tới **`< 2.2 GB RAM`**) với kiến trúc **Zero-Delay Đa Nguồn Hợp Nhất (`0.0 giây` độ trễ cảm nhận — khớp miệng tức thì)**.
+
+## Điểm Mới Nổi Bật Trên Bản v4.1
+
+1. **Bảo Vệ Thuật Ngữ `TermLedger` + Tự Chấm Sửa Lỗi Dịch `MQM Judge`:**
+   - Tự động đóng băng tên nhân vật, thương hiệu, framework, `API/SDK` (`TypeScript`, `FastAPI`, `Gemini Live API`, `CI/CD`, `SQLite`) bằng thẻ `__VD_TERM_NNN__` trước khi dịch để không bao giờ bị dịch méo tên riêng.
+   - Tự nhận diện ngữ cảnh (`ai_systems`, `technical_tutorial`, `entertainment`, `conversation`) và tự sửa lỗi dịch sai chuyên ngành (ví dụ trong video lập trình/AI: `"agent"` → **`"tác nhân AI"`** thay vì *"tổng đài viên / đại lý"*, còn trong phim hành động vẫn giữ chuẩn *"đặc vụ"*).
+2. **Nút Điều Khiển Nổi Trong Khung Phim (`Shadow DOM Ghost Interface`) & Phân Trang Phụ Đề Thông Minh:**
+   - Gắn trực tiếp nút tai nghe ngay thanh công cụ dưới của **YouTube** (`.ytp-right-controls`) và nút thu gọn tinh tế trên mọi trình phát video HTML5 / **Rạp Chiếu Cinema** (hỗ trợ trọn vẹn khi phóng **Toàn màn hình Fullscreen**).
+   - Bảng kính mờ tùy chỉnh nhanh: bật/tắt lồng tiếng, thanh kéo âm lượng, chế độ phụ đề (`Song ngữ` / `Chỉ Tiếng Việt` / `Tắt`), cột sóng nhạc 3 thanh và huy hiệu nhân vật đang nói.
+   - Bộ chia trang phụ đề tự động ngắt câu dài thành từng trang gọn 1–2 dòng và lật trang mượt theo đúng tiến độ câu nói.
+3. **Khâu Câu Theo Ngữ Pháp (`Grammar-Aware Cue Stitcher`) & Chống Đè Câu (`1.2s Handoff Grace` + Đồng Bộ Tua Nhanh `0.5x..2.5x`):**
+   - Khử lặp phụ đề tự động YouTube, chặn ngắt câu giữa chừng tại hơn 120 giới từ/đại từ/liên từ và dấu phẩy ngắn (`< 3.0s`), tự gộp các mảnh câu cụt `< 5` từ.
+   - Tự nhường nhịp nối câu `<= 1.2s` để hai câu sát nhau không bao giờ đè tiếng hoặc cụt chữ cuối, đồng thời bám mượt tốc độ xem video `1.25x`, `1.5x`, `2.0x`!
+4. **Bộ Nhớ Đệm SQLite Bền Vững (`0ms` Khi Tua Lại) & Hủy Tác Vụ Ngoài Vùng Tua (`SEEK`):**
+   - Lưu bản dịch & âm thanh đã tổng hợp vào `.vibedub_cache.sqlite3` (tự dọn theo dung lượng & thời hạn) giúp tua lại xem cảnh cũ phát ngay trong **`0ms`** không tốn GPU, và hủy tức thì các tác vụ nằm ngoài cửa sổ đang xem khi tua nhảy cóc.
 
 ## 4 Chế Độ Tự Động Hợp Nhất (Không Bao Giờ Chồng Chéo Tiếng)
 
-Bộ điều phối `SourceRouter` tự động khóa độc quyền **đúng 1 nguồn đang xem** theo thứ tự ưu tiên và hiện huy hiệu ngay thanh trên cùng:
+Bộ điều phối `SourceRouter` tự động khóa độc quyền **đúng 1 nguồn đang xem** theo thứ tự ưu tiên:
 
 1. **`🟢 Cinema Player 0.0s` / `IINA · MPV` (Ưu tiên 1 — File `.mp4/.mkv` & Link phim):**
-   - Chuyển sang tab **🎬 Rạp Chiếu Zero-Delay (0.0s)** ngay trong `VibeDub.app`, kéo thả file `.mp4`, `.mkv`, `.webm`, `.mov` hoặc dán link `YouTube`, `Bilibili`, `VK`, `.m3u8`.
-   - Đầu đọc AI Scout giải mã trước **`+15 giây` (tốc độ `10x`)**; riêng phim `.mkv` âm thanh vòm **`5.1 / 7.1`** sẽ tự động tách kênh `Center` để lồng tiếng trong khi giữ nguyên **100% nhạc nền & tiếng nổ vòm**!
-   - Nếu thích xem trên **IINA / mpv**: chép `integrations/vibedub_mpv.lua` vào `~/.config/mpv/scripts/` (nhấn `Ctrl+D` trong mpv/IINA để bật/tắt nhanh).
+   - Mở tab **🎬 Rạp Chiếu Zero-Delay (0.0s)** trong `VibeDub.app`, kéo thả file `.mp4`, `.mkv`, `.webm`, `.mov` hoặc dán link `YouTube`, `Bilibili`, `VK`, `.m3u8` (tự tách kênh thoại `Center` trên phim vòm `5.1 / 7.1`, giữ 100% nhạc nền).
+   - Hoặc chép `integrations/vibedub_mpv.lua` vào `~/.config/mpv/scripts/` nếu xem bằng **IINA / mpv** (`Ctrl+D` để bật/tắt nhanh).
 2. **`🟢 Web Zero-Delay 0.0s` (Ưu tiên 2 — Mọi Trang Web Có Sub & Không Sub):**
-   - Mở `chrome://extensions` → bật **Developer mode** → bấm **Load unpacked** → chọn thư mục **`extension/`**.
-   - Tự động bắt phụ đề + khâu câu (**Cue Stitcher**) trên YouTube/Bilibili, HOẶC bắt bộ đệm tương lai **`MSE SourceBuffer` (`+10..25s`)** trên web phim hardsub/không sub, kết hợp lọc **WebAudio Mid-Side Vocal Cut** giữ trọn nhạc nền Stereo và khớp khẩu hình **`0.0s`**.
+   - Mở `chrome://extensions` → bật **Developer mode** → bấm **Load unpacked** → chọn thư mục **`extension/`** (nếu đã cài bản cũ chỉ cần bấm nút **Reload ↻**).
 3. **`🟢 App Stream Sync 0.0s` (Ưu tiên 3 — App Đóng như `Phim 4K.app`, `MuMuPlayer`):**
-   - Dán link luồng `.m3u8` vào thanh URL của tab Cinema rồi bấm **🔗 Đồng bộ App rời** (hoặc bật cổng proxy sniffer nội bộ `127.0.0.1:18766`): VibeDub tải trước phân đoạn `+12s` và dùng `AcousticClockLock` đối chiếu sóng âm khóa chặt đồng hồ phát **`±15ms`**, tự dừng trong **`< 80ms`** khi bạn bấm Pause/Tua trên app!
+   - Dán link `.m3u8` vào thanh URL tab Cinema rồi bấm **🔗 Đồng bộ App rời**: `AcousticClockLock` đối chiếu sóng âm khóa chặt đồng hồ phát **`±15ms`**, tự dừng trong **`< 80ms`** khi bấm Pause/Tua.
 4. **`⚡ Live Stream` (Ưu tiên 4 — Livestream Trực Tiếp / Cuộc Họp):**
-   - Ngay từ mili-giây **`32ms`** khi diễn viên mở miệng, bộ lọc **Mid-Side Biquad Vocal Cut** cắt êm `-14 dB` dải giọng ngoại ngữ ở kênh giữa (`250Hz–3.8kHz`), giữ nguyên nhạc nền Stereo, gộp mệnh đề thông minh (không bao giờ mất câu) và phát cuốn chiếu `.infer_stream()` siêu nhanh.
+   - Bộ lọc **Mid-Side Biquad Vocal Cut** cắt êm `-14 dB` giọng gốc từ mili-giây **`32ms`**, phát cuốn chiếu `.infer_stream()` siêu nhanh.
 
-## Cách Mở & Sử Dụng Nhanh
+## Cách Mở & Kiểm Chứng Tự Động
 
 1. Nhấp đúp **`VibeDub.app`** (hoặc chạy `Mo_VibeDub.command`).
-2. Nạp 1 lần thư mục **`extension/`** vào trình duyệt nếu hay xem phim trên Web.
-3. Mở phim trên Web / tab Cinema / IINA / App bất kỳ — VibeDub tự nhận diện nguồn và lồng tiếng khớp vai (`NV1 Nam`, `NV2 Nữ`, khóa chặt xưng hô `Anh ↔ Em`, xử lý chuẩn câu tiếng Nhật lược chủ ngữ như `好きな子` = *người mình thích*).
-
-> **Cổng cắm giọng nói mở sẵn (`Pluggable TTS Slot`):**
-> `ExpressiveVietnameseTTS.register_backend(...)` trong `vibedub/tts_engine.py` đã tách độc lập hoàn toàn khỏi tầng đồng bộ `0.0s` và tầng phân vai — sẵn sàng cắm bất kỳ trick giọng đọc miễn phí mới nào chỉ trong vài dòng mã!
-
-## Kiểm Chứng Tự Động
+2. Nạp thư mục **`extension/`** vào trình duyệt nếu xem phim trên Web.
 
 ```bash
+HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v4_1_livetube_gems
 HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v4_router
 HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v4_lookahead
 HF_HUB_DISABLE_XET=1 .venv/bin/python -m tests.test_v3_stress
