@@ -69,6 +69,7 @@ class ServerState:
         self.web_ext_clients: dict[str, WebSocket] = {}
         self.web_ext_binary_mode: dict[str, bool] = {}
         self._active_ingest_tasks: dict[str, asyncio.Task] = {}
+        self._active_ingest_media_key: dict[str, str] = {}
         self._pending_caption_fetches: dict[str, tuple[str, str, asyncio.Future[Optional[str]]]] = {}
         self._browser_caption_cache: dict[str, tuple[str, str, str, float]] = {}
         self._caption_fetch_seq: int = 0
@@ -86,10 +87,18 @@ class ServerState:
         self.lookahead.on_segment_play(self._on_lookahead_segment_play)
         self.pipeline.set_stream_chunk_callback(self.on_dubbed_stream_chunk)
 
+    @staticmethod
+    def _pick_non_auto_lang(*vals: object) -> str:
+        for v in vals:
+            s = str(v or "").strip().lower().split("-")[0]
+            if s and s != "auto":
+                return s
+        return "auto"
+
     def cache_browser_caption(self, media_key: str, raw_body: str, lang: str = "auto", url: str = "") -> None:
         if not media_key or not raw_body:
             return
-        self._browser_caption_cache[media_key] = (raw_body, lang or "auto", url or "", time.time())
+        self._browser_caption_cache[media_key] = (raw_body, self._pick_non_auto_lang(lang), url or "", time.time())
         if len(self._browser_caption_cache) > 24:
             self._browser_caption_cache.pop(next(iter(self._browser_caption_cache)), None)
 
@@ -142,7 +151,7 @@ class ServerState:
         if cached and cached[0]:
             return cached[0]
         ws = self.web_ext_clients.get(source_id)
-        if ws is None or not url:
+        if ws is None or (not url and not media_key):
             return None
         self._caption_fetch_seq += 1
         req_id = f"cap_{self._caption_fetch_seq}_{int(time.time() * 1000)}"
@@ -1042,6 +1051,8 @@ async def ws_web_lookahead(ws: WebSocket):
                 # F01: Active YouTube/Bilibili/VK extractor triggered even when CC is OFF!
                 media_url = str(data.get("media_url") or data.get("video_id") or "")
                 playhead_s = float(data.get("playhead_s") or 0.0)
+                vid_in = extract_youtube_video_id(media_url)
+                mk_in = f"yt:{vid_in}" if vid_in else ""
                 dec = await state.router.acquire_or_heartbeat(
                     source_id=sid,
                     kind=SourceKind.WEB_EXTENSION,
@@ -1052,21 +1063,88 @@ async def ws_web_lookahead(ws: WebSocket):
                     playhead_s=playhead_s,
                     paused=bool(data.get("paused", False)),
                 )
-                if dec.granted and state.pipeline.is_ready and extract_youtube_video_id(media_url):
+                if dec.granted and state.pipeline.is_ready and vid_in:
+                    pref_lang = str(state.config.source_lang or "auto").lower().split("-")[0]
+                    if bool(data.get("is_native_vi", False)) and pref_lang in ("", "auto", "vi"):
+                        prev_task = state._active_ingest_tasks.pop(sid, None)
+                        state._active_ingest_media_key.pop(sid, None)
+                        if prev_task and not prev_task.done():
+                            prev_task.cancel()
+                        state.lookahead.prepass_media_context(
+                            media_key=mk_in,
+                            texts=[str(data.get("title") or "")] if data.get("title") else [],
+                            canonical_url=f"https://www.youtube.com/watch?v={vid_in}",
+                            title=str(data.get("title") or ""),
+                            duration_s=float(data.get("duration_s") or 0.0),
+                            source_lang="vi",
+                            timeline_source="browser_native_vi",
+                            is_native_vi=True,
+                        )
+                        await ws.send_text(
+                            json.dumps(
+                                {
+                                    "type": "active_ingest_status",
+                                    "ok": True,
+                                    "media_key": mk_in,
+                                    "title": str(data.get("title") or ""),
+                                    "native_vi_passthrough": True,
+                                    "caption_http_status": 0,
+                                    "timeline_source": "browser_native_vi",
+                                    "total_cues": 0,
+                                    "first_cue_pts_s": None,
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        continue
+
                     prev_task = state._active_ingest_tasks.get(sid)
+                    prev_mk = state._active_ingest_media_key.get(sid, "")
                     if prev_task and not prev_task.done():
+                        if prev_mk == mk_in:
+                            # Same video is already ingesting (e.g. Play clicked right after page-load auto-probe) -> keep running!
+                            continue
                         prev_task.cancel()
 
-                    async def _bg_ingest(source_key: str, target_url: str, ph_s: float) -> None:
+                    # Fast DB-First replay if this exact YouTube video is already persisted in SQLite `vod_segments`!
+                    existing_vod = state.lookahead.dub_cache.get_vod_segments(mk_in, include_audio=False)
+                    if existing_vod:
+                        disp_db = await state.lookahead.dispatch_vod_window_from_db(
+                            sid, SourceKind.WEB_EXTENSION, playhead_s, dispatch_locally=False
+                        )
+                        first_pts = next((r.start_s for r in existing_vod if r.state != "MUSIC_PASSTHROUGH"), existing_vod[0].start_s)
+                        await ws.send_text(
+                            json.dumps(
+                                {
+                                    "type": "active_ingest_status",
+                                    "ok": True,
+                                    "media_key": mk_in,
+                                    "title": str(data.get("title") or ""),
+                                    "timeline_source": "vod_sqlite_db",
+                                    "caption_http_status": 200,
+                                    "total_cues": len(existing_vod),
+                                    "first_cue_pts_s": round(first_pts, 3),
+                                    **disp_db,
+                                },
+                                ensure_ascii=False,
+                            )
+                        )
+                        continue
+
+                    async def _bg_ingest(source_key: str, target_url: str, ph_s: float, mk_k: str) -> None:
                         try:
-                            vid_k = extract_youtube_video_id(target_url)
-                            mk_k = f"yt:{vid_k}" if vid_k else ""
                             cached_cap = state.get_cached_browser_caption(mk_k) if mk_k else None
 
-                            async def _relay_fetcher(cap_url: str, m_key: str, s_lang: str) -> Optional[str]:
-                                return await state.request_browser_caption_fetch(
+                            async def _relay_fetcher(cap_url: str, m_key: str, s_lang: str) -> Optional[str | tuple[str, str]]:
+                                body_rx = await state.request_browser_caption_fetch(
                                     source_key, cap_url, m_key, s_lang
                                 )
+                                if not body_rx:
+                                    return None
+                                c_meta = state.get_cached_browser_caption(m_key)
+                                if c_meta and c_meta[1] and c_meta[1] != "auto":
+                                    return (body_rx, c_meta[1])
+                                return body_rx
 
                             res = await state.lookahead.ingest_active_youtube(
                                 source_id=source_key,
@@ -1089,12 +1167,13 @@ async def ws_web_lookahead(ws: WebSocket):
                         except Exception as exc:
                             print(f"[VibeDub ActiveIngest] {source_key} error: {exc}", flush=True)
 
-                    state._active_ingest_tasks[sid] = asyncio.create_task(_bg_ingest(sid, media_url, playhead_s))
+                    state._active_ingest_media_key[sid] = mk_in
+                    state._active_ingest_tasks[sid] = asyncio.create_task(_bg_ingest(sid, media_url, playhead_s, mk_in))
 
             elif mtype == "subtitle_payload":
                 # Browser-First authenticated caption payload (Chrome cookies + TLS -> zero backend 429!)
                 raw_body = str(data.get("raw") or "")
-                sub_lang = str(data.get("caption_lang") or data.get("lang") or data.get("source_lang") or "auto")
+                sub_lang = state._pick_non_auto_lang(data.get("caption_lang"), data.get("lang"), data.get("source_lang"))
                 sub_url = str(data.get("url") or "")
                 media_url_sp = str(data.get("media_url") or "")
                 mk_sp = str(data.get("media_key") or "")
@@ -1127,10 +1206,16 @@ async def ws_web_lookahead(ws: WebSocket):
                         if dec_sp.granted:
                             async def _bg_sub_ingest(source_key: str, target_url: str, ph_s: float, raw_txt: str, lg: str) -> None:
                                 try:
-                                    async def _relay_fetcher(cap_url: str, m_key: str, s_lang: str) -> Optional[str]:
-                                        return await state.request_browser_caption_fetch(
+                                    async def _relay_fetcher(cap_url: str, m_key: str, s_lang: str) -> Optional[str | tuple[str, str]]:
+                                        body_rx = await state.request_browser_caption_fetch(
                                             source_key, cap_url, m_key, s_lang
                                         )
+                                        if not body_rx:
+                                            return None
+                                        c_meta = state.get_cached_browser_caption(m_key)
+                                        if c_meta and c_meta[1] and c_meta[1] != "auto":
+                                            return (body_rx, c_meta[1])
+                                        return body_rx
 
                                     res = await state.lookahead.ingest_active_youtube(
                                         source_id=source_key,
@@ -1153,6 +1238,7 @@ async def ws_web_lookahead(ws: WebSocket):
                                 except Exception as exc:
                                     print(f"[VibeDub SubPayloadIngest] {source_key} error: {exc}", flush=True)
 
+                            state._active_ingest_media_key[sid] = mk_sp
                             state._active_ingest_tasks[sid] = asyncio.create_task(
                                 _bg_sub_ingest(sid, target_sp, playhead_sp, raw_body, sub_lang)
                             )
@@ -1162,7 +1248,7 @@ async def ws_web_lookahead(ws: WebSocket):
                 ok_cap = bool(data.get("ok", False))
                 body_cap = str(data.get("body") or "") if ok_cap else ""
                 mk_cap = str(data.get("media_key") or "")
-                lang_cap = str(data.get("caption_lang") or data.get("lang") or data.get("source_lang") or "auto")
+                lang_cap = state._pick_non_auto_lang(data.get("caption_lang"), data.get("lang"), data.get("source_lang"))
                 url_cap = str(data.get("url") or "")
                 if body_cap and mk_cap:
                     state.cache_browser_caption(mk_cap, body_cap, lang=lang_cap, url=url_cap)
@@ -1196,6 +1282,11 @@ async def ws_web_lookahead(ws: WebSocket):
                 await state.router.on_pause(sid, bool(data.get("paused", True)), playhead_s=data.get("playhead_s"))
 
             elif mtype == "stop":
+                prev_ing_s = state._active_ingest_tasks.pop(sid, None)
+                state._active_ingest_media_key.pop(sid, None)
+                if prev_ing_s and not prev_ing_s.done():
+                    prev_ing_s.cancel()
+                state.cancel_caption_fetches_for_source(sid)
                 await state.router.release(sid)
                 state.web_ext_clients.pop(sid, None)
 
@@ -1316,6 +1407,7 @@ async def ws_web_lookahead(ws: WebSocket):
                 state.web_ext_clients.pop(bound_source_id, None)
                 state.web_ext_binary_mode.pop(bound_source_id, None)
             prev_ing = state._active_ingest_tasks.pop(bound_source_id, None)
+            state._active_ingest_media_key.pop(bound_source_id, None)
             if prev_ing and not prev_ing.done():
                 prev_ing.cancel()
             state.cancel_caption_fetches_for_source(bound_source_id)

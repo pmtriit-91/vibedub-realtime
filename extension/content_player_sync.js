@@ -547,6 +547,58 @@
     return merged;
   }
 
+  /**
+   * Resolve a stable canonical media URL that NEVER degrades into an ephemeral MediaSource `blob:` UUID
+   * (prevents Play/Resume state wipes and keeps backend SQLite `vod_segments` `media_key` intact!).
+   */
+  function resolveCanonicalMediaUrl(videoSrc, activeMediaUrl, pageHref) {
+    const isEphemeral = (u) => {
+      const s = String(u || "").trim().toLowerCase();
+      return !s || s.startsWith("blob:") || s.startsWith("mediasource:") || s.startsWith("data:");
+    };
+    const extractYtWatchUrl = (u) => {
+      const raw = String(u || "").trim();
+      if (!raw) return "";
+      try {
+        if (typeof URL !== "undefined") {
+          const parsed = new URL(raw);
+          const host = (parsed.hostname || "").toLowerCase();
+          if (host.includes("youtube.com") || host.includes("youtube-nocookie.com")) {
+            const v = parsed.searchParams.get("v") || "";
+            if (/^[A-Za-z0-9_-]{11}$/.test(v)) return `https://www.youtube.com/watch?v=${v}`;
+            const m = (parsed.pathname || "").match(/\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})/);
+            if (m) return `https://www.youtube.com/watch?v=${m[1]}`;
+          }
+          if (host.includes("youtu.be")) {
+            const seg = (parsed.pathname || "").replace(/^\/+/, "").split("/")[0];
+            if (/^[A-Za-z0-9_-]{11}$/.test(seg)) return `https://www.youtube.com/watch?v=${seg}`;
+          }
+          return "";
+        }
+      } catch (_) {}
+      if (/youtube(?:-nocookie)?\.com/i.test(raw)) {
+        const mv = raw.match(/[?&]v=([A-Za-z0-9_-]{11})(?:[&#]|$)/);
+        if (mv) return `https://www.youtube.com/watch?v=${mv[1]}`;
+        const mp = raw.match(/\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})(?:[/?#]|$)/);
+        if (mp) return `https://www.youtube.com/watch?v=${mp[1]}`;
+      }
+      if (/youtu\.be\//i.test(raw)) {
+        const mb = raw.match(/youtu\.be\/([A-Za-z0-9_-]{11})(?:[/?#]|$)/i);
+        if (mb) return `https://www.youtube.com/watch?v=${mb[1]}`;
+      }
+      return "";
+    };
+
+    const ytFromActive = extractYtWatchUrl(activeMediaUrl);
+    if (ytFromActive) return ytFromActive;
+    const ytFromPage = extractYtWatchUrl(pageHref);
+    if (ytFromPage) return ytFromPage;
+    if (!isEphemeral(activeMediaUrl)) return String(activeMediaUrl).trim();
+    if (!isEphemeral(videoSrc)) return String(videoSrc).trim();
+    if (!isEphemeral(pageHref)) return String(pageHref).trim();
+    return String(pageHref || videoSrc || activeMediaUrl || "").trim();
+  }
+
   globalThis.__vibedubSyncExports = {
     AUDIO_HANDOFF_GRACE_MS,
     INCOMPLETE_ENDINGS,
@@ -562,6 +614,7 @@
     getLastNormalizedWordClient,
     deduplicateAutoCaptionsClient,
     stitchSubtitleCuesClient,
+    resolveCanonicalMediaUrl,
   };
 
   if (typeof window === "undefined" || typeof document === "undefined") {
@@ -595,6 +648,7 @@
   let nativeViPassthrough = false;
   let adActive = false;
   let activeYoutubeIngestOk = false;
+  let activeYoutubeIngestMediaKey = "";
   let ytSubFallbackTimer = null;
   const readinessFSM = createReadinessGateFSM({ requiredSegments: 2, coldOpenLeadS: 4.5, maxHoldMs: MAX_READINESS_HOLD_MS });
 
@@ -1505,13 +1559,18 @@
     const p = connectBackgroundPort();
     if (!p) return;
     try {
+      const canonicalUrl = resolveCanonicalMediaUrl(
+        activeVideo ? activeVideo.currentSrc : "",
+        (payload && payload.media_url) || currentMediaUrl,
+        location.href
+      );
       p.postMessage({
-        ...payload,
         pageTitle: document.title || location.hostname,
-        media_url: currentMediaUrl || location.href,
         playhead_s: activeVideo ? Number(activeVideo.currentTime.toFixed(3)) : 0,
         playback_rate: activeVideo ? normalizePlaybackRate(activeVideo.playbackRate) : 1.0,
         paused: activeVideo ? activeVideo.paused && !holdingForFirstCue : false,
+        ...payload,
+        media_url: canonicalUrl || location.href,
       });
     } catch (_) {}
   }
@@ -1779,13 +1838,13 @@
       return;
     }
 
-    if (payload.type === "fetch_caption_url" && payload.url) {
+    if (payload.type === "fetch_caption_url" && (payload.url || payload.media_key)) {
       window.postMessage(
         {
           ns: CTRL_NS,
           cmd: "fetch_caption_url",
           req_id: payload.req_id || "",
-          url: payload.url,
+          url: payload.url || "",
           media_key: payload.media_key || "",
           source_lang: payload.source_lang || "auto",
         },
@@ -1799,10 +1858,16 @@
         clearTimeout(ytSubFallbackTimer);
         ytSubFallbackTimer = null;
       }
-      if (payload.ok && ((payload.total_cues || 0) > 0 || payload.native_vi_passthrough)) {
+      const ingestHandled = Boolean(
+        payload.ok &&
+          ((payload.total_cues || 0) > 0 || payload.native_vi_passthrough || payload.audio_fallback_dispatched)
+      );
+      if (ingestHandled) {
         activeYoutubeIngestOk = true;
-      } else if (!payload.ok) {
+        if (payload.media_key) activeYoutubeIngestMediaKey = String(payload.media_key);
+      } else {
         activeYoutubeIngestOk = false;
+        activeYoutubeIngestMediaKey = "";
         if (hasSubTrack && cachedSubCues.length > 0 && !nativeViPassthrough) {
           pumpSubtitleWindow(true);
         }
@@ -2154,11 +2219,13 @@
     video.__vibedubBound = true;
 
     const activateThisVideo = () => {
-      const nextUrl = video.currentSrc || location.href;
-      if (currentMediaUrl && nextUrl !== currentMediaUrl) {
+      const nextUrl = resolveCanonicalMediaUrl(video.currentSrc, "", location.href);
+      if (currentMediaUrl && nextUrl && nextUrl !== currentMediaUrl) {
         hasSubTrack = false;
         nativeViPassthrough = false;
         activeYoutubeIngestOk = false;
+        activeYoutubeIngestMediaKey = "";
+        lastSubUrl = "";
         if (ytSubFallbackTimer) {
           clearTimeout(ytSubFallbackTimer);
           ytSubFallbackTimer = null;
@@ -2169,7 +2236,7 @@
         stopAllDubPlayback(true);
       }
       activeVideo = video;
-      currentMediaUrl = nextUrl;
+      if (nextUrl) currentMediaUrl = nextUrl;
       setupWebAudioForVideo(video);
       ensureGhostUI(video);
       harvestDomTextTracks(video);
@@ -2296,6 +2363,11 @@
     if (!video.paused && isAudibleContentVideo(video)) {
       activateThisVideo();
       sendToBackend({ type: "hello", binary_audio: true, has_subtitles: hasSubTrack, paused: false, takeover: !document.hidden });
+      window.postMessage({ ns: CTRL_NS, cmd: "flush_mse_ring" }, "*");
+      window.postMessage(
+        { ns: CTRL_NS, cmd: "probe_active_media", preferred_lang: settings.sourceLang || "auto" },
+        "*"
+      );
       pumpSubtitleWindow(false);
     }
   }
@@ -2337,10 +2409,27 @@
 
     if (eventType === "active_media_info" && detail?.media_url) {
       if (adActive) return;
-      currentMediaUrl = detail.media_url;
+      const canonUrl = resolveCanonicalMediaUrl("", detail.media_url, location.href);
+      currentMediaUrl = canonUrl || detail.media_url;
+      const prefLang = String(settings.sourceLang || "auto").toLowerCase().split("-")[0];
+      if (detail.is_native_vi && (!prefLang || prefLang === "auto" || prefLang === "vi")) {
+        nativeViPassthrough = true;
+        activeYoutubeIngestOk = true;
+        if (detail.media_key) activeYoutubeIngestMediaKey = String(detail.media_key);
+        if (holdingForFirstCue && activeVideo) {
+          holdingForFirstCue = false;
+          if (syncHoldTimer) clearTimeout(syncHoldTimer);
+          resumingFromGate = true;
+          activeVideo.play().catch(() => { resumingFromGate = false; });
+        }
+        stopAllDubPlayback(false);
+        setVocalCutActive(false);
+        updateGhostStatus("active", "VN gốc");
+        showBadge("🇻🇳 Video Tiếng Việt gốc — giữ nguyên âm thanh", 3200);
+      }
       sendToBackend({
         type: "active_media_info",
-        media_url: detail.media_url,
+        media_url: currentMediaUrl,
         media_key: detail.media_key || "",
         video_id: detail.video_id || "",
         title: detail.title || document.title || "",
@@ -2369,6 +2458,7 @@
       } else if (detail.format === "cues" && Array.isArray(detail.cues)) {
         parsed = stitchSubtitleCuesClient(detail.cues);
       }
+      const mk = String(detail.media_key || "");
       if (parsed.length > 0) {
         hasSubTrack = true;
         readinessFSM.setFirstKnownCuePts(parsed[0].pts_start);
@@ -2379,11 +2469,12 @@
         } else if (parsed.length >= cachedSubCues.length) {
           cachedSubCues = parsed;
         }
-        if (detail.relay_only) {
-          return;
-        }
-        const mk = String(detail.media_key || "");
-        if (mk.startsWith("yt:") && detail.raw) {
+      }
+      if (detail.relay_only) {
+        return;
+      }
+      if (mk.startsWith("yt:") && detail.raw) {
+        if (!activeYoutubeIngestOk || mk !== activeYoutubeIngestMediaKey) {
           sendToBackend({
             type: "subtitle_payload",
             format: detail.format,
@@ -2400,10 +2491,10 @@
             if (!activeYoutubeIngestOk && !nativeViPassthrough && hasSubTrack && cachedSubCues.length > 0) {
               pumpSubtitleWindow(false);
             }
-          }, 2500);
-        } else {
-          pumpSubtitleWindow(false);
+          }, 6500);
         }
+      } else if (parsed.length > 0) {
+        pumpSubtitleWindow(false);
       }
       return;
     }
@@ -2446,15 +2537,19 @@
   });
 
   document.addEventListener("yt-navigate-finish", () => {
+    currentMediaUrl = "";
+    lastSubUrl = "";
     hasSubTrack = false;
     nativeViPassthrough = false;
     activeYoutubeIngestOk = false;
+    activeYoutubeIngestMediaKey = "";
     if (ytSubFallbackTimer) {
       clearTimeout(ytSubFallbackTimer);
       ytSubFallbackTimer = null;
     }
     cachedSubCues = [];
     sentCueCursor = -1;
+    readinessFSM.reset();
     stopAllDubPlayback(true);
     setTimeout(scanVideos, 600);
   });

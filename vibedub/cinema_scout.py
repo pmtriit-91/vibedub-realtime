@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,11 @@ from .lookahead_engine import (
     stitch_subtitle_cues,
 )
 from .source_router import SourceKind, SourceRouter
-from .vod_extractor import extract_youtube_video_id, fetch_youtube_innertube_bundle
+from .vod_extractor import (
+    extract_youtube_video_id,
+    fetch_youtube_innertube_bundle,
+    parse_caption_payload_to_extracted_cues,
+)
 
 
 @dataclass
@@ -438,12 +443,27 @@ class CinemaScout:
             return []
 
         try:
-            async with httpx.AsyncClient(timeout=6.0, proxy=None, trust_env=False) as client:
+            ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+            async with httpx.AsyncClient(verify=ssl_ctx, timeout=6.0, proxy=None, trust_env=False) as client:
                 r = await client.get(track_url)
-                if r.status_code == 200:
-                    if ext_picked == "json3":
-                        return stitch_subtitle_cues(parse_youtube_json3(r.text, default_lang=chosen_lang))
-                    return stitch_subtitle_cues(parse_vtt_or_srt(r.text, default_lang=chosen_lang))
+                if r.status_code == 200 and r.text:
+                    ext_cues, _fmt = parse_caption_payload_to_extracted_cues(r.text, default_lang=chosen_lang)
+                    if ext_cues:
+                        return stitch_subtitle_cues(
+                            [
+                                SubCue(
+                                    pts_start=c.pts_start,
+                                    pts_end=c.pts_end,
+                                    text=c.text,
+                                    lang=c.lang,
+                                    raw_speaker_hint=c.raw_speaker_hint,
+                                    inline_cue=c.inline_cue,
+                                    is_music=c.is_music,
+                                    is_inner_monologue=c.is_inner_monologue,
+                                )
+                                for c in ext_cues
+                            ]
+                        )
         except Exception:
             pass
         return []

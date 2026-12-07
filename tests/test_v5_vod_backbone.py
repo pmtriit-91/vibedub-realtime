@@ -909,15 +909,32 @@ async def test_8_regression_hardening_integration():
         strip_fake_ts_header,
     )
 
-    # 1. F01: `_rewrite_timedtext_fmt_json3` MUST replace `&fmt=srv3`, NOT append duplicate `&fmt=json3`
-    srv3_url = "https://www.youtube.com/api/timedtext?v=abc12345678&fmt=srv3&lang=en"
+    # 1. F01: `_rewrite_timedtext_fmt_json3` MUST replace `&fmt=srv3` (case-insensitive & multi-fmt), never duplicate `fmt=`
+    srv3_url = "https://www.youtube.com/api/timedtext?v=abc12345678&FMT=srv3&fmt=vtt&lang=en"
     rewritten = _rewrite_timedtext_fmt_json3(srv3_url)
-    assert rewritten.count("fmt=") == 1 and "fmt=json3" in rewritten and "fmt=srv3" not in rewritten
+    assert rewritten.lower().count("fmt=") == 1 and "fmt=json3" in rewritten and "srv3" not in rewritten and "vtt" not in rewritten
 
-    # Reject HTML HTTP 429 Sorry pages even if wrapped in `<p>` tags, and reject `tlang=` auto-translated tracks
+    # Reject HTML HTTP 429 Sorry pages, handle empty XML `d=""` safely, and parse BOM + rolling VTT cleanly
     sorry_html = "<!DOCTYPE html><html><head><title>Sorry...</title></head><body><p>Unusual traffic detected</p></body></html>"
     bad_cues, bad_fmt = parse_caption_payload_to_extracted_cues(sorry_html, default_lang="en")
     assert bad_cues == [] and bad_fmt == "html_error"
+    xml_empty_d, xml_fmt = parse_caption_payload_to_extracted_cues(
+        '<timedtext format="3"><body><p t="1000" d="">[laughs] Hello safe XML!</p></body></timedtext>',
+        default_lang="en",
+    )
+    assert xml_fmt == "xml" and len(xml_empty_d) == 1 and xml_empty_d[0].inline_cue == "[cười]"
+    bom_vtt = (
+        "\ufeffWEBVTT\n\n"
+        "00:00:01.000 --> 00:00:03.000\n"
+        "[Music]\n\n"
+        "00:00:03.100 --> 00:00:05.000\n"
+        "<00:00:03.200><c>Welcome</c> back\n\n"
+        "00:00:05.000 --> 00:00:07.000\n"
+        "Welcome back\n"
+        "<00:00:05.500><c>everyone</c> today!\n"
+    )
+    vtt_cues, vtt_fmt = parse_caption_payload_to_extracted_cues(bom_vtt, default_lang="en")
+    assert vtt_fmt == "vtt" and len(vtt_cues) == 2 and vtt_cues[0].text == "Welcome back" and vtt_cues[1].text == "everyone today!"
     tlang_pick, tlang_vi = select_youtube_caption_track(
         [
             {"languageCode": "en", "baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=ja&tlang=en"},
@@ -1296,12 +1313,151 @@ async def test_8_regression_hardening_integration():
                     "ja",
                 )
                 assert fast_cap == relay_json3
+
+                # 5F. SourceRouter blob: guard + equivalent YouTube URL (&t=15s) MUST NOT flush or overwrite canonical media_ref!
+                flushes_blob: list[tuple[str, str, int]] = []
+                router_blob = SourceRouter()
+
+                async def _rec_flush(sid_f: str, reason_f: str, _pts: float, ep_f: int):
+                    flushes_blob.append((sid_f, reason_f, ep_f))
+
+                router_blob.on_flush_source(_rec_flush)
+                await router_blob.acquire_or_heartbeat(
+                    "tab_blob", SourceKind.WEB_EXTENSION, media_ref="https://www.youtube.com/watch?v=jNQXAC9IVRw", playhead_s=0.0, takeover=True
+                )
+                await router_blob.acquire_or_heartbeat(
+                    "tab_blob", SourceKind.WEB_EXTENSION, media_ref="blob:https://www.youtube.com/1111-2222", playhead_s=0.1
+                )
+                await router_blob.acquire_or_heartbeat(
+                    "tab_blob", SourceKind.WEB_EXTENSION, media_ref="https://www.youtube.com/watch?v=jNQXAC9IVRw&t=15s", playhead_s=15.0
+                )
+                assert flushes_blob == [], f"Spurious media_change flush on blob/t= URL: {flushes_blob}"
+                assert router_blob.active_lease is not None and router_blob.active_lease.media_ref == "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+                # 5G. Repeated 1.2s heartbeats calling `dispatch_vod_window_from_db` MUST NOT spam duplicate P0/P1 jobs!
+                db.upsert_vod_segments(
+                    [
+                        VODSegmentRecord(media_key="yt:DedupHbVid1", seg_index=0, start_s=1.0, end_s=3.0, source_text="First line.", state="CUE_PARSED", source_lang="en"),
+                        VODSegmentRecord(media_key="yt:DedupHbVid1", seg_index=1, start_s=30.0, end_s=33.0, source_text="P1 line.", state="CUE_PARSED", source_lang="en"),
+                    ]
+                )
+                await router_blob.acquire_or_heartbeat(
+                    "tab_hb_dedup", SourceKind.WEB_EXTENSION, media_ref="https://www.youtube.com/watch?v=DedupHbVid1", playhead_s=0.0, takeover=True
+                )
+                la_hb = LookaheadEngine(pipe, router_blob, dub_cache=db)
+                hb_sub_calls = 0
+
+                def _spy_hb_sub(*a, **kw):
+                    nonlocal hb_sub_calls
+                    hb_sub_calls += 1
+                    return asyncio.create_task(asyncio.sleep(0))
+
+                la_hb.submit_cues_window = _spy_hb_sub  # type: ignore[method-assign]
+                dh1 = await la_hb.dispatch_vod_window_from_db("tab_hb_dedup", SourceKind.WEB_EXTENSION, 0.0, dispatch_locally=False)
+                dh2 = await la_hb.dispatch_vod_window_from_db("tab_hb_dedup", SourceKind.WEB_EXTENSION, 1.2, dispatch_locally=False)
+                dh3 = await la_hb.dispatch_vod_window_from_db("tab_hb_dedup", SourceKind.WEB_EXTENSION, 2.4, dispatch_locally=False)
+                assert dh1["p0_dispatched"] == 1 and dh1["p1_queued"] == 1
+                assert dh2["p0_dispatched"] == 0 and dh2["p1_queued"] == 0 and dh3["p0_dispatched"] == 0 and hb_sub_calls == 1
+                assert la_hb._priority_queue.qsize() == 1
+
+                # 5H. Tier-1C recovers even when ANDROID omits `caption_url=""` OR InnerTube raises, and preserves browser lang (`ja`)!
+                async def _fake_empty_cap_url(vid, preferred_lang="auto", timeout_s=8.0):
+                    return YouTubeExtractResult(
+                        video_id="NoCapUrlVid", title="Age/Login Track", duration_s=90.0,
+                        source_lang="auto", caption_url="", caption_http_status=0,
+                        canonical_url="https://www.youtube.com/watch?v=NoCapUrlVid", media_key="yt:NoCapUrlVid",
+                    )
+
+                async def _relay_ja_tuple(cap_url: str, mk: str, slang: str):
+                    return (relay_json3, "ja")
+
+                la_mod.fetch_youtube_innertube_bundle = _fake_empty_cap_url
+                ing_nocap = await la.ingest_active_youtube(
+                    "web_tab_429", SourceKind.WEB_EXTENSION, "https://www.youtube.com/watch?v=NoCapUrlVid",
+                    playhead_s=0.0, preferred_lang="auto", dispatch_locally=False, fetch_zone0_audio=False,
+                    browser_caption_fetcher=_relay_ja_tuple,
+                )
+                assert ing_nocap["ok"] is True and ing_nocap["source_lang"] == "ja" and ing_nocap["timeline_source"] == "browser_relay_json3"
+
+                async def _fake_raise_it(vid, preferred_lang="auto", timeout_s=8.0):
+                    raise RuntimeError("InnerTube 503")
+
+                la_mod.fetch_youtube_innertube_bundle = _fake_raise_it
+                ing_err_rec = await la.ingest_active_youtube(
+                    "web_tab_429", SourceKind.WEB_EXTENSION, "https://www.youtube.com/watch?v=ErrRecovVid",
+                    playhead_s=0.0, preferred_lang="auto", dispatch_locally=False, fetch_zone0_audio=False,
+                    browser_caption_fetcher=_relay_ja_tuple,
+                )
+                assert ing_err_rec["ok"] is True and ing_err_rec["source_lang"] == "ja" and ing_err_rec["timeline_source"] == "browser_relay_json3"
+
+                # 5I. FastAPI `/ws/web-lookahead`: `active_media_info` Native-VI fast-path & DB-First SQLite fast-path!
+                orig_ready = srv.state.pipeline._ready
+                orig_srv_cache = srv.state.lookahead.dub_cache
+                srv.state.pipeline._ready = True
+                srv.state.lookahead.dub_cache = db
+                try:
+                    ws_rel.send_text(
+                        json.dumps(
+                            {
+                                "type": "active_media_info",
+                                "source_id": "tab_relay_e2e",
+                                "media_url": "https://www.youtube.com/watch?v=VietFast001",
+                                "media_key": "yt:VietFast001",
+                                "title": "Vlog Tiếng Việt",
+                                "is_native_vi": True,
+                            }
+                        )
+                    )
+                    vi_ack = None
+                    for _ in range(5):
+                        m_v = json.loads(ws_rel.receive_text())
+                        if m_v.get("type") == "active_ingest_status" and m_v.get("media_key") == "yt:VietFast001":
+                            vi_ack = m_v
+                            break
+                    assert vi_ack is not None and vi_ack["ok"] is True and vi_ack["native_vi_passthrough"] is True
+                    assert vi_ack["timeline_source"] == "browser_native_vi"
+
+                    # Pre-populate DB for `yt:DbFastHit01` -> `active_media_info` MUST reply `vod_sqlite_db` without InnerTube!
+                    db.upsert_vod_segments(
+                        [
+                            VODSegmentRecord(
+                                media_key="yt:DbFastHit01", seg_index=0, start_s=1.0, end_s=3.0,
+                                source_text="Already in DB.", vi_text="Đã có trong DB.", state="AUDIO_READY",
+                                audio_flac=fake_flac, audio_dur_s=0.4, source_lang="en",
+                            )
+                        ]
+                    )
+                    ws_rel.send_text(
+                        json.dumps(
+                            {
+                                "type": "active_media_info",
+                                "source_id": "tab_relay_e2e",
+                                "media_url": "https://www.youtube.com/watch?v=DbFastHit01",
+                                "media_key": "yt:DbFastHit01",
+                                "title": "Cached DB Movie",
+                                "is_native_vi": False,
+                            }
+                        )
+                    )
+                    db_ack = None
+                    for _ in range(6):
+                        m_d = json.loads(ws_rel.receive_text())
+                        if m_d.get("type") == "active_ingest_status" and m_d.get("media_key") == "yt:DbFastHit01":
+                            db_ack = m_d
+                            break
+                    assert db_ack is not None and db_ack["ok"] is True and db_ack["timeline_source"] == "vod_sqlite_db"
+                    assert db_ack["replayed_ready"] >= 1
+                finally:
+                    srv.state.pipeline._ready = orig_ready
+                    srv.state.lookahead.dub_cache = orig_srv_cache
         finally:
             la_mod.fetch_youtube_innertube_bundle = orig_fb
             la_mod.fetch_youtube_audio_slice_pcm16k = orig_fs
             await la.stop_scheduler()
 
-        # 6. CinemaScout.sync_playback preserves `canonical_media_key` (never overwrites with `session_id`)
+        # 6. CinemaScout: sync_playback preserves `canonical_media_key` + `load_url` 429 InnerTube -> `bundle.audio_url` -> `submit_audio_window`!
+        import vibedub.cinema_scout as cs_mod
+
         router_c = SourceRouter()
         la_c = LookaheadEngine(pipe, router_c, dub_cache=db)
         scout_c = CinemaScout(la_c, router_c)
@@ -1313,8 +1469,86 @@ async def test_8_regression_hardening_integration():
         await scout_c.sync_playback(playhead_s=5.0, paused=False)
         assert router_c.active_lease is not None and router_c.active_lease.media_ref == "ref:/tmp/movie.mp4"
 
+        # Test CinemaScout.load_url under empty yt-dlp + HTTP 429 InnerTube -> verifies bundle.audio_url reaches decode_scout_audio_slice -> submit_audio_window!
+        cs_decode_srcs: list[str] = []
+        cs_audio_submits: list[tuple[float, int]] = []
+        orig_cs_bundle = cs_mod.fetch_youtube_innertube_bundle
+        orig_cs_decode = cs_mod.decode_scout_audio_slice
+        orig_cs_probe = cs_mod._probe_media
+        orig_cs_run = cs_mod.subprocess.run
+
+        async def _cs_bundle_429(url_arg, preferred_lang="auto", timeout_s=8.0):
+            return YouTubeExtractResult(
+                video_id="Cin429Vid01", title="Cinema 429 Movie", duration_s=24.0,
+                source_lang="en", is_native_vi=False, cues=[],
+                audio_url="https://mock.googlevideo.com/cinema_429_audio",
+                caption_url="https://www.youtube.com/api/timedtext?v=Cin429Vid01&fmt=json3",
+                caption_http_status=429,
+                canonical_url="https://www.youtube.com/watch?v=Cin429Vid01", media_key="yt:Cin429Vid01",
+            )
+
+        def _cs_fake_decode(audio_src, start_s, duration_s, isolate_center_51=False, timeout_s=15.0):
+            cs_decode_srcs.append(audio_src)
+            return np.zeros(16000 * 2, dtype=np.float32)
+
+        def _cs_fake_subproc(*args, **kwargs):
+            return subprocess.CompletedProcess(args=args[0] if args else [], returncode=1, stdout="", stderr="")
+
+        def _cs_spy_submit_audio(source_id, source_kind, pts_offset_s, pcm_16k, **kwargs):
+            cs_audio_submits.append((float(pts_offset_s), len(pcm_16k)))
+            async def _ret_empty():
+                return []
+            return asyncio.create_task(_ret_empty())
+
+        cs_mod.fetch_youtube_innertube_bundle = _cs_bundle_429
+        cs_mod.decode_scout_audio_slice = _cs_fake_decode
+        cs_mod._probe_media = lambda *a, **kw: {}
+        cs_mod.subprocess.run = _cs_fake_subproc
+        la_c.submit_audio_window = _cs_spy_submit_audio  # type: ignore[method-assign]
+        try:
+            cin_info = await scout_c.load_url("https://www.youtube.com/watch?v=Cin429Vid01")
+            assert cin_info.title == "Cinema 429 Movie" and cin_info.duration_s == 24.0
+            assert cin_info.audio_source == "https://mock.googlevideo.com/cinema_429_audio"
+            assert cin_info.canonical_media_key == "yt:Cin429Vid01"
+            assert "https://mock.googlevideo.com/cinema_429_audio" in cs_decode_srcs
+            assert len(cs_audio_submits) >= 1 and cs_audio_submits[0][1] >= 1600
+
+            # Also verify `_fetch_ytdlp_subtitles` parses `srv3` XML cleanly (previously passed XML into `parse_vtt_or_srt`!)
+            orig_httpx_client = cs_mod.httpx.AsyncClient
+
+            class _FakeSrv3Client:
+                def __init__(self, *a, **kw):
+                    pass
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def get(self, url):
+                    class _Resp:
+                        status_code = 200
+                        text = '<timedtext format="3"><body><p t="1000" d="2000">Hello from srv3 XML!</p></body></timedtext>'
+                    return _Resp()
+
+            cs_mod.httpx.AsyncClient = _FakeSrv3Client  # type: ignore[misc]
+            try:
+                srv3_cues = await scout_c._fetch_ytdlp_subtitles(
+                    {"subtitles": {"en": [{"ext": "srv3", "url": "https://mock/sub.srv3"}]}}
+                )
+                assert len(srv3_cues) == 1 and srv3_cues[0].text == "Hello from srv3 XML!"
+            finally:
+                cs_mod.httpx.AsyncClient = orig_httpx_client
+        finally:
+            await scout_c.stop()
+            cs_mod.fetch_youtube_innertube_bundle = orig_cs_bundle
+            cs_mod.decode_scout_audio_slice = orig_cs_decode
+            cs_mod._probe_media = orig_cs_probe
+            cs_mod.subprocess.run = orig_cs_run
+
         # 7. Node.js check for `parseM3u8MediaSegments`, 2-packet `stripFakeTsHeader`, FSM already-playing guard,
-        #    and Browser-First `selectYouTubeCaptionTrack` / `rewriteTimedtextFmtJson3` / `isValidSubtitleText`
+        #    Browser-First `page_hook.js` AND full simulated-DOM bridge with `content_player_sync.js`!
         node_reg = r"""
           const fs = require('fs'), vm = require('vm');
           const s1 = {}; vm.createContext(s1); vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), s1);
@@ -1333,9 +1567,14 @@ async def test_8_regression_hardening_integration():
           fsm.onSegmentDecoded([], 1200); // maxHoldMs timeout -> PLAYING
           const replay = fsm.onPlayRequest(0.1, [], 1250);
           if (replay.shouldHold) throw new Error('FSM re-paused after maxHold timeout!');
+          // Canonical media URL must NEVER return blob: on YouTube!
+          const canonYt = ex.resolveCanonicalMediaUrl("blob:https://www.youtube.com/uuid-1234", "", "https://www.youtube.com/watch?v=DomHookVid1&t=12s");
+          if (canonYt !== "https://www.youtube.com/watch?v=DomHookVid1") throw new Error('resolveCanonicalMediaUrl leaked blob or t=: ' + canonYt);
           // Browser-First YouTube caption track selection & fmt=json3 rewrite parity
-          const rw = hx.rewriteTimedtextFmtJson3("https://www.youtube.com/api/timedtext?v=abc&fmt=srv3&lang=en");
-          if (!rw.includes("fmt=json3") || rw.includes("fmt=srv3") || (rw.match(/fmt=/g) || []).length !== 1) throw new Error('rewriteTimedtextFmtJson3 failed: ' + rw);
+          const rw = hx.rewriteTimedtextFmtJson3("https://www.youtube.com/api/timedtext?v=abc&FMT=srv3&fmt=vtt&lang=en");
+          if (!rw.includes("fmt=json3") || rw.includes("srv3") || rw.includes("vtt") || (rw.match(/fmt=/gi) || []).length !== 1) throw new Error('rewriteTimedtextFmtJson3 failed: ' + rw);
+          const ttMeta = hx.parseYouTubeTimedtextUrlMeta("https://www.youtube.com/api/timedtext?v=DomHookVid1&lang=ja&tlang=vi");
+          if (!ttMeta || ttMeta.videoId !== "DomHookVid1" || !ttMeta.hasTlang) throw new Error('parseYouTubeTimedtextUrlMeta failed');
           const selVi = hx.selectYouTubeCaptionTrack([
             { languageCode: "vi", kind: "asr", vssId: "a.vi", baseUrl: "https://yt/vi" },
             { languageCode: "en", vssId: ".en", baseUrl: "https://yt/en" }
@@ -1350,89 +1589,221 @@ async def test_8_regression_hardening_integration():
           if (selJa.isNativeVi || !selJa.track || selJa.track.baseUrl !== "https://yt/ja_manual") throw new Error('ASR-matched manual JA selection failed');
           if (hx.isValidSubtitleText("<!DOCTYPE html><html><head><title>Sorry...</title></head><body><p>429</p></body></html>")) throw new Error('Failed to reject HTML 429 Sorry page');
           if (!hx.isValidSubtitleText(JSON.stringify({ events: [{ tStartMs: 0, segs: [{ utf8: "hi" }] }] }))) throw new Error('Failed to accept JSON3');
-          if (!hx.isValidSubtitleText("<timedtext format=\"3\"><body><p t=\"1000\" d=\"1500\">Hello</p></body></timedtext>")) throw new Error('Failed to accept timedtext XML');
+          if (!hx.isValidSubtitleText("\uFEFF<timedtext format=\"3\"><body><p t=\"1000\" d=\"1500\">Hello</p></body></timedtext>")) throw new Error('Failed to accept BOM timedtext XML');
 
-          // End-to-end simulated DOM check for page_hook.js Browser-First fetch & Backend-to-Browser Relay (cmd: fetch_caption_url)
+          // Full dual-script simulated DOM E2E test (`page_hook.js` <-> `content_player_sync.js` <-> mock Chrome Port)!
           (async () => {
-            const posted = [];
-            const msgListeners = [];
+            const winMsgListeners = [];
+            const docListeners = {};
             const fetchCalls = [];
-            const goodJson3 = JSON.stringify({ events: [{ tStartMs: 500, dDurationMs: 1800, segs: [{ utf8: "Hello from Chrome cookies!" }] }] });
+            const portOut = [];
+            const portInListeners = [];
+            const videoListeners = {};
+            const goodJson3 = JSON.stringify({
+              events: [
+                { tStartMs: 500, dDurationMs: 1800, segs: [{ utf8: "Hello from Chrome cookies!" }] },
+                { tStartMs: 2600, dDurationMs: 2000, segs: [{ utf8: "Second line zero delay." }] }
+              ]
+            });
             const mockPr = {
               videoDetails: { videoId: "DomHookVid1", title: "Hook Test", lengthSeconds: "45" },
               captions: {
                 playerCaptionsTracklistRenderer: {
                   captionTracks: [
-                    { languageCode: "en", vssId: ".en", baseUrl: "https://www.youtube.com/api/timedtext?v=DomHookVid1&fmt=srv3&lang=en" }
+                    { languageCode: "en", vssId: ".en", baseUrl: "/api/timedtext?v=DomHookVid1&fmt=srv3&lang=en" }
                   ]
                 }
               }
             };
+            const mockVideo = {
+              currentSrc: "blob:https://www.youtube.com/ef12-3456",
+              src: "blob:https://www.youtube.com/ef12-3456",
+              currentTime: 0,
+              duration: 45,
+              playbackRate: 1.0,
+              paused: true,
+              muted: false,
+              volume: 1.0,
+              readyState: 4,
+              isConnected: true,
+              textTracks: [],
+              parentElement: null,
+              querySelectorAll: () => [],
+              addEventListener: (ev, fn) => { (videoListeners[ev] = videoListeners[ev] || []).push(fn); },
+              play: async () => { mockVideo.paused = false; },
+              pause: () => { mockVideo.paused = true; },
+            };
+            const timers = [];
             const simCtx = {
-              console, URL, URLSearchParams, Uint8Array, ArrayBuffer, DataView, WeakMap, Set, Map, JSON, Promise, Math, Number, String, Array, Object, Boolean, RegExp, Error,
+              console, URL, URLSearchParams, Uint8Array, ArrayBuffer, DataView, WeakMap, WeakSet, Set, Map, JSON, Promise, Math, Number, String, Array, Object, Boolean, RegExp, Error,
+              HTMLElement: function() {},
+              Element: function() {},
+              getComputedStyle: () => ({ position: "relative" }),
+              performance: { now: () => Date.now() },
               btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+              atob: (s) => Buffer.from(s, 'base64').toString('binary'),
               setInterval: () => 0,
-              setTimeout: () => 0,
-              location: { hostname: "www.youtube.com", search: "?v=DomHookVid1", pathname: "/watch", href: "https://www.youtube.com/watch?v=DomHookVid1" },
+              clearInterval: () => {},
+              setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+              clearTimeout: (id) => { const t = timers.find((x) => x.id === id); if (t) t.cleared = true; },
+              requestAnimationFrame: (fn) => fn(),
+              MutationObserver: function() { this.observe = () => {}; },
+              location: { hostname: "www.youtube.com", search: "?v=DomHookVid1", pathname: "/watch", href: "https://www.youtube.com/watch?v=DomHookVid1&t=5s", origin: "https://www.youtube.com" },
               document: {
                 title: "Hook Test - YouTube",
+                readyState: "complete",
+                hidden: false,
+                documentElement: {},
+                head: { appendChild: () => {} },
+                body: { appendChild: () => {}, insertBefore: () => {}, style: {}, addEventListener: () => {} },
+                createElement: (tag) => ({
+                  tagName: String(tag || "").toUpperCase(),
+                  style: {},
+                  classList: { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false },
+                  setAttribute: () => {},
+                  removeAttribute: () => {},
+                  hasAttribute: () => false,
+                  appendChild: () => {},
+                  insertBefore: () => {},
+                  addEventListener: () => {},
+                  attachShadow: () => ({ appendChild: () => {}, getElementById: () => null, adoptedStyleSheets: [] }),
+                  content: { cloneNode: () => ({}) },
+                  innerHTML: "",
+                  textContent: "",
+                }),
                 getElementById: (id) => id === "movie_player" ? { getPlayerResponse: () => mockPr, classList: { contains: () => false } } : null,
                 querySelector: () => null,
+                querySelectorAll: (sel) => sel === "video" ? [mockVideo] : [],
+                addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+              },
+              chrome: {
+                runtime: {
+                  connect: () => ({
+                    onMessage: { addListener: (fn) => portInListeners.push(fn) },
+                    onDisconnect: { addListener: () => {} },
+                    postMessage: (msg) => portOut.push(msg),
+                  }),
+                },
               },
               XMLHttpRequest: function() {},
               fetch: async (url, opts) => {
                 fetchCalls.push({ url, credentials: opts && opts.credentials });
                 if (url.includes("force429=1")) {
-                  return { ok: false, status: 429, text: async () => "<html><title>Sorry...</title></html>" };
+                  return { ok: false, status: 429, text: async () => "<html><title>Sorry...</title></html>", clone: function() { return this; } };
                 }
-                return { ok: true, status: 200, text: async () => goodJson3 };
+                return { ok: true, status: 200, text: async () => goodJson3, clone: function() { return this; } };
               },
-              addEventListener: (ev, fn) => { if (ev === "message") msgListeners.push(fn); },
-              postMessage: (msg) => posted.push(msg),
+              addEventListener: (ev, fn) => { if (ev === "message") winMsgListeners.push(fn); },
+              postMessage: (msg) => {
+                for (const fn of [...winMsgListeners]) fn({ source: vmWin, data: msg });
+              },
             };
             simCtx.XMLHttpRequest.prototype.open = function() {};
             simCtx.window = simCtx;
             simCtx.globalThis = simCtx;
             vm.createContext(simCtx);
-            vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), simCtx);
             const vmWin = vm.runInContext("window", simCtx);
+            vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), simCtx);
+            vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), simCtx);
 
-            // 1) Trigger `fetch_caption_url` relay where backend ANDROID URL gets 429 -> must fall back to in-page WEB track with credentials:"include"!
-            for (const fn of msgListeners) {
-              fn({ source: vmWin, data: { ns: "__VIBEDUB_PAGE_CTRL__", cmd: "fetch_caption_url", req_id: "req_429_fb", url: "https://www.youtube.com/api/timedtext?v=DomHookVid1&force429=1&fmt=json3", media_key: "yt:DomHookVid1", source_lang: "en" } });
-            }
-            await new Promise((r) => setTimeout(r, 30));
-            const relRes = posted.find((m) => m.eventType === "caption_url_result" && m.detail && m.detail.req_id === "req_429_fb");
-            if (!relRes || !relRes.detail.ok || relRes.detail.body !== goodJson3) throw new Error('Relay 429->page fallback failed: ' + JSON.stringify(posted));
+            const sendFromBackend = async (payload) => {
+              for (const fn of portInListeners) await fn({ type: "backend_event", payload });
+            };
+
+            // 1) Backend sends `fetch_caption_url` (with force429 URL) -> content_player_sync bridges to page_hook -> falls back to relative WEB track -> caption_url_result posted to port!
+            await sendFromBackend({
+              type: "fetch_caption_url", req_id: "req_bridge_429",
+              url: "https://www.youtube.com/api/timedtext?v=DomHookVid1&force429=1&fmt=json3",
+              media_key: "yt:DomHookVid1", source_lang: "en",
+            });
+            await new Promise((r) => setTimeout(r, 40));
+            const capResMsg = portOut.find((m) => m.type === "caption_url_result" && m.req_id === "req_bridge_429");
+            if (!capResMsg || !capResMsg.ok || capResMsg.body !== goodJson3) throw new Error('content_player_sync relay bridge failed: ' + JSON.stringify(portOut));
             if (!fetchCalls.every((c) => c.credentials === "include")) throw new Error('Expected credentials:include on all in-page fetches');
-            if (!fetchCalls.some((c) => c.url.includes("fmt=json3") && !c.url.includes("fmt=srv3"))) throw new Error('Expected rewritten fmt=json3 URL');
-
-            // 2) Trigger `probe_active_media` -> must emit active_media_info + cached/fetched subtitle_payload!
-            posted.length = 0;
-            for (const fn of msgListeners) {
-              fn({ source: vmWin, data: { ns: "__VIBEDUB_PAGE_CTRL__", cmd: "probe_active_media", preferred_lang: "auto" } });
+            if (!fetchCalls.some((c) => c.url.startsWith("https://www.youtube.com/api/timedtext") && c.url.includes("fmt=json3") && !c.url.includes("fmt=srv3"))) {
+              throw new Error('Expected absolute rewritten fmt=json3 URL: ' + JSON.stringify(fetchCalls));
             }
-            await new Promise((r) => setTimeout(r, 30));
-            const infoEv = posted.find((m) => m.eventType === "active_media_info");
-            const subEv = posted.find((m) => m.eventType === "subtitle_payload");
-            if (!infoEv || infoEv.detail.media_key !== "yt:DomHookVid1" || infoEv.detail.is_native_vi !== false) throw new Error('active_media_info failed');
-            if (!subEv || subEv.detail.format !== "json3" || subEv.detail.raw !== goodJson3) throw new Error('Browser-First subtitle_payload failed');
 
-            // 3) Native-VI video (`a.vi` ASR + manual EN) -> must mark `is_native_vi: true` and NOT fetch EN track!
+            // 2) Also verify empty-URL relay (`url: ""`, `media_key: "yt:DomHookVid1"`) succeeds via cached/in-page track!
+            await sendFromBackend({ type: "fetch_caption_url", req_id: "req_empty_url", url: "", media_key: "yt:DomHookVid1", source_lang: "en" });
+            await new Promise((r) => setTimeout(r, 30));
+            const capEmptyRes = portOut.find((m) => m.type === "caption_url_result" && m.req_id === "req_empty_url");
+            if (!capEmptyRes || !capEmptyRes.ok || capEmptyRes.body !== goodJson3) throw new Error('Empty-URL relay failed');
+
+            // 3) Simulate Browser-First `probe_active_media` -> emits `active_media_info` + `subtitle_payload`, backend replies `active_ingest_status (ok: true)` -> cancels fallback timer!
+            portOut.length = 0;
+            simCtx.postMessage({ ns: "__VIBEDUB_PAGE_CTRL__", cmd: "probe_active_media", preferred_lang: "auto" });
+            await new Promise((r) => setTimeout(r, 30));
+            if (!portOut.some((m) => m.type === "active_media_info" && m.media_url === "https://www.youtube.com/watch?v=DomHookVid1")) {
+              throw new Error('active_media_info missing canonical media_url');
+            }
+            if (!portOut.some((m) => m.type === "subtitle_payload" && m.media_key === "yt:DomHookVid1" && m.raw === goodJson3)) {
+              throw new Error('subtitle_payload not forwarded to backend');
+            }
+            // Backend confirms active ingest OK
+            await sendFromBackend({ type: "active_ingest_status", ok: true, media_key: "yt:DomHookVid1", total_cues: 2, first_cue_pts_s: 0.5 });
+
+            // 4) Simulate user clicking Play while `video.currentSrc` is `blob:https://www.youtube.com/...`!
+            //    MUST NOT wipe `activeYoutubeIngestOk` or leak `blob:` as `media_url` or spam duplicate `subtitle_payload` / `cues_window`!
+            portOut.length = 0;
+            mockVideo.paused = false;
+            for (const fn of (videoListeners["play"] || [])) fn();
+            await new Promise((r) => setTimeout(r, 30));
+            const helloMsg = portOut.find((m) => m.type === "hello");
+            if (!helloMsg || helloMsg.media_url !== "https://www.youtube.com/watch?v=DomHookVid1") {
+              throw new Error('Play leaked blob URL in hello: ' + JSON.stringify(helloMsg));
+            }
+            if (portOut.some((m) => m.type === "cues_window")) {
+              throw new Error('Play triggered duplicate cues_window after active_ingest_status OK!');
+            }
+            if (portOut.some((m) => m.type === "subtitle_payload")) {
+              throw new Error('Play resent duplicate 50KB subtitle_payload after active_ingest_status OK!');
+            }
+
+            // 5) Muting playing video MUST send `{ type: "pause", paused: true }` (not overwritten with `paused: false`!)
+            portOut.length = 0;
+            mockVideo.muted = true;
+            for (const fn of (videoListeners["volumechange"] || [])) fn();
+            const pauseMsg = portOut.find((m) => m.type === "pause");
+            if (!pauseMsg || pauseMsg.paused !== true) throw new Error('sendToBackend overwrote paused:true: ' + JSON.stringify(pauseMsg));
+            mockVideo.muted = false;
+
+            // 6) Backend returns `active_ingest_status { ok: false }` -> MUST fall back to `cues_window`!
+            portOut.length = 0;
+            await sendFromBackend({ type: "active_ingest_status", ok: false, reason: "no_innertube_captions" });
+            if (!portOut.some((m) => m.type === "cues_window" && Array.isArray(m.cues) && m.cues.length >= 1)) {
+              throw new Error('active_ingest_status ok:false did not trigger cues_window fallback!');
+            }
+
+            // 7) Passive fetch interception skips `tlang=vi` and tags foreign `/api/timedtext` with `media_key: "yt:..."`
+            portOut.length = 0;
+            await simCtx.fetch("https://www.youtube.com/api/timedtext?v=PassiveVid1&lang=en&tlang=vi");
+            await new Promise((r) => setTimeout(r, 20));
+            if (portOut.some((m) => m.type === "subtitle_payload" || m.type === "cues_window")) {
+              throw new Error('Passive fetch failed to ignore tlang=vi timedtext!');
+            }
+            await simCtx.fetch("https://www.youtube.com/api/timedtext?v=PassiveVid1&lang=ja&fmt=json3");
+            await new Promise((r) => setTimeout(r, 20));
+            if (!portOut.some((m) => m.type === "subtitle_payload" && m.media_key === "yt:PassiveVid1" && m.caption_lang === "ja")) {
+              throw new Error('Passive foreign timedtext was not tagged with yt:media_key and lang=ja: ' + JSON.stringify(portOut));
+            }
+
+            // 8) Native-VI video (`a.vi` ASR + manual EN) -> page_hook marks `is_native_vi: true` (0 EN fetches) & content_player_sync fast-paths Native-VI!
             mockPr.videoDetails.videoId = "DomHookVi01";
             mockPr.captions.playerCaptionsTracklistRenderer.captionTracks = [
               { languageCode: "vi", kind: "asr", vssId: "a.vi", baseUrl: "https://www.youtube.com/api/timedtext?v=DomHookVi01&lang=vi" },
               { languageCode: "en", vssId: ".en", baseUrl: "https://www.youtube.com/api/timedtext?v=DomHookVi01&lang=en" }
             ];
             simCtx.location.search = "?v=DomHookVi01";
-            posted.length = 0;
+            simCtx.location.href = "https://www.youtube.com/watch?v=DomHookVi01";
+            portOut.length = 0;
             const fetchesBeforeVi = fetchCalls.length;
-            for (const fn of msgListeners) {
-              fn({ source: vmWin, data: { ns: "__VIBEDUB_PAGE_CTRL__", cmd: "probe_active_media", preferred_lang: "auto" } });
-            }
+            simCtx.postMessage({ ns: "__VIBEDUB_PAGE_CTRL__", cmd: "probe_active_media", preferred_lang: "auto" });
             await new Promise((r) => setTimeout(r, 30));
-            const viInfo = posted.find((m) => m.eventType === "active_media_info");
-            if (!viInfo || viInfo.detail.is_native_vi !== true || fetchCalls.length !== fetchesBeforeVi) throw new Error('Native-VI guard in page_hook failed');
+            const viInfo = portOut.find((m) => m.type === "active_media_info" && m.media_key === "yt:DomHookVi01");
+            if (!viInfo || viInfo.is_native_vi !== true || fetchCalls.length !== fetchesBeforeVi) {
+              throw new Error('Native-VI guard in dual-script DOM failed: ' + JSON.stringify(portOut));
+            }
             console.log(JSON.stringify({ ok: true }));
           })().catch((e) => { console.error(e); process.exit(1); });
         """

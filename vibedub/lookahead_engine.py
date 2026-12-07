@@ -822,6 +822,7 @@ class LookaheadEngine:
         self.cast_registry = MediaCastRegistry(self.pipeline.speakers, max_media=16)
         self._scheduled: list[ScheduledDubSegment] = []
         self._covered_ranges: dict[tuple[str, int], list[tuple[float, float]]] = {}
+        self._dispatched_vod_segs: dict[tuple[str, int, str], set[int]] = {}
         self._speaker_audio_cache: dict[str, list[tuple[float, float, np.ndarray]]] = {}
         self._vod_carry_by_source: dict[str, tuple[float, np.ndarray]] = {}
         self._media_context_corpus: dict[str, list[str]] = {}
@@ -1062,16 +1063,26 @@ class LookaheadEngine:
         win_start = min(c.pts_start for c in cues)
         win_end = max(c.pts_end for c in cues)
         self._priority_seq += 1
+        media_key = normalize_media_key(lease.media_ref if lease else "", source_id)
+        cue_seg_indices = [c.seg_index for c in cues if c.seg_index >= 0]
 
         async def _run():
-            await self.process_cues_window(
-                source_id=source_id,
-                source_kind=source_kind,
-                cues=cues,
-                stitch=stitch,
-                source_lang=source_lang,
-                dispatch_locally=dispatch_locally,
-            )
+            try:
+                await self.process_cues_window(
+                    source_id=source_id,
+                    source_kind=source_kind,
+                    cues=cues,
+                    stitch=stitch,
+                    source_lang=source_lang,
+                    dispatch_locally=dispatch_locally,
+                )
+            finally:
+                if cue_seg_indices:
+                    disp_set = self._dispatched_vod_segs.get((source_id, epoch, media_key))
+                    if disp_set is not None:
+                        for c in cues:
+                            if c.seg_index >= 0 and not self._is_already_covered(source_id, epoch, c.pts_start, c.pts_end):
+                                disp_set.discard(c.seg_index)
 
         self._priority_queue.put_nowait(
             (int(priority), self._priority_seq, source_id, epoch, win_start, win_end, _run)
@@ -1164,6 +1175,8 @@ class LookaheadEngine:
 
         self._job_counter += 1
         jid = f"job_{self._job_counter}"
+        media_key = normalize_media_key(lease.media_ref if lease else "", source_id)
+        cue_seg_indices = [c.seg_index for c in cues if c.seg_index >= 0]
 
         async def _runner() -> list[ScheduledDubSegment]:
             try:
@@ -1187,6 +1200,12 @@ class LookaheadEngine:
                 return []
             finally:
                 self._inflight_jobs.pop(jid, None)
+                if cue_seg_indices:
+                    disp_set = self._dispatched_vod_segs.get((source_id, epoch, media_key))
+                    if disp_set is not None:
+                        for c in cues:
+                            if c.seg_index >= 0 and not self._is_already_covered(source_id, epoch, c.pts_start, c.pts_end):
+                                disp_set.discard(c.seg_index)
 
         task = asyncio.create_task(_runner())
         self._inflight_jobs[jid] = _LookaheadJob(
@@ -1200,6 +1219,14 @@ class LookaheadEngine:
         )
         return task
 
+    @staticmethod
+    def _pick_non_auto_lang(*langs: Optional[str]) -> str:
+        for lg in langs:
+            s = str(lg or "").strip().lower().split("-")[0]
+            if s and s != "auto":
+                return s
+        return "auto"
+
     async def ingest_active_youtube(
         self,
         source_id: str,
@@ -1210,7 +1237,7 @@ class LookaheadEngine:
         preferred_lang: str = "auto",
         dispatch_locally: bool = False,
         fetch_zone0_audio: bool = True,
-        browser_caption_fetcher: Optional[Callable[[str, str, str], Awaitable[Optional[str]]]] = None,
+        browser_caption_fetcher: Optional[Callable[[str, str, str], Awaitable[Optional[str | tuple[str, str]]]]] = None,
         prefetched_caption_body: Optional[str] = None,
         prefetched_caption_lang: str = "",
         audio_fallback_if_no_captions: bool = True,
@@ -1219,7 +1246,7 @@ class LookaheadEngine:
         v5.0 Active YouTube VOD Extractor (F01 + Global Cast Clustering + DB-First State-Machine):
         Works WITHOUT CC enabled on YouTube AND survives backend `HTTP 429` rate limits!
         1. Fetches captions (`&fmt=json3`) + original-audio `itag=139` via InnerTube `ANDROID 20.10.38`.
-        2. If backend `GET /api/timedtext` gets `HTTP 429` or `0` bytes:
+        2. If backend `GET /api/timedtext` gets `HTTP 429` or `0` bytes (or InnerTube omits `caption_url` / errors):
            - Tier-1B: Uses Browser-First `prefetched_caption_body` (authenticated Chrome `credentials: "include"`).
            - Tier-1C: Asks connected Chrome extension tab via `browser_caption_fetcher` (`fetch_caption_url` relay).
            - Tier-1D: Automatically falls back to Zone-0 `audio_url` -> `VOD VAD` + `MLX Whisper` pre-transcription!
@@ -1232,11 +1259,11 @@ class LookaheadEngine:
         try:
             bundle = await fetch_youtube_innertube_bundle(video_id_or_url, preferred_lang=preferred_lang)
         except Exception as exc:
-            if prefetched_caption_body:
+            if prefetched_caption_body or browser_caption_fetcher is not None:
                 vid_fb = extract_youtube_video_id(video_id_or_url) or ""
                 bundle = YouTubeExtractResult(
                     video_id=vid_fb or str(video_id_or_url),
-                    source_lang=prefetched_caption_lang or preferred_lang or "auto",
+                    source_lang=self._pick_non_auto_lang(prefetched_caption_lang, preferred_lang),
                     canonical_url=f"https://www.youtube.com/watch?v={vid_fb}" if vid_fb else str(video_id_or_url),
                     media_key=f"yt:{vid_fb}" if vid_fb else normalize_media_key(video_id_or_url, source_id),
                 )
@@ -1281,7 +1308,7 @@ class LookaheadEngine:
 
         # Tier-1B: Browser-First authenticated caption payload (zero backend 429!)
         if not bundle.cues and not bundle.is_native_vi and prefetched_caption_body:
-            p_lang = prefetched_caption_lang or bundle.source_lang or preferred_lang or "auto"
+            p_lang = self._pick_non_auto_lang(prefetched_caption_lang, bundle.source_lang, preferred_lang)
             p_cues, p_fmt = parse_caption_payload_to_extracted_cues(prefetched_caption_body, default_lang=p_lang)
             if p_cues:
                 bundle.cues = p_cues
@@ -1293,25 +1320,35 @@ class LookaheadEngine:
                     bundle.is_native_vi = True
 
         # Tier-1C: Backend-to-Browser Relay Fallback (`fetch_caption_url` over `/ws/web-lookahead`)
+        # Runs even if ANDROID InnerTube omitted `caption_url` so browser cache / in-page `movie_player` still recovers!
         if (
             not bundle.cues
             and not bundle.is_native_vi
-            and bundle.caption_url
             and browser_caption_fetcher is not None
+            and (bundle.caption_url or media_key)
         ):
+            relayed_raw: Optional[str | tuple[str, str]] = None
             try:
-                relayed_body = await browser_caption_fetcher(
-                    bundle.caption_url,
+                relayed_raw = await browser_caption_fetcher(
+                    bundle.caption_url or "",
                     media_key,
-                    bundle.source_lang or preferred_lang or "auto",
+                    self._pick_non_auto_lang(bundle.source_lang, preferred_lang),
                 )
             except Exception:
-                relayed_body = None
+                relayed_raw = None
+            relayed_body = ""
+            relayed_lang = ""
+            if isinstance(relayed_raw, tuple) and len(relayed_raw) >= 2:
+                relayed_body = str(relayed_raw[0] or "")
+                relayed_lang = str(relayed_raw[1] or "")
+            elif isinstance(relayed_raw, str):
+                relayed_body = relayed_raw
             if relayed_body:
-                r_lang = bundle.source_lang or preferred_lang or "auto"
+                r_lang = self._pick_non_auto_lang(relayed_lang, bundle.source_lang, preferred_lang)
                 r_cues, r_fmt = parse_caption_payload_to_extracted_cues(relayed_body, default_lang=r_lang)
                 if r_cues:
                     bundle.cues = r_cues
+                    bundle.source_lang = r_lang
                     bundle.timeline_source = f"browser_relay_{r_fmt}"
                     if detect_native_vietnamese_media(
                         [c.text for c in r_cues[:20]], title=bundle.title, lang_hint=r_lang
@@ -1484,6 +1521,8 @@ class LookaheadEngine:
                 "media_key": media_key,
                 "title": bundle.title,
                 "native_vi_passthrough": True,
+                "caption_http_status": int(getattr(bundle, "caption_http_status", 0) or 0),
+                "timeline_source": bundle.timeline_source or "innertube_native_vi",
                 "total_cues": len(stitched),
                 "first_cue_pts_s": round(first_spoken, 3),
                 "genre_profile": ctx.profile.content_type,
@@ -1577,6 +1616,7 @@ class LookaheadEngine:
             rows = all_ahead[:12]
 
         eff_epoch = lease.play_epoch
+        dispatched_set = self._dispatched_vod_segs.setdefault((source_id, eff_epoch, media_key), set())
         replayed = 0
         p0_cues: list[SubCue] = []
         p1_cues: list[SubCue] = []
@@ -1649,6 +1689,8 @@ class LookaheadEngine:
 
             if r.state in ("AUDIO_READY", "SYNTHESIZING"):
                 continue
+            if r.seg_index in dispatched_set:
+                continue
 
             cue_obj = SubCue(
                 pts_start=r.start_s,
@@ -1660,6 +1702,7 @@ class LookaheadEngine:
                 is_music=(r.state == "MUSIC_PASSTHROUGH"),
                 seg_index=r.seg_index,
             )
+            dispatched_set.add(r.seg_index)
             if r.start_s <= playhead_s + 22.0:
                 if len(p0_cues) < 16:
                     p0_cues.append(cue_obj)
@@ -1913,6 +1956,9 @@ class LookaheadEngine:
                 for key in list(self._covered_ranges.keys()):
                     if key[0] == source_id and key[1] < new_epoch:
                         self._covered_ranges.pop(key, None)
+                for dkey in list(self._dispatched_vod_segs.keys()):
+                    if dkey[0] == source_id and dkey[1] < new_epoch:
+                        self._dispatched_vod_segs.pop(dkey, None)
                 if any(s.source_id == source_id for s in self._scheduled):
                     cov = self._covered_ranges.setdefault((source_id, new_epoch), [])
                     for s in self._scheduled:
@@ -1945,6 +1991,9 @@ class LookaheadEngine:
             for key in list(self._covered_ranges.keys()):
                 if key[0] == source_id and key[1] < new_epoch:
                     self._covered_ranges.pop(key, None)
+            for dkey in list(self._dispatched_vod_segs.keys()):
+                if dkey[0] == source_id:
+                    self._dispatched_vod_segs.pop(dkey, None)
             if reason in ("released", "heartbeat_timeout", "reset", "media_change", "seek"):
                 self._vod_carry_by_source.pop(source_id, None)
             if reason in ("released", "heartbeat_timeout", "reset"):

@@ -357,17 +357,33 @@ def parse_json3_to_extracted_cues(raw_json: str | dict, default_lang: str = "aut
     return mark_op_ed_music_cues(cues)
 
 
+def _safe_float(val: object, default: float) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        out = float(val)
+        return out if np.isfinite(out) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _rewrite_timedtext_fmt_json3(base_url: str) -> str:
     """
-    Replace existing `fmt=...` (e.g., InnerTube ANDROID's default `&fmt=srv3`) with `fmt=json3`,
-    or append `&fmt=json3` if absent. Appending a duplicate `&fmt=json3` after `&fmt=srv3`
-    causes YouTube to obey the first `fmt=srv3` and return XML instead of JSON!
+    Replace any existing `fmt=...` query parameters (case-insensitively, e.g. InnerTube ANDROID's `&fmt=srv3`)
+    with a single `fmt=json3` parameter cleanly without mutating signed query parameters.
     """
     if not base_url:
         return ""
-    if re.search(r"([?&])fmt=[^&]*", base_url):
-        return re.sub(r"([?&])fmt=[^&]*", r"\1fmt=json3", base_url)
-    return f"{base_url}&fmt=json3" if "?" in base_url else f"{base_url}?fmt=json3"
+    if "?" not in base_url:
+        return f"{base_url}?fmt=json3"
+    prefix, query = base_url.split("?", 1)
+    frag = ""
+    if "#" in query:
+        query, frag = query.split("#", 1)
+        frag = f"#{frag}"
+    parts = [p for p in query.split("&") if p and not p.lower().startswith("fmt=")]
+    parts.append("fmt=json3")
+    return f"{prefix}?{'&'.join(parts)}{frag}"
 
 
 def parse_timedtext_xml_to_extracted_cues(raw_xml: str, default_lang: str = "auto") -> list[ExtractedCue]:
@@ -377,18 +393,20 @@ def parse_timedtext_xml_to_extracted_cues(raw_xml: str, default_lang: str = "aut
 
     if not raw_xml or "<" not in raw_xml:
         return []
-    head_l = raw_xml.lstrip()[:300].lower()
+    raw_clean = raw_xml.lstrip("\ufeff").lstrip()
+    head_l = raw_clean[:300].lower()
     if "<!doctype html" in head_l or "<html" in head_l or "<title>sorry" in head_l:
         return []
     try:
-        root = ET.fromstring(raw_xml)
+        root = ET.fromstring(raw_clean)
     except Exception:
         return []
     root_tag = root.tag.lower().rsplit("}", 1)[-1]
     if root_tag not in ("timedtext", "transcript", "tt"):
         return []
     cues: list[ExtractedCue] = []
-    nodes = list(root.iter("p")) or list(root.iter("text"))
+    p_nodes = [n for n in root.iter() if n.tag.lower().rsplit("}", 1)[-1] == "p"]
+    nodes = p_nodes or [n for n in root.iter() if n.tag.lower().rsplit("}", 1)[-1] == "text"]
     for node in nodes:
         if "t" not in node.attrib and "start" not in node.attrib:
             continue
@@ -422,14 +440,16 @@ def parse_timedtext_xml_to_extracted_cues(raw_xml: str, default_lang: str = "aut
         if not body or not re.search(r"\w", body, re.UNICODE):
             continue
         if "t" in node.attrib:
-            t_start = float(node.attrib.get("t", 0)) / 1000.0
-            dur = float(node.attrib.get("d", 2000)) / 1000.0
+            t_start = _safe_float(node.attrib.get("t"), 0.0) / 1000.0
+            dur = _safe_float(node.attrib.get("d"), 2000.0) / 1000.0
         else:
-            t_start = float(node.attrib.get("start", 0))
-            dur = float(node.attrib.get("dur", 2.0))
+            t_start = _safe_float(node.attrib.get("start"), 0.0)
+            dur = _safe_float(node.attrib.get("dur"), 2.0)
+        if dur <= 0.0:
+            dur = 2.0
         cues.append(
             ExtractedCue(
-                pts_start=round(t_start, 3),
+                pts_start=round(max(t_start, 0.0), 3),
                 pts_end=round(max(t_start + dur, t_start + 0.25), 3),
                 text=body,
                 lang=default_lang,
@@ -456,7 +476,7 @@ def parse_caption_payload_to_extracted_cues(
     into `ExtractedCue` objects while rejecting HTML error/429 pages.
     Returns `(cues, detected_format)`.
     """
-    trimmed = (raw_text or "").strip()
+    trimmed = (raw_text or "").lstrip("\ufeff").strip()
     if not trimmed or len(trimmed) < 8:
         return [], "empty"
     head_l = trimmed[:300].lower()
@@ -474,17 +494,22 @@ def parse_caption_payload_to_extracted_cues(
             for b in obj["body"]:
                 if not isinstance(b, dict) or not b.get("content"):
                     continue
-                ps = float(b.get("from", 0.0))
-                pe = float(b.get("to", ps + 1.5))
-                txt = str(b.get("content") or "").replace("\n", " ").strip()
-                if txt and pe > ps:
+                ps = _safe_float(b.get("from"), 0.0)
+                pe = _safe_float(b.get("to"), ps + 1.5)
+                raw_b = str(b.get("content") or "").replace("\n", " ").strip()
+                if not raw_b or pe <= ps:
+                    continue
+                is_music = is_music_lyric_text(raw_b)
+                body_b, inline_b = extract_sdh_inline_cue(raw_b)
+                if body_b:
                     cues_b.append(
                         ExtractedCue(
-                            pts_start=round(ps, 3),
+                            pts_start=round(max(ps, 0.0), 3),
                             pts_end=round(max(pe, ps + 0.25), 3),
-                            text=txt,
+                            text=body_b,
                             lang=default_lang,
-                            is_music=is_music_lyric_text(txt),
+                            inline_cue=inline_b,
+                            is_music=is_music,
                         )
                     )
             return mark_op_ed_music_cues(cues_b), "json_body"
@@ -493,6 +518,7 @@ def parse_caption_payload_to_extracted_cues(
         cues_x = parse_timedtext_xml_to_extracted_cues(trimmed, default_lang=default_lang)
         return cues_x, "xml" if cues_x else "unknown_xml"
     if trimmed.startswith("WEBVTT") or "-->" in trimmed:
+        is_auto_caption = ("<" in trimmed) and bool(re.search(r"<\d{2}:\d{2}:\d{2}", trimmed))
         cues_v: list[ExtractedCue] = []
         for blk in re.split(r"\r?\n\r?\n+", trimmed):
             lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
@@ -509,13 +535,43 @@ def parse_caption_payload_to_extracted_cues(
                 continue
             ps = (int(m_ts.group(1) or 0) * 3600) + int(m_ts.group(2)) * 60 + int(m_ts.group(3)) + int(m_ts.group(4)) / 1000.0
             pe = (int(m_ts.group(5) or 0) * 3600) + int(m_ts.group(6)) * 60 + int(m_ts.group(7)) + int(m_ts.group(8)) / 1000.0
-            raw_body = " ".join(lines[ts_idx + 1 :]).strip()
-            raw_body = re.sub(r"<[^>]+>", "", raw_body).strip()
+            body_lines = lines[ts_idx + 1 :]
+            raw_body = (body_lines[-1] if (is_auto_caption and len(body_lines) > 1) else " ".join(body_lines)).strip()
+            raw_body = re.sub(r"<[^>]+>|\{\\[^}]+\}", "", raw_body).strip()
             if not raw_body or pe <= ps + 0.05:
                 continue
             is_music = is_music_lyric_text(raw_body)
             body, inline_cue = extract_sdh_inline_cue(raw_body)
+            is_mono = False
+            m_mono = re.match(
+                r"^\s*[\(（]\s*(?:心の声|独白|内心|内心の声|thinking|thought|inner\s+voice)\s*[:：]\s*(.+?)\s*[\)）]\s*$",
+                body,
+                re.IGNORECASE,
+            )
+            if m_mono:
+                body = m_mono.group(1).strip()
+                is_mono = True
+            spk_hint = ""
+            m_spk = re.match(r"^\s*(?:\[([^\]]{1,24})\]|([A-Z][A-Za-z0-9\s]{1,18}))\s*:\s*(.+)$", body)
+            if m_spk:
+                spk_hint = (m_spk.group(1) or m_spk.group(2) or "").strip()
+                body = m_spk.group(3).strip()
+            if not is_music:
+                body = re.sub(
+                    r"[\[\(（]\s*(?:music|applause|cheering|clapping|bell\s+rings?|door\s+slams?|gunshot|explosion|siren|silence|inaudible|音楽|拍手|効果音|音乐|掌声|музыка|аплодисменты)[^\]\)）]*[\]\)）]",
+                    "",
+                    body,
+                    flags=re.IGNORECASE,
+                )
+                body = re.sub(r"\s+", " ", body).strip()
             if not body or not re.search(r"\w", body, re.UNICODE):
+                continue
+            if cues_v and body.startswith(cues_v[-1].text) and len(body) > len(cues_v[-1].text):
+                delta = body[len(cues_v[-1].text) :].strip()
+                if delta:
+                    body = delta
+            elif cues_v and body == cues_v[-1].text and abs(ps - cues_v[-1].pts_end) < 0.25:
+                cues_v[-1].pts_end = max(cues_v[-1].pts_end, round(pe, 3))
                 continue
             cues_v.append(
                 ExtractedCue(
@@ -523,8 +579,10 @@ def parse_caption_payload_to_extracted_cues(
                     pts_end=round(max(pe, ps + 0.25), 3),
                     text=body,
                     lang=default_lang,
+                    raw_speaker_hint=spk_hint,
                     inline_cue=inline_cue,
                     is_music=is_music,
+                    is_inner_monologue=is_mono,
                 )
             )
         return mark_op_ed_music_cues(cues_v), "vtt" if cues_v else "empty_vtt"

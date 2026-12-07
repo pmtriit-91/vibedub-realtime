@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Awaitable, Callable, Optional
 
+from .dub_cache import normalize_media_key
+
 
 class SourceKind(IntEnum):
     """Strict priority order: lower integer = higher priority (1 > 2 > 3 > 4)."""
@@ -290,9 +292,24 @@ class SourceRouter:
                 if browser_pid is not None:
                     lease.browser_pid = browser_pid
                 if media_ref and media_ref != lease.media_ref:
-                    lease.media_ref = media_ref
-                    lease.play_epoch += 1
-                    flushed.append((source_id, "media_change", float(playhead_s or 0.0), lease.play_epoch))
+                    incoming_l = media_ref.strip().lower()
+                    existing_l = (lease.media_ref or "").strip().lower()
+                    # Never overwrite a canonical URL with an ephemeral MediaSource `blob:` / `mediasource:` URL!
+                    if incoming_l.startswith(("blob:", "mediasource:")) and existing_l and not existing_l.startswith(("blob:", "mediasource:")):
+                        pass
+                    else:
+                        same_canonical = bool(
+                            lease.media_ref
+                            and normalize_media_key(media_ref, source_id) == normalize_media_key(lease.media_ref, source_id)
+                        )
+                        if same_canonical:
+                            # Keep canonical non-query-noisy ref when equivalent (e.g. watch?v=ID vs watch?v=ID&t=12s)
+                            if existing_l.startswith(("blob:", "mediasource:")) or not lease.media_ref:
+                                lease.media_ref = media_ref
+                        else:
+                            lease.media_ref = media_ref
+                            lease.play_epoch += 1
+                            flushed.append((source_id, "media_change", float(playhead_s or 0.0), lease.play_epoch))
                 lease.has_subtitles = has_subtitles or lease.has_subtitles
                 if playhead_s is not None:
                     lease.playhead_s = float(playhead_s)

@@ -254,15 +254,60 @@
   }
 
   /**
-   * Rewrite any existing `fmt=...` query parameter (e.g. `fmt=srv3`) to `fmt=json3`,
-   * or append `&fmt=json3` / `?fmt=json3` cleanly without duplicating `fmt=`.
+   * Rewrite any existing `fmt=...` query parameters (e.g. `fmt=srv3`, case-insensitively) to a single `fmt=json3`,
+   * resolving relative `/api/timedtext?...` URLs against `location.href` when available.
    */
   function rewriteTimedtextFmtJson3(baseUrl) {
     if (!baseUrl || typeof baseUrl !== "string") return "";
-    if (/([?&])fmt=[^&]*/i.test(baseUrl)) {
-      return baseUrl.replace(/([?&])fmt=[^&]*/i, "$1fmt=json3");
+    let resolved = baseUrl;
+    try {
+      if (typeof URL !== "undefined" && typeof location !== "undefined" && location?.href) {
+        resolved = new URL(baseUrl, location.href).href;
+      }
+    } catch (_) {}
+    const qIdx = resolved.indexOf("?");
+    if (qIdx < 0) return `${resolved}?fmt=json3`;
+    const prefix = resolved.slice(0, qIdx);
+    const rest = resolved.slice(qIdx + 1);
+    const hashIdx = rest.indexOf("#");
+    const query = hashIdx >= 0 ? rest.slice(0, hashIdx) : rest;
+    const frag = hashIdx >= 0 ? rest.slice(hashIdx) : "";
+    const parts = query.split("&").filter((p) => p && !p.toLowerCase().startsWith("fmt="));
+    parts.push("fmt=json3");
+    return `${prefix}?${parts.join("&")}${frag}`;
+  }
+
+  /**
+   * Extract YouTube `/api/timedtext` metadata (`videoId`, `lang`, `hasTlang`, `isVi`) for passive fetch/XHR hooks.
+   */
+  function parseYouTubeTimedtextUrlMeta(url) {
+    if (!url || typeof url !== "string" || !url.toLowerCase().includes("/api/timedtext")) {
+      return null;
     }
-    return baseUrl.includes("?") ? `${baseUrl}&fmt=json3` : `${baseUrl}?fmt=json3`;
+    try {
+      const base = typeof location !== "undefined" && location?.href ? location.href : "https://www.youtube.com/";
+      const u = new URL(url, base);
+      const v = u.searchParams.get("v") || "";
+      const langRaw = String(u.searchParams.get("lang") || "").toLowerCase();
+      const lang = langRaw ? langRaw.split("-")[0] : "auto";
+      const hasTlang = Boolean(u.searchParams.get("tlang"));
+      return {
+        videoId: /^[A-Za-z0-9_-]{11}$/.test(v) ? v : "",
+        lang,
+        hasTlang,
+        isVi: lang === "vi",
+      };
+    } catch (_) {
+      const vm = url.match(/[?&]v=([A-Za-z0-9_-]{11})(?:[&#]|$)/);
+      const lm = url.match(/[?&]lang=([A-Za-z]{2,3})(?:[-&#]|$)/i);
+      const lg = lm ? lm[1].toLowerCase() : "auto";
+      return {
+        videoId: vm ? vm[1] : "",
+        lang: lg,
+        hasTlang: /([?&])tlang=[^&]*/i.test(url),
+        isVi: lg === "vi",
+      };
+    }
   }
 
   /**
@@ -333,7 +378,7 @@
    */
   function isValidSubtitleText(text) {
     if (!text || typeof text !== "string") return false;
-    const trimmed = text.trim();
+    const trimmed = text.replace(/^\uFEFF/, "").trim();
     if (trimmed.length < 12 || trimmed.length > 2000000) return false;
     const head = trimmed.slice(0, 300).toLowerCase();
     if (head.includes("<!doctype html") || head.includes("<html") || head.includes("<title>sorry")) {
@@ -348,8 +393,8 @@
         return false;
       }
     }
-    if (trimmed.startsWith("<") && (/<timedtext\b/i.test(head) || /<transcript\b/i.test(head))) {
-      return trimmed.includes("<p ") || trimmed.includes("<text ");
+    if (trimmed.startsWith("<") && (/<timedtext\b/i.test(head) || /<transcript\b/i.test(head) || /<tt\b/i.test(head))) {
+      return /<(?:p|text)\s/i.test(trimmed);
     }
     return false;
   }
@@ -365,6 +410,7 @@
       parseM3u8Subtitles,
       parseM3u8MediaSegments,
       rewriteTimedtextFmtJson3,
+      parseYouTubeTimedtextUrlMeta,
       selectYouTubeCaptionTrack,
       isValidSubtitleText,
     };
@@ -384,9 +430,11 @@
   // F08: Ring buffer retaining pre-buffered MSE segments (0..25s) before Play / port ready
   const prePlayRing = [];
   const prefetchedHlsSegUrls = new Set();
+  const inflightSubFetches = new Map();
   let lastAdState = false;
   let lastActiveVideoKey = "";
   let lastSubtitlePayload = null;
+  let hydratedRetryTimer = null;
 
   function emitToContent(eventType, detail) {
     window.postMessage({ ns: MSG_NS, eventType, detail }, "*");
@@ -459,7 +507,7 @@
       }
     } else if (evt.data.cmd === "probe_active_media") {
       probeActivePlatformMedia(true, evt.data.preferred_lang || "auto");
-    } else if (evt.data.cmd === "fetch_caption_url" && evt.data.url) {
+    } else if (evt.data.cmd === "fetch_caption_url" && (evt.data.url || evt.data.media_key)) {
       handleRelayCaptionFetch(evt.data);
     }
   });
@@ -620,37 +668,47 @@
     if (!subUrl || typeof origFetch !== "function") return false;
     const mediaKey = opts.mediaKey || "";
     const extra = opts.extra || {};
-    try {
-      const resp = await origFetch.call(window, subUrl, { credentials: "include" });
-      if (!resp.ok) return false;
-      const txt = await resp.text();
-      if (txt.includes("#EXTM3U") && !txt.includes("WEBVTT")) {
-        // Sub-playlist pointing to segmented .vtt chunks: fetch first few segments
-        const segUrls = txt
-          .split(/\r?\n/)
-          .map((l) => l.trim())
-          .filter((l) => l && !l.startsWith("#"))
-          .slice(0, 12);
-        let mergedVtt = "WEBVTT\n\n";
-        for (const rel of segUrls) {
-          try {
-            const abs = new URL(rel, subUrl).href;
-            const r2 = await origFetch.call(window, abs, { credentials: "include" });
-            if (r2.ok) {
-              const t2 = await r2.text();
-              mergedVtt += t2.replace(/^WEBVTT[^\n]*\n+/i, "") + "\n\n";
-            }
-          } catch (_) {}
-        }
-        handleSubtitleBody(subUrl, mergedVtt, langHint, mediaKey, extra);
-        return isValidSubtitleText(mergedVtt);
-      }
-      if (!isValidSubtitleText(txt)) return false;
-      handleSubtitleBody(subUrl, txt, langHint, mediaKey, extra);
-      return true;
-    } catch (_) {
-      return false;
+    const dedupKey = mediaKey || subUrl;
+    if (inflightSubFetches.has(dedupKey)) {
+      return inflightSubFetches.get(dedupKey);
     }
+    const run = (async () => {
+      try {
+        const resp = await origFetch.call(window, subUrl, { credentials: "include" });
+        if (!resp.ok) return false;
+        const txt = await resp.text();
+        if (txt.includes("#EXTM3U") && !txt.includes("WEBVTT")) {
+          // Sub-playlist pointing to segmented .vtt chunks: fetch first few segments
+          const segUrls = txt
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => l && !l.startsWith("#"))
+            .slice(0, 12);
+          let mergedVtt = "WEBVTT\n\n";
+          for (const rel of segUrls) {
+            try {
+              const abs = new URL(rel, subUrl).href;
+              const r2 = await origFetch.call(window, abs, { credentials: "include" });
+              if (r2.ok) {
+                const t2 = await r2.text();
+                mergedVtt += t2.replace(/^WEBVTT[^\n]*\n+/i, "") + "\n\n";
+              }
+            } catch (_) {}
+          }
+          handleSubtitleBody(subUrl, mergedVtt, langHint, mediaKey, extra);
+          return isValidSubtitleText(mergedVtt);
+        }
+        if (!isValidSubtitleText(txt)) return false;
+        handleSubtitleBody(subUrl, txt, langHint, mediaKey, extra);
+        return true;
+      } catch (_) {
+        return false;
+      } finally {
+        inflightSubFetches.delete(dedupKey);
+      }
+    })();
+    inflightSubFetches.set(dedupKey, run);
+    return run;
   }
 
   function getActiveYouTubePlayerResponse() {
@@ -692,7 +750,12 @@
       return;
     }
 
-    // 1. Reuse already-fetched authenticated payload for this exact video immediately (0ms!)
+    // 1. Coalesce with any in-flight Browser-First fetch for this exact video, then reuse cached payload (0 extra HTTP!)
+    if (mediaKey && inflightSubFetches.has(mediaKey)) {
+      try {
+        await inflightSubFetches.get(mediaKey);
+      } catch (_) {}
+    }
     if (mediaKey && lastSubtitlePayload && lastSubtitlePayload.media_key === mediaKey && lastSubtitlePayload.raw) {
       emitResult(
         true,
@@ -765,7 +828,19 @@
       if (!videoId) return;
       const key = `yt:${videoId}`;
       if (!force && key === lastActiveVideoKey) return;
-      lastActiveVideoKey = key;
+      if (pr) {
+        lastActiveVideoKey = key;
+        if (hydratedRetryTimer) {
+          clearTimeout(hydratedRetryTimer);
+          hydratedRetryTimer = null;
+        }
+      } else if (!hydratedRetryTimer) {
+        // Player response not hydrated yet on early page load — retry once shortly so Browser-First fetch runs before Play!
+        hydratedRetryTimer = setTimeout(() => {
+          hydratedRetryTimer = null;
+          probeYouTubeActiveMedia(false, preferredLang);
+        }, 1500);
+      }
 
       const tracks =
         pr && pr.captions && pr.captions.playerCaptionsTracklistRenderer
@@ -866,6 +941,11 @@
   setTimeout(() => probeActivePlatformMedia(false), 900);
   window.addEventListener("yt-navigate-finish", () => {
     prePlayRing.length = 0;
+    inflightSubFetches.clear();
+    if (hydratedRetryTimer) {
+      clearTimeout(hydratedRetryTimer);
+      hydratedRetryTimer = null;
+    }
     lastActiveVideoKey = "";
     lastSubtitlePayload = null;
     setTimeout(() => probeActivePlatformMedia(true), 600);
@@ -920,6 +1000,17 @@
     }
   }
 
+  function handlePassiveSubtitleIntercept(reqUrl, txt) {
+    const ytMeta = parseYouTubeTimedtextUrlMeta(reqUrl);
+    if (ytMeta) {
+      if (ytMeta.hasTlang || ytMeta.isVi) return;
+      const mk = ytMeta.videoId ? `yt:${ytMeta.videoId}` : "";
+      handleSubtitleBody(reqUrl, txt, ytMeta.lang || "auto", mk);
+      return;
+    }
+    handleSubtitleBody(reqUrl, txt);
+  }
+
   if (typeof origFetch === "function") {
     window.fetch = async function (...args) {
       const resp = await origFetch.apply(this, args);
@@ -928,7 +1019,7 @@
         if (looksLikeSubtitleUrl(reqUrl)) {
           const clone = resp.clone();
           const txt = await clone.text();
-          handleSubtitleBody(reqUrl, txt);
+          handlePassiveSubtitleIntercept(reqUrl, txt);
         } else if (looksLikeM3u8Url(reqUrl)) {
           const clone = resp.clone();
           const txt = await clone.text();
@@ -945,7 +1036,7 @@
     this.addEventListener("load", function () {
       try {
         if (looksLikeSubtitleUrl(this.__vibedubUrl) && typeof this.responseText === "string") {
-          handleSubtitleBody(this.__vibedubUrl, this.responseText);
+          handlePassiveSubtitleIntercept(this.__vibedubUrl, this.responseText);
         } else if (looksLikeM3u8Url(this.__vibedubUrl) && typeof this.responseText === "string") {
           handleM3u8Manifest(this.__vibedubUrl, this.responseText);
         }
