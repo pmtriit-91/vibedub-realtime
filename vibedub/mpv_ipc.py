@@ -41,6 +41,8 @@ class MPVIPCBridge:
         self._scout_cursor_s: float = 0.0
         self._ipc_task: Optional[asyncio.Task] = None
         self._scout_task: Optional[asyncio.Task] = None
+        self._vocal_restore_task: Optional[asyncio.Task] = None
+        self._vocal_cut_active: bool = False
         self._writer: Optional[asyncio.StreamWriter] = None
         self._wakeup = asyncio.Event()
 
@@ -58,6 +60,10 @@ class MPVIPCBridge:
         return True
 
     async def stop(self) -> None:
+        if self._vocal_restore_task and not self._vocal_restore_task.done():
+            self._vocal_restore_task.cancel()
+        self._vocal_restore_task = None
+        await self.set_vocal_cut(False)
         for t in (self._ipc_task, self._scout_task):
             if t and not t.done():
                 t.cancel()
@@ -85,6 +91,38 @@ class MPVIPCBridge:
             await self._writer.drain()
         except Exception:
             pass
+
+    async def set_vocal_cut(self, active: bool) -> None:
+        """Dynamic speech-gated MPV vocal filter (F16): active ONLY during dubbed dialogue, 0% muffling during music/silence!"""
+        want = bool(active)
+        if want == self._vocal_cut_active:
+            return
+        self._vocal_cut_active = want
+        if self._writer is None:
+            return
+        if want:
+            await self.send_mpv_command(["af", "remove", "@vibedub"])
+            await self.send_mpv_command(
+                ["af", "add", "@vibedub:lavfi=[stereotools=mlev=0.22:slev=1.0]"]
+            )
+        else:
+            await self.send_mpv_command(["af", "remove", "@vibedub"])
+
+    async def pulse_vocal_cut(self, duration_s: float) -> None:
+        """Activate dynamic vocal cut for `[0 .. duration_s + 0.08s]`, then restore full original stereo audio."""
+        if self._vocal_restore_task and not self._vocal_restore_task.done():
+            self._vocal_restore_task.cancel()
+        await self.set_vocal_cut(True)
+        hold_s = max(float(duration_s) + 0.08, 0.25)
+
+        async def _restore() -> None:
+            try:
+                await asyncio.sleep(hold_s)
+                await self.set_vocal_cut(False)
+            except asyncio.CancelledError:
+                pass
+
+        self._vocal_restore_task = asyncio.create_task(_restore())
 
     async def handle_state_update(
         self,
@@ -138,7 +176,12 @@ class MPVIPCBridge:
 
         if seeked or path_changed:
             self._scout_cursor_s = self.playhead_s
+            if self._vocal_restore_task and not self._vocal_restore_task.done():
+                self._vocal_restore_task.cancel()
+            await self.set_vocal_cut(False)
             await self.router.on_seek(self.SOURCE_ID, self.playhead_s)
+        if self.paused:
+            await self.set_vocal_cut(False)
 
         await self.router.acquire_or_heartbeat(
             source_id=self.SOURCE_ID,
@@ -175,15 +218,9 @@ class MPVIPCBridge:
             for idx, prop in enumerate(("path", "time-pos", "pause", "speed"), start=1):
                 await self.send_mpv_command(["observe_property", idx, prop])
 
-            # Ensure single clean @vibedub Mid-Side vocal cut filter (remove prior label if Lua already attached)
+            # Ensure clean stereo audio on connect — dynamic speech-gated `@vibedub` activates ONLY during speech!
             await self.send_mpv_command(["af", "remove", "@vibedub"])
-            await self.send_mpv_command(
-                [
-                    "af",
-                    "add",
-                    "@vibedub:lavfi=[stereotools=mlev=0.28:slev=1.0]",
-                ]
-            )
+            self._vocal_cut_active = False
 
             while True:
                 raw_line = await reader.readline()

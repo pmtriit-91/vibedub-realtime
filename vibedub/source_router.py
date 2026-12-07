@@ -206,6 +206,11 @@ class SourceRouter:
         active = self.active_lease
         suspend_live = bool(active is not None and active.kind < SourceKind.LIVE_TAP)
         acoustic_only = bool(active is not None and active.kind == SourceKind.APP_HLS_SYNC)
+        # Fix F16: MPV/IINA and App HLS Sync still play their scheduled 48kHz dubs via native Swift AVAudioEngine!
+        # Only Browser Extension & Built-in Cinema Player own playback via WebAudio.
+        native_audio_playback = bool(
+            active is not None and active.source_id in ("mpv_ipc", "app_hls_sync")
+        )
         return {
             "type": "router_control",
             "router_epoch": self._router_epoch,
@@ -214,6 +219,7 @@ class SourceRouter:
             "badge": self.active_badge,
             "suspend_live_tap": suspend_live,
             "acoustic_sync_only": acoustic_only,
+            "native_audio_playback": native_audio_playback,
             "mute_pid": active.browser_pid if active else None,
         }
 

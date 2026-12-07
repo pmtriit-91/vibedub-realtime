@@ -1,4 +1,4 @@
-# vibedub/lookahead_engine.py — Zero-Delay (+10..25s Ahead) Diarization, Grammar Cue Stitcher, DubCache & PTS Scheduler (v4.1)
+# vibedub/lookahead_engine.py — DB-First VOD Zero-Delay Backbone, Global Cast Clustering, FLAC State-Machine & PTS Scheduler (v5.0)
 from __future__ import annotations
 
 import asyncio
@@ -8,6 +8,7 @@ import re
 import subprocess
 import time
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import Awaitable, Callable, Optional
 
 import numpy as np
@@ -17,16 +18,49 @@ from .audio_analysis import AcousticProfile, analyze_utterance
 from .config import EMOTION_LABELS_VI
 from .dub_cache import (
     DubCache,
+    VODCastRecord,
+    VODMediaRecord,
+    VODSegmentRecord,
     build_segment_key,
     normalize_media_key,
     quantize_speed_bucket,
 )
+from .pause_tags import extract_sdh_inline_cue
 from .pipeline import DubbedUtterance, RealtimeDubPipeline
+from .rate_estimator import compute_slot_budget, condense_vietnamese_for_slot
 from .source_router import SourceKind, SourceRouter
-from .speaker_tracker import SpeakerMatch
-from .term_ledger import analyze_translation_context, compute_segment_context_hash
+from .speaker_tracker import (
+    MediaCastRegistry,
+    SpeakerMatch,
+    VODCastSegmentInput,
+    cluster_vod_cast,
+    load_vod_cast_profiles,
+)
+from .term_ledger import (
+    TranslationContextAnalysis,
+    analyze_translation_context,
+    compute_segment_context_hash,
+    deserialize_term_ledger,
+    serialize_term_ledger,
+)
 from .translator import BatchTurnInput, TranslationResult
+from .tts_engine import encode_flac_bytes, flac_to_wav_bytes, wav_to_flac_bytes
 from .vad import StreamingVADSegmenter
+from .vod_extractor import (
+    ExtractedCue,
+    detect_native_vietnamese_media,
+    fetch_youtube_audio_slice_pcm16k,
+    fetch_youtube_innertube_bundle,
+    is_music_lyric_text,
+    mark_op_ed_music_cues,
+    strip_fake_ts_header,
+)
+
+
+class PriorityLevel(IntEnum):
+    P0_URGENT = 0      # Playhead .. Playhead + 20s (blocks Readiness Gate)
+    P1_NEAR = 1        # Playhead + 20s .. Playhead + 60s
+    P2_BACKGROUND = 2  # Rest of video background prefetch
 
 
 @dataclass
@@ -35,6 +69,10 @@ class SubCue:
     pts_end: float
     text: str
     lang: str = "auto"
+    raw_speaker_hint: str = ""
+    inline_cue: str = ""
+    is_music: bool = False
+    is_inner_monologue: bool = False
 
 
 @dataclass
@@ -44,6 +82,11 @@ class LookaheadSpan:
     audio_16k: np.ndarray
     preset_text: str = ""
     preset_lang: str = "auto"
+    raw_speaker_hint: str = ""
+    inline_cue: str = ""
+    is_music: bool = False
+    is_inner_monologue: bool = False
+    seg_index: int = -1
 
 
 @dataclass
@@ -60,9 +103,16 @@ class ScheduledDubSegment:
     utterance: DubbedUtterance
     cache_hit: bool = False
     created_mono: float = field(default_factory=time.monotonic)
+    flac_bytes: bytes = b""
+    session_id: str = ""
+    is_music_passthrough: bool = False
+    is_native_vi_passthrough: bool = False
+    seg_index: int = -1
+    media_key: str = ""
 
-    def to_wire_dict(self, include_audio_b64: bool = True) -> dict:
+    def to_wire_dict(self, include_audio_b64: bool = True, prefer_flac: bool = False) -> dict:
         meta = self.utterance.to_meta_dict()
+        audio_fmt = "flac" if (self.flac_bytes and (prefer_flac or not include_audio_b64)) else "wav"
         meta.update(
             {
                 "type": "scheduled_dub",
@@ -74,11 +124,26 @@ class ScheduledDubSegment:
                 "pts_end": round(self.pts_end, 3),
                 "sample_rate": self.sample_rate,
                 "cache_hit": self.cache_hit,
+                "session_id": self.session_id,
+                "media_key": self.media_key,
+                "is_music_passthrough": self.is_music_passthrough,
+                "is_native_vi_passthrough": self.is_native_vi_passthrough,
+                "audio_format": audio_fmt if (self.flac_bytes or self.wav_bytes) else "none",
             }
         )
         if include_audio_b64:
-            meta["wav_b64"] = base64.b64encode(self.wav_bytes).decode("ascii")
+            if prefer_flac and self.flac_bytes:
+                meta["audio_b64"] = base64.b64encode(self.flac_bytes).decode("ascii")
+            elif self.wav_bytes:
+                meta["wav_b64"] = base64.b64encode(self.wav_bytes).decode("ascii")
         return meta
+
+    def binary_audio_payload(self) -> bytes:
+        if self.flac_bytes:
+            return self.flac_bytes
+        if self.wav_bytes:
+            return wav_to_flac_bytes(self.wav_bytes) or self.wav_bytes
+        return b""
 
 
 @dataclass
@@ -89,6 +154,7 @@ class _LookaheadJob:
     window_start_s: float
     window_end_s: float
     task: asyncio.Task
+    priority: PriorityLevel = PriorityLevel.P0_URGENT
     cancelled: bool = False
     created_mono: float = field(default_factory=time.monotonic)
 
@@ -97,6 +163,13 @@ _TERMINAL_PUNCT_RE = re.compile(r"[\.\!\?。！？…]+[\"'”’）」』]*\s*$
 _STRONG_CLAUSE_RE = re.compile(r"[;:；：][\"'”’]*\s*$")
 _WEAK_COMMA_RE = re.compile(r"[,，、][\"'”’]*\s*$")
 _TAG_STRIP_RE = re.compile(r"<[^>]+>|\{\\[^}]+\}")
+_INNER_MONOLOGUE_RE = re.compile(
+    r"[\(（]\s*(?:心の声|内心|独白|モノローグ|inner\s*thought|thinking|thought)\s*[:：]\s*([^\)）]+)\s*[\)）]",
+    re.IGNORECASE,
+)
+_SPEAKER_PREFIX_RE = re.compile(
+    r"^(?:[\[\(]\s*([A-Za-z0-9\u00c0-\u024f\u0400-\u04ff\u3040-\u9fff\s\._-]{1,28})\s*[\]\)]\s*[:：]\s*|([A-Z\u0410-\u042f][A-Za-z0-9\u0400-\u04ff\s]{1,20})\s*:\s+)"
+)
 _BRACKET_NOISE_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫🎵🎶♯♭]+")
 _HAS_ALNUM_UNICODE_RE = re.compile(r"\w", re.UNICODE)
 _CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
@@ -104,7 +177,7 @@ _VTT_TS_RE = re.compile(
     r"(?:(\d{1,2}):)?(\d{2}):(\d{2})[\.,](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[\.,](\d{3})"
 )
 
-# Ported 125+ incomplete phrase endings from LiveTube-Voice-Dubber/src/utils/yt-dlp.ts
+# 125+ EN + Russian + CJK incomplete phrase endings (F13 multilingual cue stitcher)
 INCOMPLETE_ENDINGS: frozenset[str] = frozenset(
     {
         "the", "a", "an", "of", "in", "on", "at", "to", "for", "with", "by", "from",
@@ -124,8 +197,23 @@ INCOMPLETE_ENDINGS: frozenset[str] = frozenset(
         "between", "beyond", "down", "during", "except", "inside", "into", "like",
         "near", "off", "onto", "out", "outside", "over", "past", "through",
         "throughout", "toward", "towards", "under", "underneath", "up", "upon",
-        "within", "without", "via", "per", "using", "via", "called", "named",
+        "within", "without", "via", "per", "using", "called", "named",
+        # Russian prepositions, conjunctions, particles & pronouns (Cyrillic preserved!)
+        "и", "но", "а", "или", "что", "чтобы", "как", "если", "когда",
+        "в", "во", "на", "с", "со", "к", "ко", "по", "из", "у", "о", "об",
+        "от", "до", "для", "за", "под", "над", "при", "без", "про", "через",
+        "не", "ни", "я", "ты", "он", "она", "оно", "мы", "вы", "они",
+        "это", "чтоб", "потому", "хотя", "пока", "между", "перед", "после",
     }
+)
+
+_CJK_INCOMPLETE_TAILS: tuple[str, ...] = (
+    # Japanese unambiguous mid-clause particles / connectors (avoid sentence-final colloquial `の`/`て`!)
+    "が", "を", "に", "へ", "と", "で", "から", "まで",
+    "けど", "けれど", "のに", "ので",
+    # Chinese unambiguous trailing particles / prepositions / conjunctions
+    "的", "和", "跟", "在", "把", "被", "给", "对", "向", "从",
+    "因为", "所以", "但是", "如果", "虽然", "而且", "或者", "并且",
 )
 
 STRONG_CLAUSE_SOFT_CHAR_LIMIT = 85
@@ -141,15 +229,55 @@ def _parse_ts(h: Optional[str], m: str, s: str, ms: str) -> float:
     return hh * 3600.0 + int(m) * 60.0 + int(s) + int(ms) / 1000.0
 
 
-def clean_caption_text(raw_text: str) -> str:
-    """Clean VTT/JSON3 caption text: strip inline tags, `[Music]`, `(laughter)`, `*giggles*`, and music notes."""
-    s = (raw_text or "").replace("&nbsp;", " ").replace("&amp;", "&").replace("&quot;", '"').replace("&#39;", "'")
-    s = _TAG_STRIP_RE.sub("", s)
+def clean_caption_structured(raw_text: str) -> tuple[str, str, str, bool, bool]:
+    """
+    v5.0 Structured Caption Cleaner (F13):
+    Returns `(clean_text, raw_speaker_hint, inline_cue, is_music, is_inner_monologue)`.
+    - Preserves inner monologue `(心の声：...)` / `(内心：...)` instead of deleting it!
+    - Extracts SDH cues (`[laughs]`, `(笑い)`, `[sighs]`, `(ため息)`, `[clears throat]`, `(咳払い)`)
+      into VieNeu inline cues (`[cười]`, `[thở dài]`, `[hắng giọng]`).
+    - Extracts explicit `[Speaker]:` or `NAME:` prefixes into `raw_speaker_hint`.
+    - Detects `♪ ... ♪` singing lyrics as `is_music=True` (for `MUSIC_PASSTHROUGH`).
+    - Strips non-speech noise tags (`[Music]`, `[Applause]`, `*giggles*`, HTML/ASS tags).
+    """
+    s = (
+        (raw_text or "")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&quot;", '"')
+        .replace("&#39;", "'")
+    )
+    s = _TAG_STRIP_RE.sub("", s).strip()
+    if not s:
+        return "", "", "", False, False
+
+    is_music = is_music_lyric_text(s)
+    is_monologue = False
+    if _INNER_MONOLOGUE_RE.search(s):
+        is_monologue = True
+        s = _INNER_MONOLOGUE_RE.sub(lambda m: m.group(1).strip(), s)
+
+    s, inline_cue = extract_sdh_inline_cue(s)
+
+    speaker_hint = ""
+    m_spk = _SPEAKER_PREFIX_RE.match(s)
+    if m_spk:
+        cand = (m_spk.group(1) or m_spk.group(2) or "").strip()
+        if cand and cand.lower() not in ("music", "applause", "laughter", "sigh", "sound", "sfx"):
+            speaker_hint = cand
+            s = s[m_spk.end() :].strip()
+
     s = _BRACKET_NOISE_RE.sub("", s)
     s = re.sub(r"\s+", " ", s).strip()
     if not s or not _HAS_ALNUM_UNICODE_RE.search(s):
-        return ""
-    return s
+        return "", speaker_hint, inline_cue, is_music, is_monologue
+    return s, speaker_hint, inline_cue, is_music, is_monologue
+
+
+def clean_caption_text(raw_text: str) -> str:
+    """Clean VTT/JSON3 caption text while preserving inner monologue `(心の声：...)` and stripping noise."""
+    text, _spk, _cue, _music, _mono = clean_caption_structured(raw_text)
+    return text
 
 
 def deduplicate_auto_captions(cues: list[SubCue]) -> list[SubCue]:
@@ -163,7 +291,20 @@ def deduplicate_auto_captions(cues: list[SubCue]) -> list[SubCue]:
     if len(cues) <= 1:
         return list(cues)
 
-    work = [SubCue(pts_start=c.pts_start, pts_end=c.pts_end, text=c.text.strip(), lang=c.lang) for c in cues if c.text.strip()]
+    work = [
+        SubCue(
+            pts_start=c.pts_start,
+            pts_end=c.pts_end,
+            text=c.text.strip(),
+            lang=c.lang,
+            raw_speaker_hint=c.raw_speaker_hint,
+            inline_cue=c.inline_cue,
+            is_music=c.is_music,
+            is_inner_monologue=c.is_inner_monologue,
+        )
+        for c in cues
+        if c.text.strip()
+    ]
     deduped: list[SubCue] = []
 
     for i, curr in enumerate(work):
@@ -200,6 +341,10 @@ def deduplicate_auto_captions(cues: list[SubCue]) -> list[SubCue]:
                         pts_end=curr.pts_end,
                         text=" ".join(curr_words[overlap_k:]).strip(),
                         lang=curr.lang,
+                        raw_speaker_hint=curr.raw_speaker_hint,
+                        inline_cue=curr.inline_cue,
+                        is_music=curr.is_music,
+                        is_inner_monologue=curr.is_inner_monologue,
                     )
                     if not curr.text:
                         continue
@@ -212,14 +357,22 @@ def _last_normalized_word(text: str) -> str:
     tokens = (text or "").strip().split()
     if not tokens:
         return ""
-    return re.sub(r"[^a-z']", "", tokens[-1].lower())
+    # Preserve Latin + Cyrillic (`\u0400-\u04ff`) letters so Russian prepositions/conjunctions work (F13)
+    return re.sub(r"[^a-z\u0400-\u04ff']", "", tokens[-1].lower())
+
+
+def _ends_with_incomplete_cjk(text: str) -> bool:
+    t = (text or "").strip()
+    if not t or not _CJK_CHAR_RE.search(t[-1:]):
+        return False
+    return any(t.endswith(tail) for tail in _CJK_INCOMPLETE_TAILS)
 
 
 def should_split_on_speech_gap(accumulated_text: str, gap_s: float) -> bool:
     """
-    Grammar-aware speech-gap split guard:
+    Grammar-aware speech-gap split guard (EN + RU Cyrillic + CJK):
     - Terminal punctuation (`. ! ? 。 ！ ？ …`) -> split immediately.
-    - Weak comma (`,`) or mid-phrase `INCOMPLETE_ENDINGS` word -> block split unless gap >= 3.0s!
+    - Weak comma (`,`) or mid-phrase `INCOMPLETE_ENDINGS` (EN/RU) or trailing CJK particle -> block split unless gap >= 3.0s!
     """
     trimmed = (accumulated_text or "").strip()
     if not trimmed:
@@ -231,6 +384,8 @@ def should_split_on_speech_gap(accumulated_text: str, gap_s: float) -> bool:
     last_word = _last_normalized_word(trimmed)
     if last_word and last_word in INCOMPLETE_ENDINGS:
         return gap_s >= 3.0
+    if _ends_with_incomplete_cjk(trimmed):
+        return gap_s >= 2.2
     # Unpunctuated CJK captions pause naturally between clauses around >= 0.9s
     if _CJK_CHAR_RE.search(trimmed) and gap_s >= 0.90:
         return True
@@ -257,39 +412,60 @@ def merge_orphan_fragments(cues: list[SubCue], max_orphan_gap_s: float = 1.5) ->
     if len(cues) <= 1:
         return list(cues)
 
-    work = [SubCue(pts_start=c.pts_start, pts_end=c.pts_end, text=c.text, lang=c.lang) for c in cues]
+    work = [
+        SubCue(
+            pts_start=c.pts_start,
+            pts_end=c.pts_end,
+            text=c.text,
+            lang=c.lang,
+            raw_speaker_hint=c.raw_speaker_hint,
+            inline_cue=c.inline_cue,
+            is_music=c.is_music,
+            is_inner_monologue=c.is_inner_monologue,
+        )
+        for c in cues
+    ]
     merged: list[SubCue] = []
 
     i = 0
     while i < len(work):
         curr = work[i]
-        speaker_dash_curr = curr.text.startswith(("-", "—", "–", "「", "『"))
+        speaker_dash_curr = curr.text.startswith(("-", "—", "–", "「", "『")) or bool(curr.raw_speaker_hint)
 
         if (
             merged
+            and not curr.is_music
+            and not merged[-1].is_music
             and not speaker_dash_curr
             and _is_orphan_fragment(curr.text)
             and (curr.pts_start - merged[-1].pts_end) < max_orphan_gap_s
             and (curr.pts_end - merged[-1].pts_start) <= SENTENCE_HARD_DURATION_LIMIT
         ):
             prev = merged[-1]
-            sep = "" if _CJK_CHAR_RE.search(prev.text[-1:]) else " "
+            sep = "" if (_CJK_CHAR_RE.search(prev.text[-1:]) or _CJK_CHAR_RE.search(curr.text[:1])) else " "
             prev.text = re.sub(r"\s+", " ", f"{prev.text}{sep}{curr.text}").strip()
             prev.pts_end = max(prev.pts_end, curr.pts_end)
+            if not prev.inline_cue and curr.inline_cue:
+                prev.inline_cue = curr.inline_cue
             i += 1
             continue
 
         if (
             i + 1 < len(work)
+            and not curr.is_music
+            and not work[i + 1].is_music
             and _is_orphan_fragment(curr.text)
             and not work[i + 1].text.startswith(("-", "—", "–", "「", "『"))
+            and not work[i + 1].raw_speaker_hint
             and (work[i + 1].pts_start - curr.pts_end) < max_orphan_gap_s
             and (work[i + 1].pts_end - curr.pts_start) <= SENTENCE_HARD_DURATION_LIMIT
         ):
             nxt = work[i + 1]
-            sep = "" if _CJK_CHAR_RE.search(curr.text[-1:]) else " "
+            sep = "" if (_CJK_CHAR_RE.search(curr.text[-1:]) or _CJK_CHAR_RE.search(nxt.text[:1])) else " "
             nxt.text = re.sub(r"\s+", " ", f"{curr.text}{sep}{nxt.text}").strip()
             nxt.pts_start = min(curr.pts_start, nxt.pts_start)
+            if not nxt.inline_cue and curr.inline_cue:
+                nxt.inline_cue = curr.inline_cue
             i += 1
             continue
 
@@ -326,7 +502,7 @@ def parse_vtt_or_srt(raw_sub: str, default_lang: str = "auto") -> list[SubCue]:
             raw_text = raw_lines[-1]
         else:
             raw_text = " ".join(raw_lines)
-        text = clean_caption_text(raw_text)
+        text, spk_hint, inline_cue, is_music, is_mono = clean_caption_structured(raw_text)
         if not text or pts_end <= pts_start + 0.05:
             continue
         if cues and text.startswith(cues[-1].text) and len(text) > len(cues[-1].text):
@@ -336,7 +512,18 @@ def parse_vtt_or_srt(raw_sub: str, default_lang: str = "auto") -> list[SubCue]:
         elif cues and text == cues[-1].text and abs(pts_start - cues[-1].pts_end) < 0.25:
             cues[-1].pts_end = max(cues[-1].pts_end, pts_end)
             continue
-        cues.append(SubCue(pts_start=pts_start, pts_end=pts_end, text=text, lang=default_lang))
+        cues.append(
+            SubCue(
+                pts_start=pts_start,
+                pts_end=pts_end,
+                text=text,
+                lang=default_lang,
+                raw_speaker_hint=spk_hint,
+                inline_cue=inline_cue,
+                is_music=is_music,
+                is_inner_monologue=is_mono,
+            )
+        )
     return deduplicate_auto_captions(cues)
 
 
@@ -350,7 +537,7 @@ def parse_youtube_json3(raw_json: str | dict, default_lang: str = "auto") -> lis
         if not segs:
             continue
         raw_text = "".join((s.get("utf8") or "") for s in segs).replace("\n", " ")
-        text = clean_caption_text(raw_text)
+        text, spk_hint, inline_cue, is_music, is_mono = clean_caption_structured(raw_text)
         if not text:
             continue
         t_start = float(ev.get("tStartMs", 0)) / 1000.0
@@ -360,7 +547,18 @@ def parse_youtube_json3(raw_json: str | dict, default_lang: str = "auto") -> lis
             next_start = float(events[idx + 1]["tStartMs"]) / 1000.0
             if next_start > t_start + 0.12:
                 t_end = min(t_end, next_start)
-        cues.append(SubCue(pts_start=t_start, pts_end=max(t_end, t_start + 0.25), text=text, lang=default_lang))
+        cues.append(
+            SubCue(
+                pts_start=t_start,
+                pts_end=max(t_end, t_start + 0.25),
+                text=text,
+                lang=default_lang,
+                raw_speaker_hint=spk_hint,
+                inline_cue=inline_cue,
+                is_music=is_music,
+                is_inner_monologue=is_mono,
+            )
+        )
     return deduplicate_auto_captions(cues)
 
 
@@ -399,12 +597,20 @@ def stitch_subtitle_cues(
                 txt_parts.append(f"{sep}{g.text.strip()}")
         combined = re.sub(r"\s+", " ", "".join(txt_parts)).strip()
         if combined:
+            first_spk = next((g.raw_speaker_hint for g in group if g.raw_speaker_hint), "")
+            first_cue = next((g.inline_cue for g in group if g.inline_cue), "")
+            any_music = all(g.is_music for g in group)
+            any_mono = any(g.is_inner_monologue for g in group)
             stitched.append(
                 SubCue(
                     pts_start=group[0].pts_start,
                     pts_end=max(g.pts_end for g in group),
                     text=combined,
                     lang=group[0].lang,
+                    raw_speaker_hint=first_spk,
+                    inline_cue=first_cue,
+                    is_music=any_music,
+                    is_inner_monologue=any_mono,
                 )
             )
         group.clear()
@@ -418,10 +624,17 @@ def stitch_subtitle_cues(
             continue
         nxt_cue = ordered[idx + 1] if idx + 1 < len(ordered) else None
 
+        if cue.is_music:
+            _flush_group()
+            stitched.append(cue)
+            continue
+
         if group:
             gap = cue.pts_start - group[-1].pts_end
             acc_text = " ".join(g.text.strip() for g in group)
-            speaker_dash = txt.startswith(("-", "—", "–", "「", "『"))
+            speaker_dash = txt.startswith(("-", "—", "–", "「", "『")) or (
+                bool(cue.raw_speaker_hint) and cue.raw_speaker_hint != group[-1].raw_speaker_hint
+            )
             if speaker_dash:
                 _flush_group()
             elif gap > max_gap_s and should_split_on_speech_gap(acc_text, gap):
@@ -432,7 +645,11 @@ def stitch_subtitle_cues(
         acc_len = len(acc_text)
         acc_dur = max(g.pts_end for g in group) - group[0].pts_start
         last_w = _last_normalized_word(txt)
-        incomplete_tail = bool(last_w and last_w in INCOMPLETE_ENDINGS) or bool(_WEAK_COMMA_RE.search(txt))
+        incomplete_tail = (
+            bool(last_w and last_w in INCOMPLETE_ENDINGS)
+            or bool(_WEAK_COMMA_RE.search(txt))
+            or _ends_with_incomplete_cjk(txt)
+        )
 
         is_end = bool(_TERMINAL_PUNCT_RE.search(txt))
 
@@ -464,9 +681,10 @@ def stitch_subtitle_cues(
 
 
 def decode_media_bytes_to_16k(media_bytes: bytes, timeout_s: float = 10.0) -> np.ndarray:
-    """Decode fMP4 (`init+moof`), MPEG-TS (`.ts`), AAC, WebM, or WAV bytes into 16kHz float32 mono PCM."""
+    """Decode fMP4 (`init+moof`), MPEG-TS (`.ts`, incl. fake PNG/JPG wrapper), AAC, WebM, or WAV into 16kHz float32."""
     if not media_bytes:
         return np.zeros(0, dtype=np.float32)
+    clean_bytes = strip_fake_ts_header(media_bytes)
     proc = subprocess.run(
         [
             "ffmpeg",
@@ -484,7 +702,7 @@ def decode_media_bytes_to_16k(media_bytes: bytes, timeout_s: float = 10.0) -> np
             "f32le",
             "pipe:1",
         ],
-        input=media_bytes,
+        input=clean_bytes,
         capture_output=True,
         check=False,
         timeout=timeout_s,
@@ -501,11 +719,16 @@ def scan_utterances_with_pts(
     min_silence_ms: int = 280,
     min_utterance_s: float = 0.40,
     max_utterance_s: float = 5.0,
+    vod_mode: bool = False,
+    flush_tail: bool = True,
+    carry_tail_out: Optional[list[tuple[float, np.ndarray]]] = None,
 ) -> list[LookaheadSpan]:
     """
     Fast offline-speed (~80x realtime) Silero VAD utterance scanner over a future PCM window.
-    Uses exact sample-indexed `speech_onset_sample` & `end_sample` from `StreamingVADSegmenter`
-    so scheduled dubbing aligns with the actor's lip opening within <20ms!
+    - When `vod_mode=True` (F09): uses `StreamingVADSegmenter.for_vod()` (`max_utterance_s=14.0`,
+      `min_silence_ms=480`) so natural dramatic film dialogue is never chopped mid-sentence!
+    - When `flush_tail=False` and `carry_tail_out` is supplied: exports any unfinished speech
+      crossing the end of the chunk into `carry_tail_out` instead of chopping the word in half.
     """
     x = np.asarray(pcm_16k, dtype=np.float32)
     if x.ndim > 1:
@@ -513,17 +736,32 @@ def scan_utterances_with_pts(
     if len(x) < 1600:
         return []
 
-    vad = StreamingVADSegmenter(
-        threshold=vad_threshold,
-        min_silence_ms=min_silence_ms,
-        min_utterance_s=min_utterance_s,
-        max_utterance_s=max_utterance_s,
-    )
+    if vod_mode:
+        vad = StreamingVADSegmenter.for_vod(
+            threshold=vad_threshold,
+            min_silence_ms=max(int(min_silence_ms), 480),
+            min_utterance_s=max(float(min_utterance_s), 0.45),
+            max_utterance_s=max(float(max_utterance_s), 14.0),
+        )
+    else:
+        vad = StreamingVADSegmenter(
+            threshold=vad_threshold,
+            min_silence_ms=min_silence_ms,
+            min_utterance_s=min_utterance_s,
+            max_utterance_s=max_utterance_s,
+        )
     sr = 16000.0
     emitted = vad.feed(x)
-    tail = vad.flush()
-    if tail is not None:
-        emitted.append(tail)
+    if flush_tail:
+        tail = vad.flush()
+        if tail is not None:
+            emitted.append(tail)
+    elif carry_tail_out is not None:
+        carry = vad.extract_carry_tail()
+        if carry is not None:
+            start_samp, carry_pcm = carry
+            carry_pts = pts_offset_s + (start_samp / sr)
+            carry_tail_out.append((carry_pts, carry_pcm))
 
     spans: list[LookaheadSpan] = []
     for ch in emitted:
@@ -556,11 +794,13 @@ class _SourceClockState:
 
 class LookaheadEngine:
     """
-    v4.1 Unified Zero-Delay Lookahead Engine:
-    - Grammar-Aware Cue Stitcher + TermLedger Placeholder Protection + MQM Judge.
-    - Persistent SQLite Translation & WAV Cache (`.vibedub_cache.sqlite3`) for `0ms` instant rewind/re-watch hits.
-    - Out-of-window Seek Job Cancellation (`cancel_outside_window`) cancelling queued/in-flight tasks outside
-      `[playhead - 2s, playhead + window_s]` immediately upon `SEEK`.
+    v5.0 DB-First VOD Zero-Delay Backbone & PTS Scheduler:
+    - SQLite WAL State-Machine (`vod_media`, `vod_cast`, `vod_segments`) with Lossless `FLAC` storage & active `media_key` pinning.
+    - Per-`media_key` isolated 2-Stage Mean-Centered Global Cast Clustering (`MediaCastRegistry` + `cluster_vod_cast`).
+    - Preemptive `P0_URGENT / P1_NEAR / P2_BACKGROUND` priority queue + out-of-window Seek Job Cancellation.
+    - Immutable whole-video context pre-pass (`prepass_media_context`), Ad-Guard, `NATIVE_VI_PASSTHROUGH`, `MUSIC_PASSTHROUGH`.
+    - Closed-Loop Isochrony (`compute_slot_budget` + Cinema Condenser + single-pass CIT WSOLA + `ema_syl_per_sec`).
+    - Never marks spans covered before synthesis succeeds (`F02`) and never poisons cache with fallback TTS (`F18`).
     """
 
     def __init__(
@@ -575,18 +815,29 @@ class LookaheadEngine:
         self.dub_cache = dub_cache if dub_cache is not None else DubCache()
         self.lookahead_window_s = float(lookahead_window_s)
 
+        self.cast_registry = MediaCastRegistry(self.pipeline.speakers, max_media=16)
         self._scheduled: list[ScheduledDubSegment] = []
         self._covered_ranges: dict[tuple[str, int], list[tuple[float, float]]] = {}
         self._speaker_audio_cache: dict[str, list[tuple[float, float, np.ndarray]]] = {}
+        self._vod_carry_by_source: dict[str, tuple[float, np.ndarray]] = {}
         self._media_context_corpus: dict[str, list[str]] = {}
+        self._media_context_locked: dict[str, TranslationContextAnalysis] = {}
+        self._media_native_vi: dict[str, bool] = {}
+        self._source_ad_active: dict[str, bool] = {}
+        self._source_session_ids: dict[str, str] = {}
+        self._audio_fetchers: dict[str, Callable[[float, float], Awaitable[np.ndarray]]] = {}
         self._clocks: dict[str, _SourceClockState] = {}
         self._inflight_jobs: dict[str, _LookaheadJob] = {}
+        self._priority_queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
+        self._priority_seq = 0
+        self._priority_worker_task: Optional[asyncio.Task] = None
         self._job_counter = 0
         self._cancelled_jobs_count = 0
         self._seg_counter = 0
         self._lock = asyncio.Lock()
         self._wakeup = asyncio.Event()
         self._scheduler_task: Optional[asyncio.Task] = None
+        self._active_pinned_media: str = ""
 
         self._on_segment_ready: list[Callable[[ScheduledDubSegment], Awaitable[None]]] = []
         self._on_segment_play: list[Callable[[ScheduledDubSegment, float], Awaitable[None]]] = []
@@ -599,9 +850,155 @@ class LookaheadEngine:
     def on_segment_play(self, cb: Callable[[ScheduledDubSegment, float], Awaitable[None]]) -> None:
         self._on_segment_play.append(cb)
 
+    def set_ad_state(self, source_id: str, is_ad: bool) -> None:
+        """Ad-Guard: pause subtitle/MSE ingestion & cast updates while a pre/mid-roll ad plays."""
+        self._source_ad_active[source_id] = bool(is_ad)
+
+    def is_ad_active(self, source_id: str) -> bool:
+        return bool(self._source_ad_active.get(source_id, False))
+
+    def set_session_id(self, source_id: str, session_id: str) -> None:
+        self._source_session_ids[source_id] = str(session_id or "")
+
+    def register_audio_fetcher(
+        self,
+        media_key: str,
+        fetcher: Callable[[float, float], Awaitable[np.ndarray]],
+    ) -> None:
+        self._audio_fetchers[media_key] = fetcher
+
+    def _activate_media_pin(self, media_key: str) -> None:
+        if not media_key or media_key == self._active_pinned_media:
+            return
+        if self._active_pinned_media:
+            self.dub_cache.unpin_media(self._active_pinned_media)
+        self.dub_cache.pin_media(media_key)
+        self._active_pinned_media = media_key
+
+    def _get_media_tracker(self, media_key: str):
+        tracker = self.cast_registry.get(media_key)
+        # Hydrate persisted `vod_cast` if this media tracker is empty
+        if not tracker.list_characters():
+            stored_cast = self.dub_cache.get_vod_cast(media_key)
+            if stored_cast:
+                load_vod_cast_profiles(tracker, stored_cast)
+        return tracker
+
+    def _sync_active_cast_to_pipeline(self, media_key: str) -> None:
+        tracker = self.cast_registry.get(media_key)
+        self.pipeline.speakers._characters = tracker._characters
+        self.pipeline.speakers._order = tracker._order
+        self.pipeline.speakers._next_index = tracker._next_index
+
+    def prepass_media_context(
+        self,
+        media_key: str,
+        texts: list[str],
+        *,
+        canonical_url: str = "",
+        title: str = "",
+        duration_s: float = 0.0,
+        source_lang: str = "auto",
+        timeline_source: str = "unknown",
+        enrolled_names: Optional[list[str]] = None,
+        is_native_vi: Optional[bool] = None,
+    ) -> TranslationContextAnalysis:
+        """
+        v5.0 Immutable Per-Video Context Pre-Pass (fixes F11):
+        Analyzes the full subtitle/scene corpus ONCE, locks `genre_profile`, `context_hash`, and `term_ledger`
+        in `vod_media` so seeking anywhere in a 2-hour movie NEVER suffers cache-key drift!
+        """
+        self._activate_media_pin(media_key)
+        clean_texts = [t.strip() for t in (texts or []) if t and t.strip()]
+        if title.strip():
+            sample_texts = [title.strip()] + clean_texts[:300]
+        else:
+            sample_texts = clean_texts[:300]
+
+        native_vi_flag = (
+            bool(is_native_vi)
+            if is_native_vi is not None
+            else detect_native_vietnamese_media(clean_texts[:60], source_lang)
+        )
+        self._media_native_vi[media_key] = native_vi_flag
+
+        analysis = analyze_translation_context(
+            texts=sample_texts or ["dialogue"],
+            media_id=media_key,
+            source_lang=source_lang,
+            enrolled_names=enrolled_names,
+        )
+        self._media_context_locked[media_key] = analysis
+        self.dub_cache.upsert_vod_media(
+            VODMediaRecord(
+                media_key=media_key,
+                canonical_url=canonical_url,
+                title=title,
+                duration_s=float(duration_s),
+                source_lang=source_lang,
+                timeline_source=timeline_source,
+                genre_profile=analysis.profile.content_type,
+                context_hash=analysis.context_hash,
+                term_ledger_json=serialize_term_ledger(analysis.term_ledger),
+                is_native_vi=native_vi_flag,
+            )
+        )
+        return analysis
+
+    def _resolve_media_context(
+        self,
+        media_key: str,
+        batch_texts: list[str],
+        source_lang: str,
+        enrolled_names: list[str],
+    ) -> TranslationContextAnalysis:
+        locked = self._media_context_locked.get(media_key)
+        if locked is not None:
+            return locked
+
+        # Check persisted `vod_media` table first (survives restarts with zero drift)
+        rec = self.dub_cache.get_vod_media(media_key)
+        if rec is not None and rec.context_hash and rec.term_ledger_json and rec.term_ledger_json != "[]":
+            ledger = deserialize_term_ledger(rec.term_ledger_json)
+            rebuilt = analyze_translation_context(
+                texts=batch_texts or [rec.title or "dialogue"],
+                media_id=media_key,
+                source_lang=rec.source_lang or source_lang,
+                enrolled_names=enrolled_names,
+            )
+            rebuilt.profile.content_type = rec.genre_profile or rebuilt.profile.content_type
+            rebuilt.term_ledger = ledger
+            rebuilt.context_hash = rec.context_hash
+            self._media_context_locked[media_key] = rebuilt
+            self._media_native_vi[media_key] = rec.is_native_vi
+            return rebuilt
+
+        # Streaming / incremental fallback: accumulate up to 48 lines cleanly without rolling eviction drift
+        corpus = self._media_context_corpus.setdefault(media_key, [])
+        if len(corpus) < 48:
+            for clean_txt in batch_texts:
+                t = clean_txt.strip()
+                if t and t not in corpus:
+                    corpus.append(t)
+                    if len(corpus) >= 48:
+                        break
+        if len(self._media_context_corpus) > 16:
+            oldest_mk = next(iter(self._media_context_corpus))
+            if oldest_mk != media_key:
+                self._media_context_corpus.pop(oldest_mk, None)
+
+        return analyze_translation_context(
+            texts=corpus or [t.strip() for t in batch_texts if t.strip()],
+            media_id=media_key,
+            source_lang=source_lang,
+            enrolled_names=enrolled_names,
+        )
+
     def start_scheduler(self) -> None:
         if self._scheduler_task is None or self._scheduler_task.done():
             self._scheduler_task = asyncio.create_task(self._scheduler_loop())
+        if self._priority_worker_task is None or self._priority_worker_task.done():
+            self._priority_worker_task = asyncio.create_task(self._priority_worker_loop())
 
     async def stop_scheduler(self) -> None:
         for job in list(self._inflight_jobs.values()):
@@ -609,21 +1006,82 @@ class LookaheadEngine:
             if not job.task.done():
                 job.task.cancel()
         self._inflight_jobs.clear()
-        if self._scheduler_task and not self._scheduler_task.done():
-            self._scheduler_task.cancel()
-            try:
-                await self._scheduler_task
-            except asyncio.CancelledError:
-                pass
+        for tsk in (self._scheduler_task, self._priority_worker_task):
+            if tsk and not tsk.done():
+                tsk.cancel()
+                try:
+                    await tsk
+                except asyncio.CancelledError:
+                    pass
         self._scheduler_task = None
+        self._priority_worker_task = None
+
+    async def _priority_worker_loop(self) -> None:
+        while True:
+            try:
+                prio, _seq, source_id, epoch, win_start, win_end, coro_factory = await self._priority_queue.get()
+                try:
+                    lease = self.router.active_lease
+                    if lease is None or lease.source_id != source_id or lease.play_epoch != epoch:
+                        continue
+                    if self.is_ad_active(source_id):
+                        continue
+                    await coro_factory()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    print(f"[VibeDub PriorityWorker P{prio}] Error on {source_id} [{win_start:.1f}..{win_end:.1f}]: {exc}", flush=True)
+                finally:
+                    self._priority_queue.task_done()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                print(f"[VibeDub PriorityWorker] Loop error: {exc}", flush=True)
+                await asyncio.sleep(0.05)
+
+    def enqueue_priority_cues(
+        self,
+        source_id: str,
+        source_kind: SourceKind,
+        cues: list[SubCue],
+        *,
+        priority: PriorityLevel = PriorityLevel.P1_NEAR,
+        source_lang: Optional[str] = None,
+        dispatch_locally: bool = False,
+        stitch: bool = False,
+    ) -> None:
+        """Schedule a cue batch into the preemptive P0/P1/P2 priority worker queue."""
+        if not cues:
+            return
+        lease = self.router.active_lease
+        epoch = lease.play_epoch if (lease and lease.source_id == source_id) else 0
+        win_start = min(c.pts_start for c in cues)
+        win_end = max(c.pts_end for c in cues)
+        self._priority_seq += 1
+
+        async def _run():
+            await self.process_cues_window(
+                source_id=source_id,
+                source_kind=source_kind,
+                cues=cues,
+                stitch=stitch,
+                source_lang=source_lang,
+                dispatch_locally=dispatch_locally,
+            )
+
+        self._priority_queue.put_nowait(
+            (int(priority), self._priority_seq, source_id, epoch, win_start, win_end, _run)
+        )
 
     def stats(self) -> dict:
         active_jobs = sum(1 for j in self._inflight_jobs.values() if not j.task.done() and not j.cancelled)
         return {
             "scheduled_segments": len(self._scheduled),
             "inflight_jobs": active_jobs,
+            "priority_queue_depth": self._priority_queue.qsize(),
             "cancelled_jobs": self._cancelled_jobs_count,
             "window_s": self.lookahead_window_s,
+            "pinned_media": self._active_pinned_media,
             "cache": self.dub_cache.stats(),
         }
 
@@ -635,6 +1093,8 @@ class LookaheadEngine:
         pcm_16k: np.ndarray,
         source_lang: Optional[str] = None,
         dispatch_locally: bool = True,
+        priority: PriorityLevel = PriorityLevel.P0_URGENT,
+        vod_mode: bool = True,
     ) -> asyncio.Task:
         dur_s = max(len(pcm_16k) / 16000.0, 0.5)
         win_start = float(pts_offset_s)
@@ -647,6 +1107,8 @@ class LookaheadEngine:
 
         async def _runner() -> list[ScheduledDubSegment]:
             try:
+                if self.is_ad_active(source_id):
+                    return []
                 return await self.process_audio_window(
                     source_id=source_id,
                     source_kind=source_kind,
@@ -654,9 +1116,13 @@ class LookaheadEngine:
                     pcm_16k=pcm_16k,
                     source_lang=source_lang,
                     dispatch_locally=dispatch_locally,
+                    vod_mode=vod_mode,
                     _job_id=jid,
                 )
             except asyncio.CancelledError:
+                return []
+            except Exception as exc:
+                print(f"[VibeDub LookaheadAudio] Job {jid} failed cleanly: {exc!r}", flush=True)
                 return []
             finally:
                 self._inflight_jobs.pop(jid, None)
@@ -669,6 +1135,7 @@ class LookaheadEngine:
             window_start_s=win_start,
             window_end_s=win_end,
             task=task,
+            priority=priority,
         )
         return task
 
@@ -682,6 +1149,7 @@ class LookaheadEngine:
         stitch: bool = True,
         source_lang: Optional[str] = None,
         dispatch_locally: bool = True,
+        priority: PriorityLevel = PriorityLevel.P0_URGENT,
     ) -> asyncio.Task:
         win_start = min((c.pts_start for c in cues), default=window_pts_offset_s)
         win_end = max((c.pts_end for c in cues), default=win_start + 1.0)
@@ -693,6 +1161,8 @@ class LookaheadEngine:
 
         async def _runner() -> list[ScheduledDubSegment]:
             try:
+                if self.is_ad_active(source_id):
+                    return []
                 return await self.process_cues_window(
                     source_id=source_id,
                     source_kind=source_kind,
@@ -706,6 +1176,9 @@ class LookaheadEngine:
                 )
             except asyncio.CancelledError:
                 return []
+            except Exception as exc:
+                print(f"[VibeDub LookaheadCues] Job {jid} failed cleanly: {exc!r}", flush=True)
+                return []
             finally:
                 self._inflight_jobs.pop(jid, None)
 
@@ -717,8 +1190,273 @@ class LookaheadEngine:
             window_start_s=win_start,
             window_end_s=win_end,
             task=task,
+            priority=priority,
         )
         return task
+
+    async def ingest_active_youtube(
+        self,
+        source_id: str,
+        source_kind: SourceKind,
+        video_id_or_url: str,
+        *,
+        playhead_s: float = 0.0,
+        preferred_lang: str = "auto",
+        dispatch_locally: bool = False,
+        fetch_zone0_audio: bool = True,
+    ) -> dict:
+        """
+        v5.0 Active YouTube VOD Extractor (F01 + Global Cast Clustering + DB-First State-Machine):
+        Works WITHOUT CC enabled on YouTube!
+        1. Fetches captions (`&fmt=json3`) + original-audio `itag=139` via InnerTube `ANDROID 20.10.38`.
+        2. Stitches cues, marks OP/ED singing (`MUSIC_PASSTHROUGH`), detects native Vietnamese (`NATIVE_VI_PASSTHROUGH`).
+        3. Runs immutable `prepass_media_context()` & persists all segments (`CUE_PARSED`) into SQLite `vod_segments`.
+        4. Fetches Zone-0 reference audio slice (`[playhead .. playhead + 45s]`) and runs 2-stage Mean-Centered
+           `cluster_vod_cast()` to lock speaker gender & voices before synthesizing!
+        5. Dispatches P0 Urgent (`[playhead .. playhead + 22s]`) immediately + queues P1 Near (`[+22..+65s]`).
+        """
+        bundle = await fetch_youtube_innertube_bundle(video_id_or_url, preferred_lang=preferred_lang)
+        if bundle is None or not bundle.cues:
+            return {"ok": False, "reason": "no_innertube_captions", "video": video_id_or_url}
+
+        media_key = bundle.media_key or normalize_media_key(video_id_or_url, source_id)
+        self._activate_media_pin(media_key)
+
+        raw_sub_cues = [
+            SubCue(
+                pts_start=c.pts_start,
+                pts_end=c.pts_end,
+                text=c.text,
+                lang=c.lang,
+                raw_speaker_hint=c.raw_speaker_hint,
+                inline_cue=c.inline_cue,
+                is_music=c.is_music,
+                is_inner_monologue=c.is_inner_monologue,
+            )
+            for c in bundle.cues
+        ]
+        stitched = stitch_subtitle_cues(raw_sub_cues)
+        if not stitched:
+            return {"ok": False, "reason": "empty_after_stitch", "media_key": media_key}
+
+        # Mark OP/ED singing blocks cleanly via `mark_op_ed_music_cues`
+        ext_for_music = [
+            ExtractedCue(
+                pts_start=c.pts_start,
+                pts_end=c.pts_end,
+                text=c.text,
+                lang=c.lang,
+                raw_speaker_hint=c.raw_speaker_hint,
+                inline_cue=c.inline_cue,
+                is_music=c.is_music,
+                is_inner_monologue=c.is_inner_monologue,
+            )
+            for c in stitched
+        ]
+        mark_op_ed_music_cues(ext_for_music)
+        for c, em in zip(stitched, ext_for_music):
+            c.is_music = em.is_music
+
+        # Whole-video immutable context pre-pass & native-VI guard
+        all_texts = [c.text for c in stitched if not c.is_music]
+        ctx = self.prepass_media_context(
+            media_key=media_key,
+            texts=all_texts,
+            canonical_url=bundle.canonical_url,
+            title=bundle.title,
+            duration_s=bundle.duration_s,
+            source_lang=bundle.source_lang,
+            timeline_source="innertube_json3",
+            is_native_vi=bundle.is_native_vi,
+        )
+
+        # Persist full VOD segment table in `CUE_PARSED` (or `MUSIC_PASSTHROUGH` / `NATIVE_VI_PASSTHROUGH`)
+        vod_rows: list[VODSegmentRecord] = []
+        for idx, c in enumerate(stitched):
+            nxt_start = stitched[idx + 1].pts_start if idx + 1 < len(stitched) else None
+            st_init = (
+                "NATIVE_VI_PASSTHROUGH"
+                if bundle.is_native_vi
+                else ("MUSIC_PASSTHROUGH" if c.is_music else "CUE_PARSED")
+            )
+            vod_rows.append(
+                VODSegmentRecord(
+                    media_key=media_key,
+                    seg_index=idx,
+                    start_s=c.pts_start,
+                    end_s=c.pts_end,
+                    next_start_s=nxt_start,
+                    raw_speaker_hint=c.raw_speaker_hint,
+                    source_text=c.text,
+                    inline_cue=c.inline_cue,
+                    state=st_init,
+                    budget_s=compute_slot_budget(c.pts_start, c.pts_end, nxt_start),
+                    source_lang=c.lang,
+                )
+            )
+        self.dub_cache.upsert_vod_segments(vod_rows)
+
+        if bundle.is_native_vi:
+            return {
+                "ok": True,
+                "media_key": media_key,
+                "native_vi_passthrough": True,
+                "total_cues": len(stitched),
+                "genre_profile": ctx.profile.content_type,
+            }
+
+        # Register on-demand audio slice fetcher for future seeks
+        if bundle.audio_url:
+            async def _fetch_slice(s0: float, s1: float) -> np.ndarray:
+                return await fetch_youtube_audio_slice_pcm16k(
+                    bundle.audio_url,
+                    start_s=s0,
+                    end_s=s1,
+                    bitrate_bps=bundle.audio_bitrate or 48000,
+                    content_length=bundle.audio_content_length,
+                    video_url=bundle.canonical_url,
+                )
+
+            self.register_audio_fetcher(media_key, _fetch_slice)
+
+        # Fetch Zone-0 reference audio & run 2-stage Mean-Centered Global Cast Clustering
+        zone0_start = max(0.0, float(playhead_s) - 2.0)
+        zone0_end = zone0_start + 45.0
+        zone0_pcm = np.zeros(0, dtype=np.float32)
+        if fetch_zone0_audio and bundle.audio_url:
+            zone0_pcm = await fetch_youtube_audio_slice_pcm16k(
+                bundle.audio_url,
+                start_s=zone0_start,
+                end_s=zone0_end,
+                bitrate_bps=bundle.audio_bitrate or 48000,
+                content_length=bundle.audio_content_length,
+                video_url=bundle.canonical_url,
+            )
+            if len(zone0_pcm) >= 1600:
+                self.store_speaker_audio(source_id, zone0_start, zone0_pcm)
+                await self._run_zone_global_cast_clustering(
+                    media_key=media_key,
+                    cues=stitched,
+                    pcm_16k=zone0_pcm,
+                    pcm_offset_s=zone0_start,
+                )
+
+        # Dispatch P0 Urgent ([playhead-1 .. playhead+22s]) immediately & enqueue P1 Near ([+22..+65s])
+        p0_cues = [c for c in stitched if c.pts_end >= (playhead_s - 1.0) and c.pts_start <= (playhead_s + 22.0)][:16]
+        p1_cues = [c for c in stitched if c.pts_start > (playhead_s + 22.0) and c.pts_start <= (playhead_s + 65.0)][:24]
+
+        if p0_cues:
+            self.submit_cues_window(
+                source_id=source_id,
+                source_kind=source_kind,
+                cues=p0_cues,
+                window_pcm_16k=zone0_pcm if len(zone0_pcm) >= 1600 else None,
+                window_pts_offset_s=zone0_start,
+                stitch=False,
+                source_lang=bundle.source_lang,
+                dispatch_locally=dispatch_locally,
+                priority=PriorityLevel.P0_URGENT,
+            )
+        if p1_cues:
+            self.enqueue_priority_cues(
+                source_id=source_id,
+                source_kind=source_kind,
+                cues=p1_cues,
+                priority=PriorityLevel.P1_NEAR,
+                source_lang=bundle.source_lang,
+                dispatch_locally=dispatch_locally,
+                stitch=False,
+            )
+
+        return {
+            "ok": True,
+            "media_key": media_key,
+            "title": bundle.title,
+            "source_lang": bundle.source_lang,
+            "genre_profile": ctx.profile.content_type,
+            "total_cues": len(stitched),
+            "p0_dispatched": len(p0_cues),
+            "p1_queued": len(p1_cues),
+            "has_zone0_audio": len(zone0_pcm) >= 1600,
+        }
+
+    async def _run_zone_global_cast_clustering(
+        self,
+        media_key: str,
+        cues: list[SubCue],
+        pcm_16k: np.ndarray,
+        pcm_offset_s: float,
+    ) -> int:
+        if len(pcm_16k) < 4800 or not self.pipeline.config.speaker_tracking:
+            return 0
+        pcm_end_s = pcm_offset_s + len(pcm_16k) / 16000.0
+        seg_inputs: list[VODCastSegmentInput] = []
+        for idx, c in enumerate(cues):
+            if c.is_music or c.pts_end <= pcm_offset_s or c.pts_start >= pcm_end_s:
+                continue
+            s0 = max(int(round((c.pts_start - pcm_offset_s) * 16000)), 0)
+            s1 = min(int(round((c.pts_end - pcm_offset_s) * 16000)), len(pcm_16k))
+            if s1 - s0 < 4800:
+                continue
+            sl = pcm_16k[s0:s1]
+            ac, emb = await asyncio.to_thread(self.pipeline._profile_and_embed_sync, sl)
+            if emb is not None:
+                seg_inputs.append(
+                    VODCastSegmentInput(
+                        seg_index=idx,
+                        embedding=emb,
+                        acoustic=ac,
+                        text=c.text,
+                        audio_16k=sl,
+                        raw_speaker_hint=c.raw_speaker_hint,
+                    )
+                )
+        if not seg_inputs:
+            return 0
+
+        cfg = self.pipeline.config
+        avail = self.pipeline.tts.list_voice_ids(cfg.tts_engine)
+        res = await asyncio.to_thread(
+            cluster_vod_cast,
+            seg_inputs,
+            tts_engine=cfg.tts_engine,
+            available_voices=avail,
+            max_speakers=cfg.max_speakers,
+        )
+        if not res.profiles:
+            return 0
+
+        cast_rows: list[VODCastRecord] = []
+        for p in res.profiles:
+            cast_rows.append(
+                VODCastRecord(
+                    media_key=media_key,
+                    speaker_id=p.speaker_id,
+                    display_name=p.name,
+                    gender=p.gender,
+                    voice_id=p.voice_id or "",
+                    pitch_st=p.pitch_offset_st,
+                    centroid_f32=p.centroid.astype(np.float32).tobytes(),
+                    golden_ref_flac=p.golden_ref_flac,
+                    golden_snr_db=p.golden_snr_db,
+                    pronoun_self=p.pronoun_self,
+                    pronoun_addr=p.pronoun_addr,
+                )
+            )
+        self.dub_cache.upsert_vod_cast(cast_rows)
+        for seg_idx, spk_id in res.seg_to_speaker.items():
+            self.dub_cache.transition_vod_segment_state(
+                media_key, seg_idx, "DIARIZED", speaker_id=spk_id
+            )
+        tracker = self.cast_registry.get(media_key)
+        load_vod_cast_profiles(tracker, cast_rows)
+        self._sync_active_cast_to_pipeline(media_key)
+        if self.pipeline._on_cast_change is not None:
+            try:
+                await self.pipeline._on_cast_change()
+            except Exception:
+                pass
+        return len(res.profiles)
 
     def cancel_outside_window(
         self,
@@ -845,6 +1583,7 @@ class LookaheadEngine:
                         if s.source_id == source_id:
                             cov.append((s.pts_start, s.pts_end))
 
+                self._vod_carry_by_source.pop(source_id, None)
                 self.update_clock(source_id, new_pts_s, paused=False)
                 self._wakeup.set()
                 return
@@ -870,9 +1609,12 @@ class LookaheadEngine:
             for key in list(self._covered_ranges.keys()):
                 if key[0] == source_id and key[1] < new_epoch:
                     self._covered_ranges.pop(key, None)
+            if reason in ("released", "heartbeat_timeout", "reset", "media_change", "seek"):
+                self._vod_carry_by_source.pop(source_id, None)
             if reason in ("released", "heartbeat_timeout", "reset"):
                 self._clocks.pop(source_id, None)
                 self._speaker_audio_cache.pop(source_id, None)
+                self._source_ad_active.pop(source_id, None)
         self._wakeup.set()
 
     def store_speaker_audio(self, source_id: str, pts_offset_s: float, pcm_16k: np.ndarray) -> None:
@@ -906,24 +1648,32 @@ class LookaheadEngine:
         joined = np.concatenate(pieces) if len(pieces) > 1 else pieces[0]
         return joined if len(joined) >= 1600 else np.zeros(0, dtype=np.float32)
 
-    def _is_duplicate_span(self, source_id: str, play_epoch: int, pts_start: float, pts_end: float) -> bool:
+    def _is_already_covered(self, source_id: str, play_epoch: int, pts_start: float, pts_end: float) -> bool:
+        """Read-only duplicate check (F02 fix: NEVER mutates `_covered_ranges` before synthesis succeeds!)."""
         key = (source_id, play_epoch)
-        existing = self._covered_ranges.setdefault(key, [])
+        existing = self._covered_ranges.get(key)
+        if not existing:
+            return False
         dur = max(pts_end - pts_start, 1e-3)
         for a, b in existing:
             overlap = min(pts_end, b) - max(pts_start, a)
             if overlap > 0.45 * min(dur, max(b - a, 1e-3)):
                 return True
+        return False
+
+    def _mark_span_covered(self, source_id: str, play_epoch: int, pts_start: float, pts_end: float) -> None:
+        key = (source_id, play_epoch)
+        existing = self._covered_ranges.setdefault(key, [])
         existing.append((pts_start, pts_end))
         if len(existing) > 400:
             del existing[:150]
-        return False
 
-    def _split_span_turns(self, span: LookaheadSpan) -> list[LookaheadSpan]:
+    def _split_span_turns(self, span: LookaheadSpan, tracker=None) -> list[LookaheadSpan]:
         dur = span.pts_end - span.pts_start
         if span.preset_text or not self.pipeline.config.speaker_tracking or dur < 1.25 or len(span.audio_16k) < 16000:
             return [span]
-        sub_wavs = self.pipeline.speakers.split_turn_changes(span.audio_16k)
+        spk_tr = tracker if tracker is not None else self.pipeline.speakers
+        sub_wavs = spk_tr.split_turn_changes(span.audio_16k)
         if len(sub_wavs) <= 1:
             return [span]
         out: list[LookaheadSpan] = []
@@ -969,28 +1719,51 @@ class LookaheadEngine:
         pcm_16k: np.ndarray,
         source_lang: Optional[str] = None,
         dispatch_locally: bool = True,
+        vod_mode: bool = True,
+        contiguous_stream: bool = False,
         _job_id: Optional[str] = None,
     ) -> list[ScheduledDubSegment]:
+        if self.is_ad_active(source_id):
+            return []
         lease = self.router.active_lease
         if lease is None or lease.source_id != source_id:
             return []
         play_epoch = lease.play_epoch
 
+        scan_pcm = np.asarray(pcm_16k, dtype=np.float32).reshape(-1)
+        scan_offset_s = float(pts_offset_s)
+        if contiguous_stream and source_id in self._vod_carry_by_source:
+            carry_pts, carry_arr = self._vod_carry_by_source.pop(source_id)
+            carry_end = carry_pts + (len(carry_arr) / 16000.0)
+            if abs(scan_offset_s - carry_end) <= 0.30 and len(carry_arr) > 0:
+                scan_pcm = np.concatenate([carry_arr, scan_pcm])
+                scan_offset_s = carry_pts
+
+        cfg = self.pipeline.config
+        carry_out: list[tuple[float, np.ndarray]] = []
         raw_spans = await asyncio.to_thread(
             scan_utterances_with_pts,
-            pcm_16k,
-            pts_offset_s,
-            self.pipeline.config.vad_threshold,
-            self.pipeline.config.min_silence_ms,
-            self.pipeline.config.min_utterance_s,
-            self.pipeline.config.max_utterance_s,
+            scan_pcm,
+            scan_offset_s,
+            cfg.vad_threshold,
+            cfg.vod_min_silence_ms if vod_mode else cfg.min_silence_ms,
+            cfg.vod_min_utterance_s if vod_mode else cfg.min_utterance_s,
+            cfg.vod_max_utterance_s if vod_mode else cfg.max_utterance_s,
+            vod_mode,
+            not contiguous_stream,
+            carry_out if contiguous_stream else None,
         )
+        if contiguous_stream and carry_out:
+            self._vod_carry_by_source[source_id] = carry_out[-1]
+
         if not raw_spans or self._is_job_aborted(source_id, play_epoch, _job_id):
             return []
 
+        media_key = normalize_media_key(lease.media_ref, source_id)
+        media_tracker = self._get_media_tracker(media_key)
         split_spans: list[LookaheadSpan] = []
         for sp in raw_spans:
-            split_spans.extend(await asyncio.to_thread(self._split_span_turns, sp))
+            split_spans.extend(await asyncio.to_thread(self._split_span_turns, sp, media_tracker))
 
         return await self._process_spans(
             source_id=source_id,
@@ -1014,28 +1787,63 @@ class LookaheadEngine:
         dispatch_locally: bool = True,
         _job_id: Optional[str] = None,
     ) -> list[ScheduledDubSegment]:
+        if self.is_ad_active(source_id):
+            return []
         lease = self.router.active_lease
         if lease is None or lease.source_id != source_id or not cues:
             return []
         play_epoch = lease.play_epoch
 
         clean_cues = stitch_subtitle_cues(cues) if stitch else list(cues)
-        if len(clean_cues) > 20 and window_pcm_16k is None:
+        if len(clean_cues) > 24 and window_pcm_16k is None:
             cur_pts = max(self.get_playhead(source_id), lease.playhead_s)
             clean_cues = [
                 c for c in clean_cues if c.pts_end >= (cur_pts - 2.0) and c.pts_start <= (cur_pts + self.lookahead_window_s)
-            ][:20]
+            ][:24]
             if not clean_cues:
                 return []
 
+        media_key = normalize_media_key(lease.media_ref, source_id)
+        fetcher = self._audio_fetchers.get(media_key)
+        fetched_pcm: Optional[np.ndarray] = None
+        fetched_offset_s = 0.0
+
+        # Branch A active audio-slice fallback (F10): fetch reference audio for gender/voice matching before locking!
+        if (
+            window_pcm_16k is None
+            and fetcher is not None
+            and self.pipeline.config.voice_mode == "auto_gender"
+            and clean_cues
+        ):
+            missing_audio = all(
+                len(self._slice_cached_speaker_audio(source_id, c.pts_start, c.pts_end)) < 1600
+                for c in clean_cues[:3]
+                if not c.is_music
+            )
+            if missing_audio:
+                s0 = max(0.0, min(c.pts_start for c in clean_cues) - 0.5)
+                s1 = min(max(c.pts_end for c in clean_cues) + 0.5, s0 + 35.0)
+                try:
+                    fetched_pcm = await fetcher(s0, s1)
+                    fetched_offset_s = s0
+                    if len(fetched_pcm) >= 1600:
+                        self.store_speaker_audio(source_id, s0, fetched_pcm)
+                except Exception:
+                    fetched_pcm = None
+
         spans: list[LookaheadSpan] = []
-        for c in clean_cues:
+        for idx, c in enumerate(clean_cues):
             audio_slice = np.zeros(0, dtype=np.float32)
             if window_pcm_16k is not None and len(window_pcm_16k) > 0:
                 s0 = max(int(round((c.pts_start - window_pts_offset_s) * 16000)), 0)
                 s1 = min(int(round((c.pts_end - window_pts_offset_s) * 16000)), len(window_pcm_16k))
                 if s1 - s0 >= 1600:
                     audio_slice = window_pcm_16k[s0:s1]
+            if len(audio_slice) < 1600 and fetched_pcm is not None and len(fetched_pcm) > 0:
+                s0 = max(int(round((c.pts_start - fetched_offset_s) * 16000)), 0)
+                s1 = min(int(round((c.pts_end - fetched_offset_s) * 16000)), len(fetched_pcm))
+                if s1 - s0 >= 1600:
+                    audio_slice = fetched_pcm[s0:s1]
             if len(audio_slice) < 1600:
                 audio_slice = self._slice_cached_speaker_audio(source_id, c.pts_start, c.pts_end)
             spans.append(
@@ -1045,6 +1853,11 @@ class LookaheadEngine:
                     audio_16k=audio_slice,
                     preset_text=c.text,
                     preset_lang=c.lang,
+                    raw_speaker_hint=c.raw_speaker_hint,
+                    inline_cue=c.inline_cue,
+                    is_music=c.is_music,
+                    is_inner_monologue=c.is_inner_monologue,
+                    seg_index=idx,
                 )
             )
 
@@ -1058,6 +1871,83 @@ class LookaheadEngine:
             job_id=_job_id,
         )
 
+    async def _emit_passthrough_segment(
+        self,
+        *,
+        source_id: str,
+        source_kind: SourceKind,
+        eff_seg_epoch: int,
+        media_key: str,
+        sp: LookaheadSpan,
+        source_lang: str,
+        display_text: str,
+        is_music: bool,
+        is_native_vi: bool,
+        dispatch_locally: bool,
+    ) -> ScheduledDubSegment:
+        self.pipeline._seq += 1
+        self._seg_counter += 1
+        sid = "music" if is_music else "native_vi"
+        sname = "♪ Nhạc nền" if is_music else "Tiếng Việt gốc"
+        scolor = "#a78bfa" if is_music else "#34d399"
+        utt = DubbedUtterance(
+            seq=self.pipeline._seq,
+            source_lang=source_lang,
+            source_text=sp.preset_text or display_text,
+            vi_text=display_text,
+            emotion="neutral",
+            emotion_vi="Nhạc nền" if is_music else "Tiếng Việt gốc",
+            gender="unknown",
+            voice_used="passthrough",
+            tts_engine="passthrough",
+            translator_engine="passthrough",
+            wav_bytes=b"",
+            sample_rate=48000,
+            audio_duration_s=max(sp.pts_end - sp.pts_start, 0.5),
+            asr_ms=0,
+            translate_ms=0,
+            tts_ms=0,
+            total_ms=0,
+            timestamp=time.time(),
+            speaker_id=sid,
+            speaker_name=sname,
+            speaker_color=scolor,
+            speaker_similarity=1.0,
+            pronoun_pair="",
+        )
+        seg = ScheduledDubSegment(
+            seg_id=f"seg_{self._seg_counter}",
+            source_id=source_id,
+            source_kind=source_kind,
+            play_epoch=eff_seg_epoch,
+            pts_start=sp.pts_start,
+            pts_end=sp.pts_end,
+            wav_bytes=b"",
+            flac_bytes=b"",
+            sample_rate=48000,
+            duration_s=max(sp.pts_end - sp.pts_start, 0.5),
+            utterance=utt,
+            cache_hit=True,
+            session_id=self._source_session_ids.get(source_id, ""),
+            is_music_passthrough=is_music,
+            is_native_vi_passthrough=is_native_vi,
+            seg_index=sp.seg_index,
+            media_key=media_key,
+        )
+        async with self._lock:
+            self._mark_span_covered(source_id, eff_seg_epoch, sp.pts_start, sp.pts_end)
+            if dispatch_locally:
+                self._scheduled.append(seg)
+                self._scheduled.sort(key=lambda s: s.pts_start)
+        if dispatch_locally:
+            self._wakeup.set()
+        for cb in self._on_segment_ready:
+            try:
+                await cb(seg)
+            except Exception:
+                pass
+        return seg
+
     async def _process_spans(
         self,
         source_id: str,
@@ -1068,8 +1958,15 @@ class LookaheadEngine:
         dispatch_locally: bool = True,
         job_id: Optional[str] = None,
     ) -> list[ScheduledDubSegment]:
+        if self.is_ad_active(source_id):
+            return []
         cfg = self.pipeline.config
         lang_cfg = source_lang or cfg.source_lang
+        cur_lease_start = self.router.active_lease
+        media_key = normalize_media_key(cur_lease_start.media_ref if cur_lease_start else "", source_id)
+        self._activate_media_pin(media_key)
+        media_tracker = self._get_media_tracker(media_key)
+        self._sync_active_cast_to_pipeline(media_key)
 
         unique_spans: list[LookaheadSpan] = []
         async with self._lock:
@@ -1079,18 +1976,65 @@ class LookaheadEngine:
             for sp in spans:
                 if sp.pts_end < min_valid_pts:
                     continue
-                if not self._is_duplicate_span(source_id, eff_ep, sp.pts_start, sp.pts_end):
+                if not self._is_already_covered(source_id, eff_ep, sp.pts_start, sp.pts_end):
                     unique_spans.append(sp)
         if not unique_spans:
             return []
 
+        created_segments: list[ScheduledDubSegment] = []
         prepared: list[tuple[LookaheadSpan, AcousticProfile, ASRResult, Optional[SpeakerMatch]]] = []
         cast_changed = False
         prompt_carry: Optional[str] = None
 
+        # Pre-check native Vietnamese video guard across preset text spans
+        preset_texts = [sp.preset_text for sp in unique_spans if sp.preset_text and not sp.is_music]
+        if preset_texts and media_key not in self._media_native_vi:
+            if detect_native_vietnamese_media(preset_texts, lang_cfg):
+                self._media_native_vi[media_key] = True
+
         for sp in unique_spans:
             if self._is_job_aborted(source_id, play_epoch, job_id):
-                return []
+                return created_segments
+
+            eff_ep_now = self._effective_job_epoch(source_id, play_epoch, job_id)
+
+            # OP/ED Music Passthrough: show subtitle only, keep original singer unmuted, 0 TTS!
+            if sp.is_music:
+                seg_m = await self._emit_passthrough_segment(
+                    source_id=source_id,
+                    source_kind=source_kind,
+                    eff_seg_epoch=eff_ep_now,
+                    media_key=media_key,
+                    sp=sp,
+                    source_lang=sp.preset_lang or lang_cfg,
+                    display_text=f"♪ {sp.preset_text.strip()} ♪" if sp.preset_text.strip() else "♪",
+                    is_music=True,
+                    is_native_vi=False,
+                    dispatch_locally=dispatch_locally,
+                )
+                created_segments.append(seg_m)
+                if sp.seg_index >= 0:
+                    self.dub_cache.transition_vod_segment_state(media_key, sp.seg_index, "MUSIC_PASSTHROUGH")
+                continue
+
+            # Native Vietnamese Passthrough: never double-dub Vietnamese videos!
+            if self._media_native_vi.get(media_key, False) and sp.preset_text:
+                seg_v = await self._emit_passthrough_segment(
+                    source_id=source_id,
+                    source_kind=source_kind,
+                    eff_seg_epoch=eff_ep_now,
+                    media_key=media_key,
+                    sp=sp,
+                    source_lang="vi",
+                    display_text=sp.preset_text.strip(),
+                    is_music=False,
+                    is_native_vi=True,
+                    dispatch_locally=dispatch_locally,
+                )
+                created_segments.append(seg_v)
+                if sp.seg_index >= 0:
+                    self.dub_cache.transition_vod_segment_state(media_key, sp.seg_index, "NATIVE_VI_PASSTHROUGH")
+                continue
 
             has_audio = len(sp.audio_16k) >= 1600
             if sp.preset_text:
@@ -1115,18 +2059,39 @@ class LookaheadEngine:
             else:
                 async def _run_asr(audio_arr: np.ndarray, pr: Optional[str]) -> ASRResult:
                     async with self.pipeline._asr_lock:
-                        return await asyncio.to_thread(
-                            self.pipeline.asr.transcribe,
-                            audio_arr,
-                            lang_cfg,
-                            pr,
-                            cfg.whisper_model,
-                        )
+                        self.pipeline.tts.set_whisper_concurrent(True)
+                        try:
+                            return await asyncio.to_thread(
+                                self.pipeline.asr.transcribe,
+                                audio_arr,
+                                lang_cfg,
+                                pr,
+                                cfg.whisper_model,
+                                media_key,
+                            )
+                        finally:
+                            self.pipeline.tts.set_whisper_concurrent(False)
 
                 (acoustic, emb), asr_res = await asyncio.gather(
                     asyncio.to_thread(self.pipeline._profile_and_embed_sync, sp.audio_16k),
                     _run_asr(sp.audio_16k, prompt_carry),
                 )
+                if asr_res.is_native_vi:
+                    self._media_native_vi[media_key] = True
+                    seg_v = await self._emit_passthrough_segment(
+                        source_id=source_id,
+                        source_kind=source_kind,
+                        eff_seg_epoch=eff_ep_now,
+                        media_key=media_key,
+                        sp=sp,
+                        source_lang="vi",
+                        display_text=asr_res.text or "",
+                        is_music=False,
+                        is_native_vi=True,
+                        dispatch_locally=dispatch_locally,
+                    )
+                    created_segments.append(seg_v)
+                    continue
                 if not asr_res.text or asr_res.is_hallucination:
                     continue
                 prompt_carry = asr_res.text if asr_res.confidence >= 0.58 else prompt_carry
@@ -1134,7 +2099,7 @@ class LookaheadEngine:
             spk_match: Optional[SpeakerMatch] = None
             if cfg.speaker_tracking and emb is not None:
                 avail = self.pipeline.tts.list_voice_ids(cfg.tts_engine)
-                spk_match = self.pipeline.speakers.match_or_enroll(
+                spk_match = media_tracker.match_or_enroll(
                     emb=emb,
                     acoustic=acoustic,
                     tts_engine=cfg.tts_engine,
@@ -1142,26 +2107,52 @@ class LookaheadEngine:
                 )
                 if spk_match.is_new:
                     cast_changed = True
+                    prof_new = spk_match.profile
+                    self.dub_cache.upsert_vod_cast(
+                        [
+                            VODCastRecord(
+                                media_key=media_key,
+                                speaker_id=prof_new.speaker_id,
+                                display_name=prof_new.name,
+                                gender=prof_new.gender,
+                                voice_id=prof_new.voice_id or "",
+                                pitch_st=prof_new.pitch_offset_st,
+                                centroid_f32=prof_new.centroid.astype(np.float32).tobytes(),
+                                golden_ref_flac=prof_new.golden_ref_flac,
+                                golden_snr_db=prof_new.golden_snr_db,
+                                pronoun_self=prof_new.pronoun_self,
+                                pronoun_addr=prof_new.pronoun_addr,
+                            )
+                        ]
+                    )
 
             prepared.append((sp, acoustic, asr_res, spk_match))
 
-        if cast_changed and self.pipeline._on_cast_change is not None:
-            try:
-                await self.pipeline._on_cast_change()
-            except Exception:
-                pass
+        if cast_changed:
+            self._sync_active_cast_to_pipeline(media_key)
+            if self.pipeline._on_cast_change is not None:
+                try:
+                    await self.pipeline._on_cast_change()
+                except Exception:
+                    pass
 
         if not prepared or self._is_job_aborted(source_id, play_epoch, job_id):
-            return []
+            return created_segments
 
         batch_inputs: list[BatchTurnInput] = []
-        speaker_meta_list: list[tuple[str, str, str, str, float, Optional[str], float]] = []
+        # (sid, sname, scolor, sgender, ssim, pvoice, poff, is_provisional_gender, clone_emb, clone_codes)
+        speaker_meta_list: list[
+            tuple[str, str, str, str, float, Optional[str], float, bool, Optional[np.ndarray], Optional[np.ndarray]]
+        ] = []
 
         for sp, acoustic, asr_res, spk_match in prepared:
+            is_provisional = False
+            clone_emb: Optional[np.ndarray] = None
+            clone_codes: Optional[np.ndarray] = None
             if spk_match is not None:
                 prof = spk_match.profile
                 sid = prof.speaker_id
-                sname = prof.name
+                sname = sp.raw_speaker_hint or prof.name
                 scolor = prof.color
                 sgender = prof.gender
                 ssim = spk_match.similarity
@@ -1172,11 +2163,40 @@ class LookaheadEngine:
                 agender = spk_match.addressee_gender
                 mself = prof.pronoun_self
                 maddr = prof.pronoun_addr
+                clone_emb = prof.clone_speaker_emb
+                clone_codes = prof.clone_ref_codes
+                # Zero-Disk one-time actor voice enrollment if user opted into `clone_actor`
+                if (
+                    cfg.voice_mode == "clone_actor"
+                    and clone_emb is None
+                    and len(sp.audio_16k) >= 16000
+                    and cfg.tts_engine in ("vieneu_turbo", "vieneu_turbo_d3")
+                ):
+                    try:
+                        c_emb, c_codes = await asyncio.to_thread(
+                            self.pipeline.tts.enroll_actor_reference,
+                            sp.audio_16k,
+                            16000,
+                            denoise=True,
+                        )
+                        prof.clone_speaker_emb = c_emb
+                        prof.clone_ref_codes = c_codes
+                        clone_emb = c_emb
+                        clone_codes = c_codes
+                    except Exception:
+                        pass
             else:
-                sid = "spk_1"
-                sname = "NV1"
+                sid = f"hint_{sp.raw_speaker_hint.lower()}" if sp.raw_speaker_hint else "spk_1"
+                sname = sp.raw_speaker_hint or "NV1"
                 scolor = "#38bdf8"
-                sgender = acoustic.gender if acoustic.gender in ("male", "female") else "female"
+                if acoustic.gender in ("male", "female"):
+                    sgender = acoustic.gender
+                else:
+                    # F10: If voice_mode is `auto_gender` and no audio was available yet, mark provisional
+                    # so we NEVER poison `audio_cache` with a blind `female` lock!
+                    sgender = "female"
+                    if cfg.voice_mode == "auto_gender" and len(sp.audio_16k) < 1600:
+                        is_provisional = True
                 ssim = 1.0
                 pvoice = None
                 poff = 0.0
@@ -1214,29 +2234,14 @@ class LookaheadEngine:
                     manual_pronoun_addr=maddr,
                 )
             )
-            speaker_meta_list.append((sid, sname, scolor, sgender, ssim, pvoice, poff))
+            speaker_meta_list.append(
+                (sid, sname, scolor, sgender, ssim, pvoice, poff, is_provisional, clone_emb, clone_codes)
+            )
 
-        cur_lease_now = self.router.active_lease
-        media_key = normalize_media_key(cur_lease_now.media_ref if cur_lease_now else "", source_id)
-        enrolled_names = [c["name"] for c in self.pipeline.speakers.list_characters()]
-
-        # Accumulate per-media context corpus so domain classification (`ai_systems` / `technical_tutorial` /
-        # `entertainment`) stays stable across arbitrary sliding windows & rewinds!
-        corpus = self._media_context_corpus.setdefault(media_key, [])
-        for b in batch_inputs:
-            clean_txt = b.text.strip()
-            if clean_txt and clean_txt not in corpus:
-                corpus.append(clean_txt)
-        if len(corpus) > 48:
-            del corpus[:-48]
-        if len(self._media_context_corpus) > 16:
-            oldest_mk = next(iter(self._media_context_corpus))
-            if oldest_mk != media_key:
-                self._media_context_corpus.pop(oldest_mk, None)
-
-        ctx_analysis = analyze_translation_context(
-            texts=corpus or [b.text.strip() for b in batch_inputs if b.text.strip()],
-            media_id=media_key,
+        enrolled_names = [c["name"] for c in media_tracker.list_characters()]
+        ctx_analysis = self._resolve_media_context(
+            media_key=media_key,
+            batch_texts=[b.text.strip() for b in batch_inputs if b.text.strip()],
             source_lang=lang_cfg,
             enrolled_names=enrolled_names,
         )
@@ -1257,7 +2262,6 @@ class LookaheadEngine:
             )
             hit_tr = self.dub_cache.get_translation(media_key, seg_k, seg_ctx_h)
             if hit_tr is not None:
-                # Keep RelationshipTracker warm on cached dialogue cues so adjacent uncached turns inherit pronouns
                 self.pipeline.translator.relationships.resolve(
                     source_text=b_in.text.strip(),
                     source_lang=hit_tr.source_lang or lang_cfg,
@@ -1298,7 +2302,7 @@ class LookaheadEngine:
                 engine=cfg.translator_engine,
                 ollama_model=cfg.ollama_model,
                 pronoun_style=cfg.pronoun_style,
-                window_size=8,
+                window_size=20,
                 enrolled_names=enrolled_names,
                 media_id=media_key,
                 context_analysis=ctx_analysis,
@@ -1325,10 +2329,13 @@ class LookaheadEngine:
                         pronoun_pair=tr_r.pronoun_pair,
                         quality_score=float(tr_r.quality_score),
                     )
-            tr_results = [r if r is not None else TranslationResult("", lang_cfg, "", "neutral", "", 0.0, "sqlite_cache") for r in cached_tr_results]
+            tr_results = [
+                r if r is not None else TranslationResult("", lang_cfg, "", "neutral", "", 0.0, "sqlite_cache")
+                for r in cached_tr_results
+            ]
 
-        # Stage 3: Synthesize Expressive Vietnamese TTS (or 0ms SQLite WAV Cache hit!)
-        created_segments: list[ScheduledDubSegment] = []
+        # Stage 3: Pure 48kHz Studio TTS + Exact Slot Budget Closed-Loop Isochrony + FLAC DB Storage
+        pure_studio_engine = cfg.tts_engine in ("vieneu_turbo", "vieneu_turbo_d3")
         for idx, ((sp, _, asr_res, _), b_in, tr_res, smeta, seg_ctx_h) in enumerate(
             zip(prepared, batch_inputs, tr_results, speaker_meta_list, seg_ctx_hashes)
         ):
@@ -1340,19 +2347,36 @@ class LookaheadEngine:
             if not tr_res.vi_text:
                 continue
 
-            sid, sname, scolor, sgender, ssim, pvoice, poff = smeta
+            sid, sname, scolor, sgender, ssim, pvoice, poff, is_provisional, clone_emb, clone_codes = smeta
             ac_tts = b_in.acoustic or analyze_utterance(sp.audio_16k, 16000)
 
-            slot_dur = max(sp.pts_end - sp.pts_start, 0.65)
-            if idx + 1 < len(prepared):
-                next_pts = prepared[idx + 1][0].pts_start
-                if next_pts > sp.pts_start + 0.55:
-                    slot_dur = min(max(slot_dur, (next_pts - sp.pts_start) * 0.96), next_pts - sp.pts_start - 0.03)
+            next_pts = prepared[idx + 1][0].pts_start if idx + 1 < len(prepared) else None
+            budget_s = compute_slot_budget(sp.pts_start, sp.pts_end, next_pts)
 
-            target_speed = self.pipeline._compute_sync_speed(
-                tr_res.vi_text, ac_tts, backlog=0, source_text=asr_res.text
+            # Cinema Condenser (F14): softly condense overly verbose VI dialogue before TTS
+            voice_syl_rate = self.pipeline.tts.get_voice_syl_per_sec(pvoice or cfg.voice_mode)
+            vi_for_tts = (
+                condense_vietnamese_for_slot(tr_res.vi_text, budget_s, syl_per_sec=voice_syl_rate)
+                if cfg.auto_time_sync
+                else tr_res.vi_text
             )
-            max_dur_budget = max(slot_dur * 0.96, 0.60) if cfg.auto_time_sync else None
+            eff_inline_cue = sp.inline_cue or tr_res.inline_cue
+
+            # Single-pass CIT WSOLA for Pure Studio 48kHz (`target_speed=1.0`, `max_duration_s=budget_s`)
+            # avoids 4-stage compounding (`F14`); legacy engines keep `_compute_sync_speed`.
+            if pure_studio_engine:
+                target_speed = float(np.clip(cfg.speech_speed_base, 0.90, 1.15))
+            else:
+                # Key pre-TTS speed strictly to the segment's own duration so sliding-window `next_pts`
+                # never invalidates SQLite `speed_bucket` cache hits; exact slot budget is enforced via `max_duration_s`!
+                target_speed = self.pipeline._compute_sync_speed(
+                    vi_for_tts,
+                    ac_tts,
+                    backlog=0,
+                    source_text=asr_res.text,
+                    voice_id=pvoice or "",
+                )
+            max_dur_budget = budget_s if cfg.auto_time_sync else None
 
             seg_k = build_segment_key(
                 b_in.text,
@@ -1362,26 +2386,32 @@ class LookaheadEngine:
             voice_cache_id = f"{cfg.tts_engine}:{pvoice or cfg.voice_mode}:{sgender}:{poff:.1f}:{cfg.emotion_intensity:.2f}"
             speed_bkt = quantize_speed_bucket(target_speed)
 
-            can_use_audio_cache = cfg.voice_mode != "clone_actor"
-            cached_wav = (
-                self.dub_cache.get_audio(media_key, seg_k, seg_ctx_h, voice_cache_id, speed_bkt)
+            can_use_audio_cache = (cfg.voice_mode != "clone_actor") and (not is_provisional)
+            cached_raw = (
+                self.dub_cache.get_audio_raw(media_key, seg_k, seg_ctx_h, voice_cache_id, speed_bkt)
                 if can_use_audio_cache
                 else None
             )
 
-            if cached_wav is not None:
-                wav_bytes = cached_wav.wav_bytes
-                sample_rate = cached_wav.sample_rate
-                duration_s = cached_wav.duration_s
-                voice_used = cached_wav.voice_used
-                engine_used = cached_wav.tts_engine
+            flac_bytes = b""
+            if cached_raw is not None:
+                if cached_raw.wav_bytes[:4] == b"fLaC":
+                    flac_bytes = cached_raw.wav_bytes
+                    wav_bytes = flac_to_wav_bytes(flac_bytes)
+                else:
+                    wav_bytes = cached_raw.wav_bytes
+                    flac_bytes = wav_to_flac_bytes(wav_bytes) if wav_bytes else b""
+                sample_rate = cached_raw.sample_rate
+                duration_s = cached_raw.duration_s
+                voice_used = cached_raw.voice_used
+                engine_used = cached_raw.tts_engine
                 tts_ms = 0
                 is_cache_hit = True
             else:
                 tts_res = await self.pipeline.tts.synthesize(
-                    vi_text=tr_res.vi_text,
+                    vi_text=vi_for_tts,
                     emotion=tr_res.emotion,
-                    inline_cue=tr_res.inline_cue,
+                    inline_cue=eff_inline_cue,
                     acoustic=ac_tts,
                     engine=cfg.tts_engine,
                     voice_mode=cfg.voice_mode,
@@ -1395,8 +2425,13 @@ class LookaheadEngine:
                     pitch_offset_st=poff,
                     nano_steps=cfg.tts_nano_steps,
                     max_duration_s=max_dur_budget,
+                    turbo_temperature=cfg.tts_turbo_temperature,
+                    allow_d3_download=cfg.tts_blaze_d3_opt_in,
+                    clone_speaker_emb=clone_emb,
+                    clone_ref_codes=clone_codes,
                 )
                 wav_bytes = tts_res.wav_bytes
+                flac_bytes = tts_res.flac_bytes or (wav_to_flac_bytes(wav_bytes) if wav_bytes else b"")
                 sample_rate = tts_res.sample_rate
                 duration_s = tts_res.duration_s
                 voice_used = tts_res.voice_used
@@ -1404,12 +2439,15 @@ class LookaheadEngine:
                 tts_ms = int(tts_res.latency_s * 1000)
                 is_cache_hit = False
 
-                if can_use_audio_cache and wav_bytes:
+                # F18: NEVER poison SQLite cache if TTS fell back to an emergency engine!
+                actual_engine_matches = (engine_used == cfg.tts_engine) and (not tts_res.is_fallback)
+                if can_use_audio_cache and wav_bytes and actual_engine_matches:
+                    actual_voice_cache_id = f"{engine_used}:{pvoice or cfg.voice_mode}:{sgender}:{poff:.1f}:{cfg.emotion_intensity:.2f}"
                     self.dub_cache.put_audio(
                         media_key=media_key,
                         segment_key=seg_k,
                         context_hash=seg_ctx_h,
-                        voice_id=voice_cache_id,
+                        voice_id=actual_voice_cache_id,
                         speed_bucket=speed_bkt,
                         vi_text=tr_res.vi_text,
                         emotion=tr_res.emotion,
@@ -1417,7 +2455,21 @@ class LookaheadEngine:
                         tts_engine=engine_used,
                         sample_rate=sample_rate,
                         duration_s=duration_s,
-                        wav_bytes=wav_bytes,
+                        wav_bytes=flac_bytes or wav_bytes,
+                    )
+
+                # Update VOD SQLite state machine (`AUDIO_READY` with lossless FLAC)
+                if sp.seg_index >= 0 and actual_engine_matches and (flac_bytes or wav_bytes):
+                    self.dub_cache.transition_vod_segment_state(
+                        media_key,
+                        sp.seg_index,
+                        "AUDIO_READY",
+                        audio_flac=flac_bytes or wav_bytes,
+                        audio_dur_s=duration_s,
+                        engine_used=engine_used,
+                        voice_used=voice_used,
+                        vi_text=tr_res.vi_text,
+                        speaker_id=sid,
                     )
 
             if self._is_job_aborted(source_id, play_epoch, job_id):
@@ -1429,6 +2481,7 @@ class LookaheadEngine:
             asr_ms = int(asr_res.latency_s * 1000)
             tr_ms = int(tr_res.latency_s * 1000)
 
+            # HUD subtitle keeps original clean Vietnamese translation (`tr_res.vi_text`, NOT phonetic pronunciation text!)
             utt = DubbedUtterance(
                 seq=self.pipeline._seq,
                 source_lang=asr_res.language,
@@ -1462,15 +2515,20 @@ class LookaheadEngine:
                 pts_start=sp.pts_start,
                 pts_end=max(sp.pts_end, sp.pts_start + duration_s),
                 wav_bytes=wav_bytes,
+                flac_bytes=flac_bytes,
                 sample_rate=sample_rate,
                 duration_s=duration_s,
                 utterance=utt,
                 cache_hit=is_cache_hit,
+                session_id=self._source_session_ids.get(source_id, ""),
+                seg_index=sp.seg_index,
+                media_key=media_key,
             )
             created_segments.append(seg)
 
             async with self._lock:
-                self._covered_ranges.setdefault((source_id, eff_seg_epoch), []).append((sp.pts_start, sp.pts_end))
+                # F02: Mark span covered ONLY AFTER synthesis succeeded!
+                self._mark_span_covered(source_id, eff_seg_epoch, sp.pts_start, sp.pts_end)
                 if dispatch_locally:
                     self._scheduled.append(seg)
                     self._scheduled.sort(key=lambda s: s.pts_start)

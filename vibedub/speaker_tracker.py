@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import glob
+import io
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
 
 import numpy as np
+import soundfile as sf
 
 from .audio_analysis import AcousticProfile, analyze_utterance
 
@@ -24,15 +27,79 @@ CHARACTER_COLORS = [
     "#f97316",  # Orange
 ]
 
-# Gender-partitioned distinct Vietnamese voices for each TTS engine (ordered by naturalness)
+# Gender-partitioned distinct Vietnamese voices for each TTS engine (ordered by featured studio quality)
+# v5.0 unlocks ALL 25 VieNeu-TTS-v3-Turbo voices (14 Male + 11 Female) preserving Bắc / Trung / Nam regions!
+_TURBO_MALE_VOICES = [
+    "Hải Đăng",       # ⭐ Nam · Bắc · Tự nhiên
+    "Thiện Minh",     # ⭐ Nam · Bắc · Kể chuyện (alias Anh Khôi)
+    "Adam bựa",       # ⭐ Nam · Bắc · Tự nhiên biểu cảm
+    "Thiền Tâm Đức",  # ⭐ Nam · Bắc · Kể chuyện trầm ấm
+    "Quang Sơn",      # ⭐ Nam · Trung · Tự nhiên
+    "Thái Sơn",       # Nam · Nam · Kể chuyện
+    "Minh Đức",       # Nam · Bắc · Tin tức
+    "Phạm Tuyên",     # Nam · Bắc · Tự nhiên
+    "Xuân Vĩnh",      # Nam · Bắc · Tự nhiên
+    "Thanh Bình",     # Nam · Bắc · Kể chuyện
+    "Minh Triết",     # Nam · Nam · Tin tức
+    "Đức Trí",        # Nam · Nam · Đọc truyện
+    "Adam",           # Nam · Nam · Tự nhiên
+    "Quốc Tuấn",      # Nam · Bắc · Tự nhiên
+]
+
+_TURBO_FEMALE_VOICES = [
+    "Trúc Ly",        # ⭐ Nữ · Bắc · Tự nhiên
+    "Ngọc Huyền",     # ⭐ Nữ · Bắc · Giọng đọc tự nhiên
+    "Mai Anh",        # ⭐ Nữ · Bắc · Tin tức
+    "Thùy Dung",      # ⭐ Nữ · Nam · Tin tức
+    "Ngọc Trân",      # ⭐ Nữ · Trung · Tự nhiên
+    "Thục Đoan",      # Nữ · Nam · Kể chuyện
+    "Ngọc Linh",      # Nữ · Bắc · Kể chuyện
+    "Đoan Trang",     # Nữ · Bắc · Tự nhiên
+    "Mỹ Duyên",       # Nữ · Nam · Đọc truyện
+    "Quỳnh Anh",      # Nữ · Bắc · Đọc truyện
+    "Kim Thanh",      # Nữ · Nam · Đọc truyện
+]
+
+VIENEU_TURBO_VOICE_REGIONS: dict[str, dict[str, str]] = {
+    "Adam bựa": {"gender": "male", "region": "Bắc", "style": "tu_nhien"},
+    "Trúc Ly": {"gender": "female", "region": "Bắc", "style": "tu_nhien"},
+    "Thiện Minh": {"gender": "male", "region": "Bắc", "style": "doc_truyen"},
+    "Mai Anh": {"gender": "female", "region": "Bắc", "style": "tin_tuc"},
+    "Hải Đăng": {"gender": "male", "region": "Bắc", "style": "tu_nhien"},
+    "Thùy Dung": {"gender": "female", "region": "Nam", "style": "tin_tuc"},
+    "Thiền Tâm Đức": {"gender": "male", "region": "Bắc", "style": "doc_truyen"},
+    "Ngọc Huyền": {"gender": "female", "region": "Bắc", "style": "tu_nhien"},
+    "Quang Sơn": {"gender": "male", "region": "Trung", "style": "tu_nhien"},
+    "Ngọc Trân": {"gender": "female", "region": "Trung", "style": "tu_nhien"},
+    "Minh Đức": {"gender": "male", "region": "Bắc", "style": "tin_tuc"},
+    "Phạm Tuyên": {"gender": "male", "region": "Bắc", "style": "tu_nhien"},
+    "Thái Sơn": {"gender": "male", "region": "Nam", "style": "doc_truyen"},
+    "Xuân Vĩnh": {"gender": "male", "region": "Bắc", "style": "tu_nhien"},
+    "Thanh Bình": {"gender": "male", "region": "Bắc", "style": "doc_truyen"},
+    "Ngọc Linh": {"gender": "female", "region": "Bắc", "style": "doc_truyen"},
+    "Đoan Trang": {"gender": "female", "region": "Bắc", "style": "tu_nhien"},
+    "Thục Đoan": {"gender": "female", "region": "Nam", "style": "doc_truyen"},
+    "Minh Triết": {"gender": "male", "region": "Nam", "style": "tin_tuc"},
+    "Mỹ Duyên": {"gender": "female", "region": "Nam", "style": "doc_truyen"},
+    "Quỳnh Anh": {"gender": "female", "region": "Bắc", "style": "doc_truyen"},
+    "Đức Trí": {"gender": "male", "region": "Nam", "style": "doc_truyen"},
+    "Kim Thanh": {"gender": "female", "region": "Nam", "style": "doc_truyen"},
+    "Adam": {"gender": "male", "region": "Nam", "style": "tu_nhien"},
+    "Quốc Tuấn": {"gender": "male", "region": "Bắc", "style": "tu_nhien"},
+}
+
 CAST_VOICE_POOLS: dict[str, dict[str, list[str]]] = {
     "vieneu_nano": {
         "male": ["Anh Khôi", "Adam", "Minh Quân", "Đức Trí", "Mạnh Dũng", "Hữu Quân"],
         "female": ["Trúc Ly", "Mỹ Duyên", "Ái Hân", "Mai Anh", "Xuân Tiên"],
     },
     "vieneu_turbo": {
-        "male": ["Hải Đăng", "Thái Sơn", "Thiện Minh", "Quang Sơn", "Minh Đức", "Đức Trí", "Adam", "Quốc Tuấn"],
-        "female": ["Trúc Ly", "Thục Đoan", "Ngọc Huyền", "Ngọc Trân", "Mỹ Duyên", "Mai Anh", "Thùy Dung", "Quỳnh Anh"],
+        "male": list(_TURBO_MALE_VOICES),
+        "female": list(_TURBO_FEMALE_VOICES),
+    },
+    "vieneu_turbo_d3": {
+        "male": list(_TURBO_MALE_VOICES),
+        "female": list(_TURBO_FEMALE_VOICES),
     },
     "edge_tts": {
         "male": ["vi-VN-NamMinhNeural"],
@@ -159,6 +226,10 @@ class CharacterProfile:
     needs_anchor: bool = False
     f0_samples: list[float] = field(default_factory=list)
     last_seen: float = field(default_factory=time.time)
+    golden_ref_flac: bytes = b""
+    golden_snr_db: float = 0.0
+    clone_speaker_emb: Optional[np.ndarray] = None
+    clone_ref_codes: Optional[np.ndarray] = None
 
     @property
     def avg_f0_hz(self) -> float:
@@ -902,3 +973,401 @@ class SpeakerTracker:
             self._recent_speakers.clear()
             self._pair_handoffs.clear()
             self._pending = None
+
+    def load_vod_cast_profiles(self, profiles: list[CharacterProfile]) -> None:
+        """Replace tracker state with globally clustered VOD cast profiles for this media_key."""
+        with self._lock:
+            self._characters.clear()
+            self._order.clear()
+            max_idx = 0
+            for p in profiles:
+                self._characters[p.speaker_id] = p
+                self._order.append(p.speaker_id)
+                max_idx = max(max_idx, p.index)
+            self._next_index = max_idx + 1
+            self._pending = None
+
+
+_VOCATIVE_ADDR_PATTERNS: list[re.Pattern] = [
+    re.compile(
+        r"(?i:\b(?:hi|hey|hello|yo|good\s+(?:morning|afternoon|evening|night)|goodbye|bye|thanks|thank\s+you|sorry|wait|come\s+on|listen|excuse\s+me))[,\s]+([A-Z][a-z]{2,14})(?:[!?,.\s]|$)"
+    ),
+    re.compile(r"^([A-Z][a-z]{2,14})[,\s]*(?:ơi|à|nhé|nha|!|\?)"),
+    re.compile(r"(?i:what\s+about\s+you|how\s+about\s+you|and\s+you)[,\s]+([A-Z][a-z]{2,14})(?:[!?,.\s]|$)"),
+]
+
+
+def _extract_addressed_names(text: str) -> set[str]:
+    found: set[str] = set()
+    clean = (text or "").strip()
+    if not clean:
+        return found
+    for rx in _VOCATIVE_ADDR_PATTERNS:
+        for m in rx.finditer(clean):
+            nm = (m.group(1) or "").strip().lower()
+            if len(nm) >= 2:
+                found.add(nm)
+    return found
+
+
+def _estimate_clip_snr_db(audio_16k: np.ndarray) -> float:
+    x = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    if x.size < 1600:
+        return -10.0
+    hop = 512
+    n_f = len(x) // hop
+    if n_f < 4:
+        return 0.0
+    frames = x[: n_f * hop].reshape(n_f, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-10)
+    sig = float(np.percentile(rms, 90))
+    noise = float(np.percentile(rms, 15))
+    return float(20.0 * np.log10(max(sig, 1e-5) / max(noise, 1e-5)))
+
+
+def _encode_pcm16k_flac(audio_16k: np.ndarray) -> bytes:
+    x = np.asarray(audio_16k, dtype=np.float32).reshape(-1)
+    if x.size < 1600:
+        return b""
+    buf = io.BytesIO()
+    sf.write(buf, x[: 16000 * 6], 16000, format="FLAC", subtype="PCM_16")
+    return buf.getvalue()
+
+
+@dataclass
+class VODCastSegmentInput:
+    seg_index: int
+    embedding: np.ndarray
+    acoustic: AcousticProfile
+    text: str = ""
+    audio_16k: Optional[np.ndarray] = None
+    raw_speaker_hint: str = ""
+
+
+@dataclass
+class VODClusterResult:
+    profiles: list[CharacterProfile]
+    seg_to_speaker: dict[int, str]
+    channel_mean: np.ndarray
+
+
+def cluster_vod_cast(
+    segments: list[VODCastSegmentInput],
+    *,
+    tts_engine: str = "vieneu_turbo",
+    available_voices: Optional[list[str]] = None,
+    max_speakers: int = 8,
+    distance_threshold: float = 0.44,
+    core_min_duration_s: float = 1.35,
+    mean_center_alpha: float = 0.50,
+    known_names_by_cluster_hint: Optional[dict[int, str]] = None,
+) -> VODClusterResult:
+    """
+    v5.0 Two-Stage Mean-Centered Global Cast Clustering (fixes F10 & F12):
+    - Computes episode channel mean `mu` across clean core anchors (`>= 1.35s`, `voiced_ratio >= 0.25`)
+      and subtracts `0.5 * mu` followed by L2 normalization (`e_tilde = L2(e - 0.5 * mu)`), eliminating
+      shared studio reverb / soundtrack coloration.
+    - Stage 1: `sklearn.cluster.AgglomerativeClustering(metric="cosine", linkage="average", distance_threshold=0.44)`
+      on core anchors (`>= 1.35s`), with duration-weighted neural+F0 gender voting, unique voice assignment
+      from all 25 VieNeu Turbo voices, and highest-SNR `2.5..6.0s` golden reference FLAC capture.
+    - Stage 2: Assigns short turns (`< 1.35s`, e.g. `"Hi Phil!"`, `"Ừ!"`) to nearest core cluster centroid
+      with **vocative exclusion** so calling character X (`"Hi Phil!"`) is never misattributed to X!
+    """
+    valid = [
+        s for s in segments
+        if s.embedding is not None and s.embedding.size >= 32 and float(np.linalg.norm(s.embedding)) > 0.2
+    ]
+    if not valid:
+        return VODClusterResult(profiles=[], seg_to_speaker={}, channel_mean=np.zeros(192, dtype=np.float32))
+
+    # Core anchors: clean speech >= 1.35s (fall back to all valid segments if movie only has short clips)
+    cores = [
+        s for s in valid
+        if s.acoustic.duration_s >= core_min_duration_s and s.acoustic.voiced_ratio >= 0.22
+    ]
+    if not cores:
+        cores = list(valid)
+
+    raw_core_embs = np.stack([_l2_normalize(s.embedding) for s in cores], axis=0)
+    mu = np.mean(raw_core_embs, axis=0).astype(np.float32)
+
+    def _center(emb: np.ndarray) -> np.ndarray:
+        e = _l2_normalize(emb)
+        if e.shape == mu.shape and len(cores) >= 2:
+            c = _l2_normalize(e - mean_center_alpha * mu)
+            if float(np.linalg.norm(c)) > 0.1:
+                return c
+        return e
+
+    core_centered = np.stack([_center(s.embedding) for s in cores], axis=0)
+
+    if len(cores) == 1:
+        labels = np.array([0], dtype=int)
+    else:
+        from sklearn.cluster import AgglomerativeClustering
+
+        # Distance threshold on mean-centered cosine space
+        clustering = AgglomerativeClustering(
+            n_clusters=None,
+            metric="cosine",
+            linkage="average",
+            distance_threshold=float(distance_threshold),
+        )
+        labels = clustering.fit_predict(core_centered)
+
+        # If cluster count exceeds `max_speakers`, re-cluster cleanly into `max_speakers`
+        n_found = len(set(int(x) for x in labels))
+        if n_found > max_speakers and len(cores) >= max_speakers:
+            clustering = AgglomerativeClustering(
+                n_clusters=max_speakers,
+                metric="cosine",
+                linkage="average",
+            )
+            labels = clustering.fit_predict(core_centered)
+
+    # Order clusters by earliest appearance (seg_index) for stable deterministic NV1, NV2, NV3...
+    clusters_map: dict[int, list[int]] = {}
+    for pos, lbl in enumerate(labels):
+        clusters_map.setdefault(int(lbl), []).append(pos)
+
+    ordered_cluster_keys = sorted(clusters_map.keys(), key=lambda k: min(cores[p].seg_index for p in clusters_map[k]))
+
+    helper_tracker = SpeakerTracker(max_speakers=max_speakers)
+    profiles: list[CharacterProfile] = []
+    cluster_centered_centroids: dict[str, np.ndarray] = {}
+    cluster_names_lower: dict[str, set[str]] = {}
+    seg_to_speaker: dict[int, str] = {}
+
+    for rank_idx, c_key in enumerate(ordered_cluster_keys, start=1):
+        member_positions = clusters_map[c_key]
+        members = [cores[p] for p in member_positions]
+
+        # Duration-weighted gender vote combining neural vocal-tract axis + clean F0
+        male_w = 0.0
+        female_w = 0.0
+        f0_list: list[float] = []
+        hint_names: dict[str, int] = {}
+        for m in members:
+            w = max(m.acoustic.duration_s, 0.5)
+            g, clean = helper_tracker._infer_clean_gender(m.acoustic, m.embedding)
+            vote_w = w * (1.5 if clean else 0.7)
+            if g == "male":
+                male_w += vote_w
+            elif g == "female":
+                female_w += vote_w
+            if m.acoustic.f0_median_hz > 0 and m.acoustic.voiced_ratio >= 0.30:
+                f0_list.append(m.acoustic.f0_median_hz)
+            if m.raw_speaker_hint:
+                hk = m.raw_speaker_hint.strip()
+                if hk:
+                    hint_names[hk] = hint_names.get(hk, 0) + 1
+
+        gender = "male" if male_w >= female_w else "female"
+        raw_centroid = _l2_normalize(
+            np.average(
+                np.stack([_l2_normalize(m.embedding) for m in members], axis=0),
+                axis=0,
+                weights=[max(m.acoustic.duration_s, 0.5) for m in members],
+            )
+        )
+        cen_centroid = _l2_normalize(
+            np.average(
+                np.stack([core_centered[p] for p in member_positions], axis=0),
+                axis=0,
+                weights=[max(cores[p].acoustic.duration_s, 0.5) for p in member_positions],
+            )
+        )
+
+        sid = f"spk_{rank_idx}"
+        voice_id, pitch_st = helper_tracker._allocate_voice(gender, tts_engine, available_voices)
+        color = CHARACTER_COLORS[(rank_idx - 1) % len(CHARACTER_COLORS)]
+        g_label = "Nam" if gender == "male" else "Nữ"
+
+        display_name = f"NV{rank_idx} ({g_label})"
+        if hint_names:
+            top_hint = max(hint_names.items(), key=lambda kv: kv[1])[0]
+            display_name = top_hint
+        elif known_names_by_cluster_hint and c_key in known_names_by_cluster_hint:
+            display_name = known_names_by_cluster_hint[c_key]
+
+        # Select cleanest highest-SNR 2.5..6.0s golden reference clip for Zero-Shot Voice Cloning
+        best_ref_flac = b""
+        best_snr = -99.0
+        best_score_ref = -999.0
+        for m in members:
+            if m.audio_16k is not None and len(m.audio_16k) >= 16000:
+                snr = _estimate_clip_snr_db(m.audio_16k)
+                dur_bonus = 6.0 if 2.5 <= m.acoustic.duration_s <= 6.5 else 0.0
+                sc = snr + dur_bonus + m.acoustic.voiced_ratio * 8.0
+                if sc > best_score_ref:
+                    best_score_ref = sc
+                    best_snr = snr
+                    best_ref_flac = _encode_pcm16k_flac(m.audio_16k)
+
+        prof = CharacterProfile(
+            speaker_id=sid,
+            index=rank_idx,
+            name=display_name,
+            gender=gender,
+            voice_id=voice_id,
+            color=color,
+            centroid=raw_centroid,
+            pitch_offset_st=pitch_st,
+            utterance_count=len(members),
+            needs_anchor=False,
+            f0_samples=f0_list[-30:],
+            golden_ref_flac=best_ref_flac,
+            golden_snr_db=round(best_snr, 2) if best_ref_flac else 0.0,
+        )
+        helper_tracker._characters[sid] = prof
+        helper_tracker._order.append(sid)
+        profiles.append(prof)
+        cluster_centered_centroids[sid] = cen_centroid
+
+        name_tokens = {tok.lower() for tok in re.findall(r"[A-Za-zÀ-ỹ]{2,}", display_name)}
+        if hint_names:
+            for hk in hint_names:
+                name_tokens.add(hk.lower())
+        cluster_names_lower[sid] = name_tokens
+
+        for m in members:
+            seg_to_speaker[m.seg_index] = sid
+
+    # Also learn cluster name aliases from explicit vocative turns by OTHER clusters
+    # (e.g. if spk_1 says "Hi Phil!" right before spk_2 responds, spk_2's alias includes "phil")
+    seg_by_index = {s.seg_index: s for s in valid}
+    sorted_indices = sorted(seg_by_index.keys())
+    for idx_pos, s_idx in enumerate(sorted_indices):
+        cur_seg = seg_by_index[s_idx]
+        cur_sid = seg_to_speaker.get(s_idx)
+        addressed = _extract_addressed_names(cur_seg.text)
+        if not addressed:
+            continue
+        # If the immediately next core segment belongs to a different speaker, associate the addressed name with that speaker
+        if idx_pos + 1 < len(sorted_indices):
+            nxt_sid = seg_to_speaker.get(sorted_indices[idx_pos + 1])
+            if nxt_sid and nxt_sid != cur_sid:
+                cluster_names_lower.setdefault(nxt_sid, set()).update(addressed)
+
+    # Stage 2: Assign short turns (< 1.35s) to nearest core cluster with vocative exclusion!
+    core_indices = {s.seg_index for s in cores}
+    for s in valid:
+        if s.seg_index in core_indices:
+            continue
+        e_cen = _center(s.embedding)
+        addressed = _extract_addressed_names(s.text)
+        g_short, g_clean = helper_tracker._infer_clean_gender(s.acoustic, s.embedding)
+
+        best_sid = profiles[0].speaker_id
+        best_score = -999.0
+        for prof in profiles:
+            sid = prof.speaker_id
+            sc = float(np.dot(e_cen, cluster_centered_centroids[sid]))
+            # Vocative exclusion: calling "Hi Phil!" cannot be spoken by Phil himself!
+            if addressed and (addressed & cluster_names_lower.get(sid, set())) and len(profiles) > 1:
+                sc -= 0.85
+            if g_clean and g_short in ("male", "female") and prof.gender != g_short:
+                sc -= 0.18
+            if sc > best_score:
+                best_score = sc
+                best_sid = sid
+
+        seg_to_speaker[s.seg_index] = best_sid
+        for prof in profiles:
+            if prof.speaker_id == best_sid:
+                prof.utterance_count += 1
+                break
+
+    return VODClusterResult(profiles=profiles, seg_to_speaker=seg_to_speaker, channel_mean=mu)
+
+
+class MediaCastRegistry:
+    """
+    Per-`media_key` isolated `SpeakerTracker` registry (fixes F12):
+    - Every video/movie gets its own isolated cast table while sharing ONE single ONNX
+      `OnnxSpeakerEncoder` instance (0 extra RAM per video!).
+    - Caps in-memory trackers at 16 LRU entries.
+    """
+
+    def __init__(self, shared_tracker: SpeakerTracker, max_media: int = 16) -> None:
+        self._shared = shared_tracker
+        self._max_media = max(2, int(max_media))
+        self._lock = threading.RLock()
+        self._by_media: dict[str, SpeakerTracker] = {}
+        self._active_media_key: str = ""
+
+    def get(self, media_key: str) -> SpeakerTracker:
+        key = (media_key or "default_media").strip()
+        with self._lock:
+            tr = self._by_media.get(key)
+            if tr is None:
+                tr = SpeakerTracker(
+                    match_threshold=self._shared.match_threshold,
+                    max_speakers=self._shared.max_speakers,
+                )
+                # Share the loaded ONNX neural encoder without duplicating RAM
+                tr._encoder = self._shared._encoder
+                tr._encoder_tried = self._shared._encoder_tried
+                self._by_media[key] = tr
+                if len(self._by_media) > self._max_media:
+                    oldest = next(iter(self._by_media))
+                    if oldest != key:
+                        self._by_media.pop(oldest, None)
+            else:
+                if tr._encoder is None and self._shared._encoder is not None:
+                    tr._encoder = self._shared._encoder
+                    tr._encoder_tried = True
+                tr.match_threshold = self._shared.match_threshold
+                tr.max_speakers = self._shared.max_speakers
+            self._active_media_key = key
+            return tr
+
+    def clear(self, media_key: Optional[str] = None) -> None:
+        with self._lock:
+            if media_key is None:
+                self._by_media.clear()
+            else:
+                self._by_media.pop(media_key, None)
+
+
+def load_vod_cast_profiles(tracker: SpeakerTracker, cast_records: list) -> int:
+    """Hydrate persisted `VODCastRecord` rows from SQLite into a `SpeakerTracker` instance."""
+    if not cast_records:
+        return 0
+    loaded = 0
+    with tracker._lock:
+        for idx, rec in enumerate(cast_records, start=1):
+            sid = str(getattr(rec, "speaker_id", "") or f"spk_{idx}")
+            raw_c = bytes(getattr(rec, "centroid_f32", b"") or b"")
+            if raw_c and (len(raw_c) % 4 == 0):
+                centroid = _l2_normalize(np.frombuffer(raw_c, dtype=np.float32).copy())
+            else:
+                centroid = np.zeros(192, dtype=np.float32)
+            num_m = re.search(r"(\d+)$", sid)
+            spk_num = int(num_m.group(1)) if num_m else idx
+            color = CHARACTER_COLORS[(spk_num - 1) % len(CHARACTER_COLORS)]
+            gender = str(getattr(rec, "gender", "female") or "female")
+            if gender not in ("male", "female"):
+                gender = "female"
+            prof = CharacterProfile(
+                speaker_id=sid,
+                index=spk_num,
+                name=str(getattr(rec, "display_name", "") or f"NV{spk_num}"),
+                gender=gender,
+                voice_id=str(getattr(rec, "voice_id", "") or ""),
+                color=color,
+                centroid=centroid,
+                pitch_offset_st=float(getattr(rec, "pitch_st", 0.0) or 0.0),
+                pronoun_self=str(getattr(rec, "pronoun_self", "") or ""),
+                pronoun_addr=str(getattr(rec, "pronoun_addr", "") or ""),
+                locked=True,
+                utterance_count=1,
+                golden_ref_flac=bytes(getattr(rec, "golden_ref_flac", b"") or b""),
+                golden_snr_db=float(getattr(rec, "golden_snr_db", 0.0) or 0.0),
+            )
+            tracker._characters[sid] = prof
+            if sid not in tracker._order:
+                tracker._order.append(sid)
+            tracker._next_index = max(tracker._next_index, spk_num + 1)
+            loaded += 1
+    return loaded

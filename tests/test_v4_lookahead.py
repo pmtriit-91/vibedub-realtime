@@ -394,7 +394,7 @@ async def test_2_surround_51_center_isolation_stream_tts_and_ram_budget():
                 try:
                     rh = await client.get(f"http://127.0.0.1:{port}/api/health")
                     if rh.status_code == 200 and rh.json().get("ready"):
-                        assert rh.json().get("release") == "4.1.0"
+                        assert rh.json().get("release") == "5.0.0"
                         ready = True
                         break
                 except Exception:

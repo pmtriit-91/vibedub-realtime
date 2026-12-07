@@ -55,6 +55,7 @@ class StreamingVADSegmenter:
         min_utterance_s: float = 0.42,
         max_utterance_s: float = 4.9,
         pre_roll_frames: int = 5,  # 160ms pre-roll protects soft initial consonants
+        vod_mode: bool = False,
     ) -> None:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 1
@@ -69,6 +70,7 @@ class StreamingVADSegmenter:
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros((1, self.CONTEXT_SAMPLES), dtype=np.float32)
 
+        self.vod_mode = bool(vod_mode)
         self.threshold = threshold
         self.min_silence_ms = min_silence_ms
         self.min_utterance_s = min_utterance_s
@@ -88,6 +90,24 @@ class StreamingVADSegmenter:
         self._peak_speech_rms = 0.02
         self._last_prob = 0.0
         self._speech_started_in_last_feed = False
+
+    @classmethod
+    def for_vod(
+        cls,
+        threshold: float = 0.46,
+        min_silence_ms: int = 480,
+        min_utterance_s: float = 0.45,
+        max_utterance_s: float = 14.0,
+    ) -> "StreamingVADSegmenter":
+        """Dedicated VOD Silero VAD profile (`F09`): full 480ms sentence pause tolerance, up to 14s utterances."""
+        return cls(
+            threshold=threshold,
+            min_silence_ms=min_silence_ms,
+            min_utterance_s=min_utterance_s,
+            max_utterance_s=max_utterance_s,
+            pre_roll_frames=6,
+            vod_mode=True,
+        )
 
     def _reset_onnx_state(self) -> None:
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
@@ -241,18 +261,29 @@ class StreamingVADSegmenter:
                 else:
                     self._silence_frames += 1
 
-                # Progressive pause tightening so long turns split cleanly at natural clause breaths
+                # Progressive pause tightening:
+                # - In VOD mode (`F09`): honor full `min_silence_ms` (480ms) up to ~9.5s so natural film
+                #   breaths never slice complete sentences in half!
+                # - In Live mode: tighten at 2.18s / 3.07s to keep low-latency clauses flowing.
                 active_len = len(self._speech_frames) - self._silence_frames
-                if len(self._speech_frames) >= max_frames:
-                    silence_limit = 3
-                elif active_len >= 96 and rms < self._peak_speech_rms * 0.24:  # >= 3.07s: 96ms quiet breath pause
-                    silence_limit = 3
-                elif active_len >= 96:
-                    silence_limit = 4
-                elif active_len >= 68:  # >= 2.18s: ~160-192ms comma pause
-                    silence_limit = max(min(base_silence_limit - 3, 6), 5)
+                if self.vod_mode:
+                    if len(self._speech_frames) >= max_frames:
+                        silence_limit = max(min(base_silence_limit // 2, 7), 4)
+                    elif active_len >= 300:  # >= 9.6s continuous monologue -> allow ~288ms clause breath
+                        silence_limit = max(min(base_silence_limit - 5, 9), 7)
+                    else:
+                        silence_limit = base_silence_limit
                 else:
-                    silence_limit = base_silence_limit
+                    if len(self._speech_frames) >= max_frames:
+                        silence_limit = 3
+                    elif active_len >= 96 and rms < self._peak_speech_rms * 0.24:  # >= 3.07s: 96ms quiet breath pause
+                        silence_limit = 3
+                    elif active_len >= 96:
+                        silence_limit = 4
+                    elif active_len >= 68:  # >= 2.18s: ~160-192ms comma pause
+                        silence_limit = max(min(base_silence_limit - 3, 6), 5)
+                    else:
+                        silence_limit = base_silence_limit
 
                 if self._silence_frames >= silence_limit:
                     trim = max(self._silence_frames - 2, 0)
@@ -313,6 +344,21 @@ class StreamingVADSegmenter:
                         )
 
         return utterances
+
+    def extract_carry_tail(self) -> tuple[np.ndarray, int]:
+        """
+        Extract unfinished in-speech audio tail + its start sample WITHOUT forcing a mid-sentence split!
+        Used by contiguous VOD chunk scanners (`F09`) so speech spanning a chunk boundary joins cleanly.
+        """
+        if not self._in_speech or not self._speech_frames:
+            return np.zeros(0, dtype=np.float32), self._samples_cursor
+        start_samp = self._frame_starts[0] if self._frame_starts else 0
+        parts = list(self._speech_frames)
+        if self._residual.size > 0:
+            parts.append(self._residual)
+        carry = np.concatenate(parts).astype(np.float32, copy=False)
+        self.reset()
+        return carry, start_samp
 
     def flush(self) -> UtteranceChunk | None:
         min_frames = max(int(round(self.min_utterance_s / 0.032)), 7)

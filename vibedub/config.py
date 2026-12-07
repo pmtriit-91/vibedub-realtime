@@ -4,11 +4,11 @@ from dataclasses import dataclass, asdict
 from typing import Literal, Optional
 
 
-CONFIG_SCHEMA_VERSION = 4
+CONFIG_SCHEMA_VERSION = 5
 
 SourceLang = Literal["auto", "en", "zh", "ja", "ru"]
 VoiceMode = Literal["auto_gender", "female_north", "female_south", "male_north", "male_south", "clone_actor"]
-TTSEngineType = Literal["vieneu_turbo", "vieneu_nano", "voicestudio", "edge_tts"]
+TTSEngineType = Literal["vieneu_turbo", "vieneu_turbo_d3", "vieneu_nano", "voicestudio", "edge_tts"]
 TranslatorEngineType = Literal["cinema_fast", "ollama"]
 PronounStyle = Literal[
     "auto",
@@ -83,8 +83,11 @@ class DubConfig:
     speaker_match_threshold: float = 0.55   # Calibrated to 192-d OnnxSpeakerEncoder physics
     max_speakers: int = 6
 
-    # TTS settings
-    tts_engine: TTSEngineType = "vieneu_nano"
+    # TTS settings (v5.0 Pure 48kHz Studio Default: VieNeu-TTS v3 Turbo int8 ONNX)
+    tts_engine: TTSEngineType = "vieneu_turbo"
+    tts_turbo_temperature: float = 0.80
+    tts_turbo_threads: int = 4
+    tts_blaze_d3_opt_in: bool = False       # Opt-in Blaze AI v3-Turbo-d3 fp32 (521MB download only when user enables)
     tts_nano_steps: int = 4
     voice_mode: VoiceMode = "auto_gender"
     voicestudio_url: str = "http://127.0.0.1:3900"
@@ -92,17 +95,20 @@ class DubConfig:
 
     # Expressiveness & Sync settings
     emotion_intensity: float = 0.85         # Warm natural expression without pitch warble
-    speech_speed_base: float = 1.10         # Brisk pace so Vietnamese dub never falls behind movie
+    speech_speed_base: float = 1.00         # Natural studio pace; VOD closed-loop isochrony adapts per-slot cleanly
     auto_time_sync: bool = True
     dub_volume: float = 1.0
     auto_ducking: bool = True
     duck_level: float = 0.25
 
-    # VAD tuning (v3 BGM-resilient clause-safe defaults)
+    # VAD tuning (Live defaults preserved; VOD uses dedicated 14s / 480ms profile)
     vad_threshold: float = 0.48
     min_silence_ms: int = 300
     max_utterance_s: float = 4.9
     min_utterance_s: float = 0.42
+    vod_min_silence_ms: int = 480
+    vod_max_utterance_s: float = 14.0
+    vod_min_utterance_s: float = 0.45
 
     # Overlay HUD settings
     show_hud: bool = True
@@ -127,7 +133,7 @@ class DubConfig:
         return self
 
     def migrate_from_disk(self, saved: dict) -> "DubConfig":
-        """Load saved user preferences while migrating broken v1/v2 thresholds & models cleanly."""
+        """Load saved user preferences while migrating broken v1-v4 thresholds & engines cleanly."""
         old_ver = int(saved.get("schema_version") or 0)
         if old_ver < 3:
             # Drop stale v1/v2 tuning values that caused voice flipping, sentence chopping & poor JA ASR
@@ -144,9 +150,15 @@ class DubConfig:
                 "speech_speed_base",
             ):
                 saved.pop(stale_key, None)
-        elif old_ver < CONFIG_SCHEMA_VERSION:
+        if old_ver < 4:
             if float(saved.get("max_utterance_s", 4.8)) <= 3.9:
                 saved.pop("max_utterance_s", None)
+        if old_ver < CONFIG_SCHEMA_VERSION:
+            # v5.0 upgrades old default `vieneu_nano` -> 48kHz Studio `vieneu_turbo` and resets compounded 1.10x base speed
+            if saved.get("tts_engine") == "vieneu_nano":
+                saved["tts_engine"] = "vieneu_turbo"
+            if abs(float(saved.get("speech_speed_base", 1.0)) - 1.10) < 0.015:
+                saved["speech_speed_base"] = 1.00
         self.update(saved)
         self.schema_version = CONFIG_SCHEMA_VERSION
         return self

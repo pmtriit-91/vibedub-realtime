@@ -25,6 +25,7 @@ TermPolicy = Literal["preserve", "translate", "preserve_with_vi_hint"]
 DomainContentType = Literal[
     "ai_systems",
     "technical_tutorial",
+    "wuxia_historical",
     "entertainment",
     "conversation",
 ]
@@ -276,6 +277,57 @@ AMBIGUOUS_TECHNICAL_TERM_POLICIES: list[AmbiguousTechnicalTermPolicy] = [
         preferred_vi="prompt",
         forbidden_vi=["lời nhắc nhở"],
         confidence=0.85,
+    ),
+]
+
+WUXIA_GLOSSARY_POLICIES: list[AmbiguousTechnicalTermPolicy] = [
+    AmbiguousTechnicalTermPolicy(
+        source="师兄",
+        aliases=["师兄", "師兄"],
+        policy="translate",
+        preferred_vi="sư huynh",
+        forbidden_vi=["anh trai", "anh cả", "tiền bối"],
+        confidence=0.95,
+    ),
+    AmbiguousTechnicalTermPolicy(
+        source="师妹",
+        aliases=["师妹", "師妹"],
+        policy="translate",
+        preferred_vi="sư muội",
+        forbidden_vi=["em gái", "cô em"],
+        confidence=0.95,
+    ),
+    AmbiguousTechnicalTermPolicy(
+        source="师弟",
+        aliases=["师弟", "師弟"],
+        policy="translate",
+        preferred_vi="sư đệ",
+        forbidden_vi=["em trai"],
+        confidence=0.94,
+    ),
+    AmbiguousTechnicalTermPolicy(
+        source="师姐",
+        aliases=["师姐", "師姐"],
+        policy="translate",
+        preferred_vi="sư tỷ",
+        forbidden_vi=["chị gái"],
+        confidence=0.94,
+    ),
+    AmbiguousTechnicalTermPolicy(
+        source="师父",
+        aliases=["师父", "師父", "师傅"],
+        policy="translate",
+        preferred_vi="sư phụ",
+        forbidden_vi=["chủ nhân", "thầy giáo", "bậc thầy"],
+        confidence=0.95,
+    ),
+    AmbiguousTechnicalTermPolicy(
+        source="宗门",
+        aliases=["宗门", "宗門"],
+        policy="translate",
+        preferred_vi="tông môn",
+        forbidden_vi=["giáo phái", "cổng giáo"],
+        confidence=0.93,
     ),
 ]
 
@@ -531,6 +583,20 @@ _ENTERTAINMENT_PATTERNS: tuple[re.Pattern, ...] = tuple(
     )
 )
 
+_WUXIA_PATTERNS: tuple[re.Pattern, ...] = tuple(
+    re.compile(p)
+    for p in (
+        r"师兄|師兄",
+        r"师妹|師妹",
+        r"师弟|師弟",
+        r"师姐|師姐",
+        r"师父|師父",
+        r"宗门|宗門|门派|門派",
+        r"修炼|修煉|灵力|靈力|剑气|劍氣|真气|真氣",
+        r"陛下|朕|本王|道友|长老|長老|江湖|武林|弟子|徒儿|徒兒|在下|老夫",
+    )
+)
+
 
 def build_translation_context_profile(
     texts: list[str],
@@ -541,6 +607,7 @@ def build_translation_context_profile(
     joined = " ".join(t for t in texts if t)
     tech_score = sum(1 for rx in _TECHNICAL_PATTERNS if rx.search(joined))
     ai_score = sum(1 for rx in _AI_SYSTEMS_PATTERNS if rx.search(joined))
+    wuxia_score = sum(1 for rx in _WUXIA_PATTERNS if rx.search(joined))
     ent_score = sum(1 for rx in _ENTERTAINMENT_PATTERNS if rx.search(joined))
 
     # Prevent spy/drama "secret agent / FBI agent" from triggering AI systems alone
@@ -549,8 +616,12 @@ def build_translation_context_profile(
         ai_score = 0
         ent_score += 2
 
-    if ai_score >= 2 or (ai_score >= 1 and tech_score >= 1):
-        content_type: DomainContentType = "ai_systems"
+    if wuxia_score >= 2 or (wuxia_score >= 1 and tech_score == 0 and ai_score == 0):
+        content_type: DomainContentType = "wuxia_historical"
+        domain = domain_hint or "wuxia / xianxia historical drama"
+        register = "historical_wuxia"
+    elif ai_score >= 2 or (ai_score >= 1 and tech_score >= 1):
+        content_type = "ai_systems"
         domain = domain_hint or ("AI systems & developer tooling" if tech_score >= 1 else "AI systems")
         register = "professional_approachable"
     elif tech_score >= 2:
@@ -580,6 +651,7 @@ def build_translation_context_profile(
         evidence={
             "technical_score": tech_score,
             "ai_systems_score": ai_score,
+            "wuxia_score": wuxia_score,
             "entertainment_score": ent_score,
             "segment_count": len(texts),
         },
@@ -701,14 +773,18 @@ def extract_ambiguous_term_entries(
     texts: list[str],
     content_type: DomainContentType,
 ) -> list[TermLedgerEntry]:
-    if content_type not in ("ai_systems", "technical_tutorial"):
+    if content_type == "wuxia_historical":
+        policies = WUXIA_GLOSSARY_POLICIES
+    elif content_type in ("ai_systems", "technical_tutorial"):
+        policies = AMBIGUOUS_TECHNICAL_TERM_POLICIES
+    else:
         return []
 
     evidence_by_src: dict[str, tuple[AmbiguousTechnicalTermPolicy, set[int]]] = {}
     for idx, txt in enumerate(texts):
         if not txt:
             continue
-        for pol in AMBIGUOUS_TECHNICAL_TERM_POLICIES:
+        for pol in policies:
             if any(_contains_whole_term(txt, alias) for alias in pol.aliases):
                 key = normalize_term(pol.source)
                 if key not in evidence_by_src:
@@ -730,6 +806,50 @@ def extract_ambiguous_term_entries(
         )
         for pol, ev in evidence_by_src.values()
     ]
+
+
+def serialize_term_ledger(ledger: TermLedger) -> str:
+    """Serialize `TermLedger` entries to compact JSON for `vod_media.term_ledger_json`."""
+    return json.dumps(
+        [
+            {
+                "source": e.source,
+                "canonical_source": e.canonical_source,
+                "type": e.type,
+                "policy": e.policy,
+                "preferred_vi": e.preferred_vi,
+                "forbidden_vi": e.forbidden_vi,
+                "aliases": e.aliases,
+                "confidence": e.confidence,
+            }
+            for e in ledger.entries
+        ],
+        ensure_ascii=False,
+    )
+
+
+def deserialize_term_ledger(raw_json: str) -> TermLedger:
+    """Restore a persisted `TermLedger` from `vod_media.term_ledger_json`."""
+    try:
+        items = json.loads(raw_json or "[]")
+    except Exception:
+        items = []
+    entries = [
+        TermLedgerEntry(
+            source=str(it.get("source") or ""),
+            canonical_source=str(it.get("canonical_source") or it.get("source") or ""),
+            type=it.get("type", "product"),
+            policy=it.get("policy", "preserve"),
+            preferred_vi=it.get("preferred_vi"),
+            forbidden_vi=list(it.get("forbidden_vi") or []),
+            aliases=list(it.get("aliases") or []),
+            evidence_segment_indexes=[0],
+            confidence=float(it.get("confidence", 0.85)),
+        )
+        for it in items
+        if isinstance(it, dict) and it.get("source")
+    ]
+    return create_term_ledger(entries)
 
 
 def compute_context_hash(profile: TranslationContextProfile, ledger: TermLedger) -> str:

@@ -977,7 +977,12 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
                         } else if msgType == "router_control" {
                             let suspend = (obj["suspend_live_tap"] as? Bool) ?? false
                             let acousticOnly = (obj["acoustic_sync_only"] as? Bool) ?? false
-                            self.applyRouterSuspension(suspendLiveTap: suspend, acousticOnly: acousticOnly)
+                            let nativeAudio = (obj["native_audio_playback"] as? Bool) ?? false
+                            self.applyRouterSuspension(
+                                suspendLiveTap: suspend,
+                                acousticOnly: acousticOnly,
+                                nativeAudioPlayback: nativeAudio
+                            )
                         } else if msgType == "flush_audio" {
                             self.flushPlaybackQueue()
                         }
@@ -1083,11 +1088,12 @@ final class NativeAudioController: NSObject, @unchecked Sendable {
         timePitch.rate = 1.0
     }
 
-    private func applyRouterSuspension(suspendLiveTap: Bool, acousticOnly: Bool) {
+    private func applyRouterSuspension(suspendLiveTap: Bool, acousticOnly: Bool, nativeAudioPlayback: Bool = false) {
         stateLock.lock()
         self.routerSuspendLiveTap = suspendLiveTap
         self.routerAcousticSyncOnly = acousticOnly
-        let browserOrCinemaOwnsAudio = suspendLiveTap && !acousticOnly
+        // F16: Never flush native AVAudioEngine playback queue when MPVIPCBridge / AppStreamSniffer uses it!
+        let browserOrCinemaOwnsAudio = suspendLiveTap && !acousticOnly && !nativeAudioPlayback
         let userDuck = self.autoDucking
         stateLock.unlock()
 
@@ -1197,6 +1203,7 @@ final class BackendManager: @unchecked Sendable {
         proc.currentDirectoryURL = projectDir
         proc.executableURL = URL(fileURLWithPath: pythonPath)
         proc.arguments = ["-m", "vibedub.server"]
+        proc.qualityOfService = .userInitiated
         var env = ProcessInfo.processInfo.environment
         env["HF_HUB_DISABLE_XET"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
@@ -1231,7 +1238,7 @@ final class BackendManager: @unchecked Sendable {
                let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                (obj["app"] as? String) == "vibedub" {
                 let rel = (obj["release"] as? String) ?? ""
-                st = (rel == "4.1.0") ? .currentReady : .staleVersion
+                st = (rel == "5.0.0") ? .currentReady : .staleVersion
             }
             completion(st)
             session.finishTasksAndInvalidate()
@@ -1268,8 +1275,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     private let hud = SubtitleHUDController()
     private let audio = NativeAudioController()
     private let backend = BackendManager()
+    private var activityToken: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Prevent macOS App Nap from throttling Python ONNX/MLX synthesis when browser is fullscreen!
+        activityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .latencyCritical],
+            reason: "VibeDub v5.0 48kHz Studio Audio Synthesis & Zero-Delay Sync"
+        )
         setupMainWindow()
         setupMenuBar()
         wireAudioCallbacks()
@@ -1295,6 +1308,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     func applicationWillTerminate(_ notification: Notification) {
         audio.stopCapture()
         backend.stop()
+        if let tok = activityToken {
+            ProcessInfo.processInfo.endActivity(tok)
+            activityToken = nil
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1311,7 +1328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             backing: .buffered,
             defer: false
         )
-        window.title = "VibeDub v4.1 — Zero-Delay Cinema & Lồng Tiếng Phim Đa Nguồn"
+        window.title = "VibeDub v5.0 — DB-First VOD Zero-Delay & 48kHz Studio Dubbing"
         window.minSize = NSSize(width: 860, height: 620)
         window.center()
         window.delegate = self

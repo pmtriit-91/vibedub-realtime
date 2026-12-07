@@ -180,14 +180,14 @@ class RealtimeDubPipeline:
         await _emit("Đang nạp bộ bám giọng từng nhân vật (Neural x-vector ONNX)...")
         spk_t = await asyncio.to_thread(self.speakers.warmup)
 
-        await _emit("Đang nạp giọng lồng tiếng Việt biểu cảm (VieNeu-TTS Realtime Local)...")
+        await _emit("Đang nạp giọng lồng tiếng Việt 48kHz Studio (VieNeu-TTS v3 Turbo Local)...")
         tts_t, _ = await asyncio.gather(
-            asyncio.to_thread(self.tts.warmup, self.config.tts_engine),
+            asyncio.to_thread(self.tts.warmup, self.config.tts_engine, threads=self.config.tts_turbo_threads),
             self.translator.warmup(),
         )
 
         self._ready = True
-        await _emit("Sẵn sàng lồng tiếng Zero-Delay v4.1 (Bám vai & Khớp miệng 0.0s)!")
+        await _emit("Sẵn sàng lồng tiếng VOD Zero-Delay v5.0 (48kHz Studio · DB-First · Bám vai)!")
         return {
             "asr_warmup_s": round(asr_t, 2),
             "speaker_warmup_s": round(spk_t, 2),
@@ -329,28 +329,36 @@ class RealtimeDubPipeline:
         acoustic: AcousticProfile,
         backlog: int,
         source_text: str = "",
+        slot_budget_s: Optional[float] = None,
+        voice_id: Optional[str] = None,
     ) -> float:
         base = float(self.config.speech_speed_base)
         if not self.config.auto_time_sync:
             return base
         words = max(len(vi_text.split()), 1)
         if words <= 3 and backlog == 0:
-            return 0.96
+            return min(base, 1.00)
+        seg_dur = float(slot_budget_s) if (slot_budget_s is not None and slot_budget_s > 0.40) else max(acoustic.duration_s, 0.72)
+        syl_rate = (
+            self.tts.get_voice_syl_per_sec(voice_id, default=3.95)
+            if voice_id
+            else (4.10 if self.config.tts_engine in ("vieneu_turbo", "vieneu_turbo_d3") else 3.35)
+        )
         est = estimate_rate_details(
             translated_text=vi_text,
-            segment_duration_seconds=max(acoustic.duration_s, 0.72),
+            segment_duration_seconds=seg_dur,
             source_text=source_text,
             base_speed_multiplier=base,
             enabled=True,
-            syllables_per_second=3.25,
-            chars_per_second=13.5,
-            target_duration_ratio=0.92,
+            syllables_per_second=syl_rate,
+            chars_per_second=14.2,
+            target_duration_ratio=0.94,
             backlog=backlog,
         )
         desired = est.speed_multiplier
         if backlog == 0 and est.speedup_percent == 0 and est.estimated_duration_seconds < est.target_duration_seconds * 0.68:
-            desired = max(0.95, base * 0.94)
-        return float(np.clip(desired, 0.92, 1.48))
+            desired = max(0.95, base * 0.96)
+        return float(np.clip(desired, 0.88, 1.45))
 
     def _profile_and_embed_sync(self, audio: np.ndarray) -> tuple[AcousticProfile, Optional[np.ndarray]]:
         """Read-only CPU feature extraction run concurrently with Metal GPU ASR (zero state mutation)."""
@@ -504,12 +512,12 @@ class RealtimeDubPipeline:
         if self.config.auto_time_sync:
             slack = 0.88 if total_backlog >= 2 else (0.92 if total_backlog == 1 else 0.96)
             max_dur_budget = max(acoustic_for_tts.duration_s * slack, 0.58)
-        # Auto-switch Turbo -> Nano (`steps=3`) under live backlog >= 2 so Livestream never drifts!
-        eff_tts_engine = "vieneu_nano" if (total_backlog >= 2 and self.config.tts_engine == "vieneu_turbo") else self.config.tts_engine
-        eff_nano_steps = 3 if total_backlog >= 2 else self.config.tts_nano_steps
+        # v5.0: NEVER silently downgrade `vieneu_turbo -> vieneu_nano (steps=3)` mid-movie!
+        # Character voice timbre stays 100% locked across the entire movie/session.
+        eff_tts_engine = self.config.tts_engine
+        eff_nano_steps = self.config.tts_nano_steps
 
-        # v4.0 Live Clause-Streaming path: when running Live Tap with VieNeu v3 Turbo (or custom streaming backend),
-        # emit stateful 48kHz audio chunks immediately (~115ms TTFA) while assembling the full utterance record!
+        # Live Clause-Streaming path: when running Live Tap with VieNeu v3 Turbo (or custom streaming backend)
         use_live_stream = (
             self._running
             and self._on_stream_chunk is not None
@@ -545,6 +553,7 @@ class RealtimeDubPipeline:
                 pitch_offset_st=pitch_offset_st,
                 nano_steps=eff_nano_steps,
                 backlog=total_backlog,
+                allow_backlog_downgrade=False,
             ):
                 if not self._running:
                     return None
@@ -634,6 +643,8 @@ class RealtimeDubPipeline:
             pitch_offset_st=pitch_offset_st,
             nano_steps=eff_nano_steps,
             max_duration_s=max_dur_budget,
+            turbo_temperature=self.config.tts_turbo_temperature,
+            allow_d3_download=self.config.tts_blaze_d3_opt_in,
         )
 
         self._seq += 1

@@ -20,6 +20,7 @@ class ASRResult:
     confidence: float
     latency_s: float
     is_hallucination: bool = False
+    is_native_vi: bool = False
 
 
 # Always-hallucination subtitle watermarks & silence loops across EN, ZH, JA, RU, VI
@@ -107,21 +108,40 @@ class MLXWhisperASR:
         self._model = None
         self._loaded_repo: Optional[str] = None
         self._lang_history: deque[str] = deque(maxlen=6)
+        self._lang_history_by_media: dict[str, deque[str]] = {}
 
     @property
     def is_ready(self) -> bool:
         return self._ready
 
-    def reset_language_lock(self) -> None:
-        self._lang_history.clear()
+    def _history_for(self, media_key: Optional[str] = None) -> deque[str]:
+        if not media_key:
+            return self._lang_history
+        hist = self._lang_history_by_media.get(media_key)
+        if hist is None:
+            hist = deque(maxlen=6)
+            self._lang_history_by_media[media_key] = hist
+            if len(self._lang_history_by_media) > 24:
+                oldest = next(iter(self._lang_history_by_media))
+                if oldest != media_key:
+                    self._lang_history_by_media.pop(oldest, None)
+        return hist
 
-    def _dominant_auto_lang(self) -> Optional[str]:
-        """Return dominant session language once >=3 confident turns agree."""
-        if len(self._lang_history) < 3:
+    def reset_language_lock(self, media_key: Optional[str] = None) -> None:
+        if media_key:
+            self._lang_history_by_media.pop(media_key, None)
+        else:
+            self._lang_history.clear()
+            self._lang_history_by_media.clear()
+
+    def _dominant_auto_lang(self, media_key: Optional[str] = None) -> Optional[str]:
+        """Return dominant session language once >=3 confident turns agree (isolated per `media_key`)."""
+        hist = self._history_for(media_key)
+        if len(hist) < 3:
             return None
-        counts = Counter(self._lang_history)
+        counts = Counter(hist)
         top_lang, top_cnt = counts.most_common(1)[0]
-        if top_cnt >= max(len(self._lang_history) - 1, 3):
+        if top_cnt >= max(len(hist) - 1, 3):
             return top_lang
         return None
 
@@ -167,12 +187,14 @@ class MLXWhisperASR:
         source_lang: str = "auto",
         initial_prompt: Optional[str] = None,
         model_repo: Optional[str] = None,
+        media_key: Optional[str] = None,
     ) -> ASRResult:
         import mlx.core as mx
         from mlx_whisper.audio import log_mel_spectrogram, pad_or_trim
         from mlx_whisper.decoding import DecodingOptions, decode
 
         model = self._ensure_model(model_repo)
+        hist = self._history_for(media_key)
 
         if audio_16k.ndim > 1:
             audio_16k = np.mean(audio_16k, axis=-1)
@@ -188,7 +210,7 @@ class MLXWhisperASR:
         if source_lang and source_lang != "auto":
             lang_arg: Optional[str] = source_lang
         else:
-            lang_arg = self._dominant_auto_lang()
+            lang_arg = self._dominant_auto_lang(media_key)
             auto_locked = lang_arg is not None
 
         clean_prompt = _trim_prompt_clean(initial_prompt, 64)
@@ -207,12 +229,11 @@ class MLXWhisperASR:
         )
         res = decode(model, mel, opts)
 
-        # If auto-locked language yielded very poor logprob on real speech, check whether user switched video language.
-        # NEVER clear `_lang_history` unless `language=None` genuinely detects a DIFFERENT supported language with
-        # much higher logprob (prevents short fragments or British/Welsh accents from breaking the session lock!).
+        # If auto-locked language yielded very poor logprob on real speech, check whether user switched video language
+        # — INCLUDING switching from foreign audio to native Vietnamese (`F12`)!
         avg_logprob = float(getattr(res, "avg_logprob", -0.4))
         no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
-        if auto_locked and avg_logprob < -0.92 and no_speech_prob < 0.55 and clip_dur_s >= 1.2:
+        if auto_locked and avg_logprob < -0.82 and no_speech_prob < 0.55 and clip_dur_s >= 1.2:
             res_probe = decode(
                 model,
                 mel,
@@ -226,28 +247,36 @@ class MLXWhisperASR:
             )
             probe_lang = (res_probe.language or "").lower()
             probe_logprob = float(getattr(res_probe, "avg_logprob", -2.0))
+            if probe_lang == "vi" and probe_logprob > avg_logprob + 0.18 and probe_logprob > -0.62:
+                hist.clear()
+                latency = time.time() - t0
+                conf_vi = float(np.clip(np.exp(probe_logprob), 0.0, 1.0))
+                return ASRResult(
+                    text="",
+                    language="vi",
+                    confidence=round(conf_vi, 2),
+                    latency_s=round(latency, 3),
+                    is_hallucination=True,
+                    is_native_vi=True,
+                )
             if (
                 probe_lang in _SUPPORTED_LANGS
                 and probe_lang != lang_arg
                 and probe_logprob > avg_logprob + 0.20
             ):
-                self._lang_history.clear()
+                hist.clear()
                 res = res_probe
                 lang_arg = None
                 avg_logprob = probe_logprob
                 no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
 
         # Language-family-aware recovery when `language=None` returns a dialect or unsupported minor language:
-        # - Cantonese/Sinitic (`yue`) -> map directly to `zh` in 0ms without re-decoding
-        # - Cyrillic Slavic (`uk`, `be`, `bg`, `sr`, `mk`) -> re-decode as `ru` if session is Russian, else keep Cyrillic text as `ru` (never force English!)
-        # - Misdetected `vi` during foreign video -> recover via session foreign language; skip genuine clear Vietnamese so VI audio isn't double-dubbed
-        # - Accented English misclassified as Welsh/Breton/Nynorsk/Latin (`cy`, `br`, `nn`, `la`, ...) -> recover via session language or `en`
         raw_lang = (res.language or lang_arg or "en").lower()
         if lang_arg is None and raw_lang not in _SUPPORTED_LANGS and no_speech_prob < 0.60:
             if raw_lang in _SINITIC_LANGS:
                 raw_lang = "zh"
             elif raw_lang in _CYRILLIC_SLAVIC_LANGS:
-                if "ru" in self._lang_history:
+                if "ru" in hist:
                     res = decode(
                         model,
                         mel,
@@ -262,10 +291,23 @@ class MLXWhisperASR:
                     )
                     avg_logprob = float(getattr(res, "avg_logprob", -0.4))
                     no_speech_prob = float(getattr(res, "no_speech_prob", 0.0))
-                raw_lang = "ru" if _CYRILLIC_RE.search(res.text or "") or "ru" in self._lang_history else "en"
+                raw_lang = "ru" if _CYRILLIC_RE.search(res.text or "") or "ru" in hist else "en"
             elif raw_lang == "vi":
-                if self._lang_history or avg_logprob < -0.52:
-                    recover_lang = self._dominant_auto_lang() or (self._lang_history[-1] if self._lang_history else "en")
+                # Genuine Vietnamese video/song -> mark `is_native_vi=True` so VibeDub never double-dubs VI!
+                if (not hist and avg_logprob >= -0.62) or (avg_logprob >= -0.42 and clip_dur_s >= 1.5):
+                    hist.clear()
+                    latency = time.time() - t0
+                    conf_vi = float(np.clip(np.exp(avg_logprob), 0.0, 1.0))
+                    return ASRResult(
+                        text="",
+                        language="vi",
+                        confidence=round(conf_vi, 2),
+                        latency_s=round(latency, 3),
+                        is_hallucination=True,
+                        is_native_vi=True,
+                    )
+                if hist or avg_logprob < -0.52:
+                    recover_lang = self._dominant_auto_lang(media_key) or (hist[-1] if hist else "en")
                     res = decode(
                         model,
                         mel,
@@ -290,9 +332,10 @@ class MLXWhisperASR:
                         confidence=round(conf_vi, 2),
                         latency_s=round(latency, 3),
                         is_hallucination=True,
+                        is_native_vi=True,
                     )
             else:
-                recover_lang = self._dominant_auto_lang() or (self._lang_history[-1] if self._lang_history else "en")
+                recover_lang = self._dominant_auto_lang(media_key) or (hist[-1] if hist else "en")
                 res = decode(
                     model,
                     mel,
@@ -319,7 +362,7 @@ class MLXWhisperASR:
         confidence = float(np.clip(np.exp(avg_logprob), 0.0, 1.0))
 
         if not hallucinated and source_lang == "auto" and clip_dur_s >= 1.1 and confidence >= 0.52:
-            self._lang_history.append(lang)
+            hist.append(lang)
 
         return ASRResult(
             text="" if hallucinated else text,

@@ -419,8 +419,8 @@
     $("rangeDubVol").value = cfg.dub_volume ?? 1.0;
     $("valDubVol").textContent = `${Math.round((cfg.dub_volume ?? 1.0) * 100)}%`;
 
-    $("rangeSpeed").value = cfg.speech_speed_base ?? 1.06;
-    $("valSpeed").textContent = `${Number(cfg.speech_speed_base ?? 1.06).toFixed(2)}x`;
+    $("rangeSpeed").value = cfg.speech_speed_base ?? 1.00;
+    $("valSpeed").textContent = `${Number(cfg.speech_speed_base ?? 1.00).toFixed(2)}x`;
 
     $("chkDucking").checked = cfg.auto_ducking !== false;
     $("rangeDuckLevel").value = cfg.duck_level ?? 0.25;
@@ -576,18 +576,40 @@
     });
   }
 
+  function unpackBinaryUIFrame(arrayBuf) {
+    const view = new DataView(arrayBuf);
+    if (view.byteLength < 4) return null;
+    const hdrLen = view.getUint32(0, false);
+    if (hdrLen <= 0 || 4 + hdrLen > view.byteLength) return null;
+    const hdrBytes = new Uint8Array(arrayBuf, 4, hdrLen);
+    const meta = JSON.parse(new TextDecoder("utf-8").decode(hdrBytes));
+    meta.audioArrayBuffer = arrayBuf.slice(4 + hdrLen);
+    return meta;
+  }
+
   function connectUIWebSocket() {
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    wsUI = new WebSocket(`${proto}://${location.host}/ws/ui`);
+    wsUI = new WebSocket(`${proto}://${location.host}/ws/ui?binary=1`);
+    wsUI.binaryType = "arraybuffer";
     wsUI.onmessage = (e) => {
-      const msg = JSON.parse(e.data);
+      let msg = null;
+      if (e.data instanceof ArrayBuffer) {
+        try {
+          msg = unpackBinaryUIFrame(e.data);
+        } catch (_) {
+          return;
+        }
+      } else {
+        msg = JSON.parse(e.data);
+      }
+      if (!msg) return;
       if (msg.type === "init") {
         state.ready = !!msg.ready;
         state.active = !!msg.dubbing_active;
         state.nativeConnected = !!msg.native_audio_connected;
         state.cast = msg.cast || [];
         state.relationships = msg.relationships || [];
-        $("statusMessage").textContent = msg.stage || (state.ready ? "Sẵn sàng lồng tiếng Zero-Delay v4.1!" : "Đang nạp AI...");
+        $("statusMessage").textContent = msg.stage || (state.ready ? "Sẵn sàng lồng tiếng Zero-Delay v5.0 (48kHz Studio)!" : "Đang nạp AI...");
         if (msg.active_badge) renderRouterBadge(msg.active_badge);
         syncUIWithConfig(msg.config);
         renderVoiceOptions(msg.voices);
@@ -777,7 +799,14 @@
 
   $("selectVoiceMode").addEventListener("change", (e) => patchConfig({ voice_mode: e.target.value }));
   $("chkSpeakerTracking").addEventListener("change", (e) => patchConfig({ speaker_tracking: e.target.checked }));
-  $("selectTTSEngine").addEventListener("change", (e) => patchConfig({ tts_engine: e.target.value }));
+  $("selectTTSEngine").addEventListener("change", (e) => {
+    const eng = e.target.value;
+    const patch = { tts_engine: eng };
+    if (eng === "vieneu_turbo_d3") {
+      patch.tts_blaze_d3_opt_in = true;
+    }
+    patchConfig(patch);
+  });
   $("selectWhisperModel").addEventListener("change", (e) => patchConfig({ whisper_model: e.target.value }));
   $("selectPronounStyle").addEventListener("change", (e) => patchConfig({ pronoun_style: e.target.value }));
   $("selectOllamaModel").addEventListener("change", (e) => patchConfig({ ollama_model: e.target.value }));

@@ -1,6 +1,8 @@
-// web/cinema.js — Built-in VibeDub v4.1 Zero-Delay Cinema Player (+15s Scout, 5.1 Center Split, Shadow DOM Ghost Interface, Weighted Paginator & Handoff/Rate Sync)
+// web/cinema.js — Built-in VibeDub v5.0 Zero-Delay Cinema Player (Opening-0s Preload, Strict Readiness Gate FSM, Binary FLAC WS & 5.1 Center Split)
 
 (() => {
+  const MAX_READINESS_HOLD_MS = 10000;
+  const COLD_OPEN_FAST_START_S = 4.5;
   const AUDIO_HANDOFF_GRACE_MS = 1200;
   const MIN_PLAYBACK_RATE = 0.5;
   const MAX_PLAYBACK_RATE = 2.5;
@@ -216,8 +218,100 @@
     return weights.length - 1;
   }
 
+  function createReadinessGateFSM(opts = {}) {
+    const requiredSegments = Math.max(1, Number(opts.requiredSegments || 2));
+    const coldOpenLeadS = Number(opts.coldOpenLeadS || COLD_OPEN_FAST_START_S);
+    const maxHoldMs = Number(opts.maxHoldMs || MAX_READINESS_HOLD_MS);
+
+    let state = "IDLE";
+    let targetPts = 0;
+    let holdStartedMs = 0;
+    let currentPlayEpoch = 0;
+    let firstKnownCuePts = null;
+
+    function countReadyAhead(readySegs, fromPts) {
+      let count = 0;
+      let maxEnd = fromPts;
+      let hasImmediate = false;
+      for (const s of readySegs) {
+        if (!s) continue;
+        if (s.pts_end >= fromPts - 0.15 && s.pts_start <= fromPts + 18.0) {
+          count += 1;
+          if (s.pts_start <= fromPts + 4.5) hasImmediate = true;
+          if (s.pts_end > maxEnd) maxEnd = s.pts_end;
+        }
+      }
+      return { count, hasImmediate, bufferedS: Math.max(0, maxEnd - fromPts) };
+    }
+
+    function isColdOpen(fromPts) {
+      return Number.isFinite(firstKnownCuePts) && firstKnownCuePts - fromPts >= coldOpenLeadS;
+    }
+
+    return {
+      getState: () => state,
+      setFirstKnownCuePts: (pts) => {
+        firstKnownCuePts = Number.isFinite(pts) ? Number(pts) : null;
+      },
+      onPlayRequest: (pts, readySegs, nowMs = 0) => {
+        targetPts = Math.max(0, Number(pts) || 0);
+        if (isColdOpen(targetPts)) {
+          state = "PLAYING";
+          return { shouldHold: false, state, reason: "cold_open_fast_start" };
+        }
+        const stats = countReadyAhead(readySegs, targetPts);
+        if (stats.hasImmediate || stats.bufferedS >= 3.0) {
+          state = "PLAYING";
+          return { shouldHold: false, state, reason: "already_buffered" };
+        }
+        state = "INITIAL_BUFFERING";
+        holdStartedMs = nowMs;
+        return { shouldHold: true, state, reason: "waiting_initial_buffer" };
+      },
+      onSeekRequest: (newPts, readySegs, nowMs = 0) => {
+        targetPts = Math.max(0, Number(newPts) || 0);
+        const stats = countReadyAhead(readySegs, targetPts);
+        if (stats.hasImmediate || isColdOpen(targetPts)) {
+          state = "PLAYING";
+          return { shouldHold: false, state, instantSeek: true };
+        }
+        state = "SEEK_BUFFERING";
+        holdStartedMs = nowMs;
+        return { shouldHold: true, state, instantSeek: false };
+      },
+      onSegmentDecoded: (readySegs, nowMs = 0) => {
+        if (state !== "INITIAL_BUFFERING" && state !== "SEEK_BUFFERING") {
+          return { ready: state === "PLAYING", readyCount: 0 };
+        }
+        const stats = countReadyAhead(readySegs, targetPts);
+        const elapsed = Math.max(0, (nowMs || 0) - holdStartedMs);
+        const minNeeded = state === "SEEK_BUFFERING" ? 1 : requiredSegments;
+        if ((stats.count >= minNeeded && stats.hasImmediate) || stats.bufferedS >= 5.5 || elapsed >= maxHoldMs || isColdOpen(targetPts)) {
+          state = "PLAYING";
+          return { ready: true, readyCount: stats.count };
+        }
+        return { ready: false, readyCount: stats.count };
+      },
+      shouldAcceptFlush: (flushEpoch, flushReason) => {
+        const ep = Number(flushEpoch || 0);
+        if (flushReason === "seek" && ep > 0 && ep <= currentPlayEpoch) {
+          return false;
+        }
+        if (ep > currentPlayEpoch) currentPlayEpoch = ep;
+        return true;
+      },
+      reset: () => {
+        state = "IDLE";
+        targetPts = 0;
+        holdStartedMs = 0;
+        firstKnownCuePts = null;
+      },
+    };
+  }
+
   globalThis.__vibedubCinemaExports = {
     AUDIO_HANDOFF_GRACE_MS,
+    createReadinessGateFSM,
     normalizePlaybackRate,
     computeHandoffSchedule,
     computeDriftMicroAdjustRate,
@@ -248,11 +342,13 @@
   let cinemaDubVolume = 1.0;
 
   const scheduledSegments = new Map();
+  const earlySegmentsBySession = new Map(); // F05: holds WS segments arriving before applyLoadedMedia()
   const playedIds = new Set();
   const scheduledEntries = new Map(); // id -> { seg, node, segGain, startTimer, startAtCtxTime, endAtCtxTime, playStartTrueTime, started, aborted }
   let activeCinemaSeg = null;
   const cinemaPageCache = new Map();
   let lastCinemaSubKey = "";
+  const cinemaReadinessFSM = createReadinessGateFSM({ requiredSegments: 1, coldOpenLeadS: 4.5, maxHoldMs: MAX_READINESS_HOLD_MS });
 
   // In-player Shadow DOM Ghost Interface for Cinema Player
   let ghostHost = null;
@@ -740,14 +836,38 @@
   }
 
   async function ingestScheduledDub(seg) {
-    if (!currentSession) return;
+    if (!seg) return;
+    // F05: If WS segment arrives before HTTP /api/cinema/open-* finishes, queue by session_id instead of dropping!
+    if (!currentSession) {
+      const sid = seg.session_id || "__pending__";
+      const list = earlySegmentsBySession.get(sid) || [];
+      list.push(seg);
+      if (list.length > 32) list.shift();
+      earlySegmentsBySession.set(sid, list);
+      return;
+    }
+    if (seg.session_id && currentSession.session_id && seg.session_id !== currentSession.session_id) {
+      return;
+    }
     const video = $("cinemaVideo");
     ensureCinemaWebAudio(video);
     ensureCinemaGhostUI();
-    if (!audioCtx || !seg.wav_b64) return;
+
+    const isPassthrough = !!(seg.is_music_passthrough || seg.is_native_vi_passthrough);
+    const hasBinaryBuf = seg.audioArrayBuffer instanceof ArrayBuffer && seg.audioArrayBuffer.byteLength > 0;
+    const rawB64 = seg.audio_b64 || seg.wav_b64 || "";
+    if (isPassthrough || (!hasBinaryBuf && !rawB64)) {
+      scheduledSegments.set(seg.seg_id, { ...seg, audioBuf: null, isPassthrough: true });
+      updateBufferBadge();
+      pumpCinemaSchedule();
+      return;
+    }
+    if (!audioCtx) return;
     try {
-      const audioBuf = await audioCtx.decodeAudioData(b64ToArrayBuffer(seg.wav_b64));
-      scheduledSegments.set(seg.seg_id, { ...seg, audioBuf });
+      const rawBuf = hasBinaryBuf ? seg.audioArrayBuffer.slice(0) : b64ToArrayBuffer(rawB64);
+      const audioBuf = await audioCtx.decodeAudioData(rawBuf);
+      scheduledSegments.set(seg.seg_id, { ...seg, audioBuf, isPassthrough: false });
+      cinemaReadinessFSM.onSegmentDecoded([...scheduledSegments.values()], performance.now());
       updateBufferBadge();
       pumpCinemaSchedule();
     } catch (e) {
@@ -817,6 +937,30 @@
         continue;
       }
       if (dt <= 2.4) {
+        if (seg.isPassthrough || !seg.audioBuf) {
+          const delayMs = Math.max(0, Math.round((Math.max(dt, 0) / baseRate) * 1000));
+          const durMs = Math.max(400, Math.round((((seg.pts_end || seg.pts_start + 2.0) - seg.pts_start) / baseRate) * 1000));
+          const passEntry = { seg, node: null, segGain: null, startTimer: null, endAtCtxTime: audioCtx.currentTime, started: false, aborted: false };
+          scheduledEntries.set(id, passEntry);
+          passEntry.startTimer = setTimeout(() => {
+            if (passEntry.aborted || !video || video.paused || !currentSession || !cinemaDubEnabled) return;
+            passEntry.started = true;
+            playedIds.add(id);
+            activeCinemaSeg = seg;
+            setMidSideCut(false);
+            renderCinemaPaginatedSubtitle();
+            setTimeout(() => {
+              scheduledEntries.delete(id);
+              scheduledSegments.delete(id);
+              if (activeCinemaSeg === seg) {
+                activeCinemaSeg = null;
+                const ov = $("cinemaSubOverlay");
+                if (ov) ov.hidden = true;
+              }
+            }, durMs);
+          }, delayMs);
+          continue;
+        }
         const idealDelay = Math.max(dt / baseRate, 0);
         const idealStartCtx = audioCtx.currentTime + idealDelay;
         const { latestEnd, latestEntry } = getLatestCinemaEndCtx();
@@ -968,6 +1112,10 @@
     currentSession = media;
     streamStartOffset = 0.0;
     flushDubNodes(true);
+    cinemaReadinessFSM.reset();
+    if (media.first_cue_pts_s != null) {
+      cinemaReadinessFSM.setFirstKnownCuePts(media.first_cue_pts_s);
+    }
 
     const emptyBox = $("cinemaEmptyState");
     const stageWrap = $("cinemaPlayerWrap");
@@ -980,10 +1128,26 @@
     $("cinemaTitle").textContent = media.title || "Cinema Zero-Delay";
     $("cinemaModePill").textContent = media.has_surround_center
       ? "🔊 5.1 Tách Kênh Center (Giữ 100% Nhạc Vòm)"
-      : "🎧 Lọc Mid-Side Vocal Cut (0.0s Delay)";
+      : "🎧 Studio 48kHz + Mid-Side Vocal Cut (0.0s Delay)";
 
     ensureCinemaWebAudio(video);
     ensureCinemaGhostUI();
+
+    // F05: Hydrate opening 0..7.5s segments returned directly in HTTP response OR arrived early via WS!
+    const earlyForSession = [
+      ...(earlySegmentsBySession.get(media.session_id) || []),
+      ...(earlySegmentsBySession.get("__pending__") || []),
+      ...(Array.isArray(media.initial_ready_segments) ? media.initial_ready_segments : []),
+    ];
+    earlySegmentsBySession.clear();
+    const seenIds = new Set();
+    for (const s of earlyForSession) {
+      if (s && s.seg_id && !seenIds.has(s.seg_id)) {
+        seenIds.add(s.seg_id);
+        ingestScheduledDub(s);
+      }
+    }
+
     video.src = media.stream_url;
     video.load();
     video.play().catch(() => {});
@@ -1149,7 +1313,11 @@
       syncServerClock(false);
     });
     video.addEventListener("seeking", () => {
-      flushDubNodes(true);
+      const seekT = getTruePlayhead(video);
+      cinemaReadinessFSM.onSeekRequest(seekT, [...scheduledSegments.values()], performance.now());
+      // Keep decoded segments in memory for instant 0ms buffered rewind; just stop active playback nodes!
+      flushDubNodes(false);
+      playedIds.clear();
       syncServerClock(true);
     });
     video.addEventListener("timeupdate", () => {
@@ -1175,11 +1343,15 @@
   window.__vibedubCinema = {
     onScheduledDub: ingestScheduledDub,
     onFlush: (msg) => {
-      if (msg.source_id === "cinema_player" && msg.reason !== "pause") {
-        flushDubNodes(true);
-      } else if (msg.source_id === "cinema_player" && msg.reason === "pause") {
+      if (msg.source_id !== "cinema_player") return;
+      if (msg.reason === "pause") {
         flushDubNodes(false);
+        return;
       }
+      if (!cinemaReadinessFSM.shouldAcceptFlush(msg.play_epoch, msg.reason)) {
+        return; // F04: Suppress duplicate/stale seek flush!
+      }
+      flushDubNodes(msg.reason !== "seek");
     },
     openLocalPath,
     setDubVolume: (v) => {

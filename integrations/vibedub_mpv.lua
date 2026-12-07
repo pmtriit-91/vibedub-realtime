@@ -1,6 +1,8 @@
--- integrations/vibedub_mpv.lua — VibeDub v4.0 Zero-Delay Bridge for IINA & mpv
+-- integrations/vibedub_mpv.lua — VibeDub v5.0 Zero-Delay Bridge for IINA & mpv
 -- Cách cài: Chép file này vào ~/.config/mpv/scripts/vibedub_mpv.lua
 -- (hoặc trong IINA -> Settings -> Advanced -> Use config directory ~/.config/mpv)
+-- Lưu ý v5.0: Bộ lọc tách thoại `@vibedub` được backend bật/tắt ĐỘNG đúng lúc nhân vật nói
+-- qua Unix IPC socket, giữ trọn vẹn nhạc nền Stereo trong suốt cảnh hành động & nhạc phim!
 
 local mp = require("mp")
 local utils = require("mp.utils")
@@ -16,15 +18,9 @@ if mp.get_property("input-ipc-server", "") == "" then
     mp.set_property("input-ipc-server", IPC_SOCK)
 end
 
-local function apply_mid_side_vocal_cut(on)
-    if on and not vocal_cut_applied then
-        mp.commandv("af", "remove", "@vibedub")
-        mp.commandv("af", "add", "@vibedub:lavfi=[stereotools=mlev=0.28:slev=1.0]")
-        vocal_cut_applied = true
-    elseif (not on) and vocal_cut_applied then
-        mp.commandv("af", "remove", "@vibedub")
-        vocal_cut_applied = false
-    end
+local function clear_vocal_cut()
+    mp.commandv("af", "remove", "@vibedub")
+    vocal_cut_applied = false
 end
 
 local function post_sync(event_name)
@@ -60,8 +56,8 @@ local function post_sync(event_name)
 end
 
 mp.register_event("file-loaded", function()
-    apply_mid_side_vocal_cut(true)
-    mp.osd_message("🟢 VibeDub Zero-Delay (+12s) đã kết nối", 2.5)
+    clear_vocal_cut()
+    mp.osd_message("🟢 VibeDub v5.0 Zero-Delay (+14s Studio) đã kết nối", 2.5)
     post_sync("file-loaded")
 end)
 
@@ -94,6 +90,7 @@ mp.add_periodic_timer(1.2, function()
 end)
 
 mp.register_event("shutdown", function()
+    clear_vocal_cut()
     post_sync("shutdown")
 end)
 
@@ -101,12 +98,12 @@ end)
 mp.add_key_binding("Ctrl+d", "vibedub-toggle", function()
     enabled = not enabled
     if enabled then
-        apply_mid_side_vocal_cut(true)
-        mp.osd_message("🟢 VibeDub Zero-Delay: BẬT", 2.0)
+        clear_vocal_cut()
+        mp.osd_message("🟢 VibeDub v5.0 Zero-Delay: BẬT", 2.0)
         post_sync("file-loaded")
     else
         post_sync("shutdown")
-        apply_mid_side_vocal_cut(false)
-        mp.osd_message("⚪ VibeDub Zero-Delay: TẮT", 2.0)
+        clear_vocal_cut()
+        mp.osd_message("⚪ VibeDub v5.0 Zero-Delay: TẮT", 2.0)
     end
 end)

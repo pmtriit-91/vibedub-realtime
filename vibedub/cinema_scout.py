@@ -1,19 +1,22 @@
-# vibedub/cinema_scout.py — Built-in Zero-Delay Cinema Player Scout (+15s 10x Ahead & 5.1 Center Split)
+# vibedub/cinema_scout.py — Built-in Zero-Delay Cinema Player Scout (+18s Ahead, Accurate MKV Seek & 5.1 Center Split, v5.0)
 from __future__ import annotations
 
 import asyncio
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+import certifi
 import httpx
 import numpy as np
 
+from .dub_cache import normalize_media_key
 from .lookahead_engine import (
     LookaheadEngine,
     ScheduledDubSegment,
@@ -23,6 +26,7 @@ from .lookahead_engine import (
     stitch_subtitle_cues,
 )
 from .source_router import SourceKind, SourceRouter
+from .vod_extractor import extract_youtube_video_id, fetch_youtube_innertube_bundle
 
 
 @dataclass
@@ -40,11 +44,14 @@ class CinemaMediaInfo:
     needs_fmp4_remux: bool = False
     has_embedded_subs: bool = False
     cues: list[SubCue] = field(default_factory=list)
+    canonical_media_key: str = ""
+    initial_segments: list[ScheduledDubSegment] = field(default_factory=list)
 
-    def to_dict(self) -> dict:
-        return {
+    def to_dict(self, include_initial_segments: bool = True) -> dict:
+        out = {
             "session_id": self.session_id,
             "title": self.title,
+            "media_key": self.canonical_media_key or self.session_id,
             "is_local_file": self.is_local_file,
             "duration_s": round(self.duration_s, 2),
             "audio_channels": self.audio_channels,
@@ -55,8 +62,14 @@ class CinemaMediaInfo:
             "needs_fmp4_remux": self.needs_fmp4_remux,
             "has_subtitles": len(self.cues) > 0,
             "subtitle_cues_count": len(self.cues),
+            "first_cue_pts_s": round(self.cues[0].pts_start, 3) if self.cues else None,
             "stream_url": f"/api/cinema/stream?session_id={self.session_id}",
         }
+        if include_initial_segments:
+            out["initial_ready_segments"] = [
+                s.to_wire_dict(include_audio_b64=True) for s in self.initial_segments
+            ]
+        return out
 
 
 def _probe_media(path_or_url: str, timeout_s: float = 12.0) -> dict:
@@ -248,6 +261,7 @@ class CinemaScout:
             cues = await asyncio.to_thread(_extract_embedded_subtitles, str(path_obj), sub_idx, sub_lang)
 
         self._session_seq += 1
+        media_key = normalize_media_key(str(path_obj), f"file:{path_obj.name}")
         info = CinemaMediaInfo(
             session_id=f"cin_{self._session_seq}_{int(time.time())}",
             title=title or path_obj.name,
@@ -262,6 +276,7 @@ class CinemaScout:
             needs_fmp4_remux=needs_remux,
             has_embedded_subs=len(cues) > 0,
             cues=cues,
+            canonical_media_key=media_key,
         )
         await self._activate_session(info)
         return info
@@ -284,11 +299,19 @@ class CinemaScout:
             return await self.load_local_file(local_p)
 
         def _resolve_ytdlp(u: str) -> dict:
+            # F17: Run `.venv` python `-m yt_dlp` with certifi SSL bundle (never broken bare `yt-dlp`)
+            env = dict(os.environ)
+            env["SSL_CERT_FILE"] = certifi.where()
+            env["REQUESTS_CA_BUNDLE"] = certifi.where()
             proc = subprocess.run(
                 [
-                    "yt-dlp",
+                    sys.executable,
+                    "-m",
+                    "yt_dlp",
                     "--no-playlist",
                     "--dump-single-json",
+                    "--extractor-args",
+                    "youtube:player_client=tv,android",
                     "-f",
                     "best[ext=mp4][height<=1080]/best[height<=1080]/best",
                     u,
@@ -297,12 +320,17 @@ class CinemaScout:
                 text=True,
                 check=False,
                 timeout=25.0,
+                env=env,
             )
             if proc.returncode == 0 and proc.stdout:
-                return json.loads(proc.stdout)
+                try:
+                    return json.loads(proc.stdout)
+                except Exception:
+                    return {}
             return {}
 
         meta = await asyncio.to_thread(_resolve_ytdlp, clean_url)
+        cues: list[SubCue] = []
         if meta:
             stream_url = meta.get("url") or clean_url
             audio_url = stream_url
@@ -321,10 +349,37 @@ class CinemaScout:
             audio_url = clean_url
             title = Path(clean_url.split("?")[0]).name or "Web Stream"
             dur = float(fmt.get("duration") or 0.0)
-            cues = []
             needs_remux = ".m3u8" in clean_url or ".mkv" in clean_url
 
+        # Tier-1A Active InnerTube fallback for YouTube URLs if yt-dlp returned no subtitles
+        if not cues and extract_youtube_video_id(clean_url):
+            try:
+                bundle = await fetch_youtube_innertube_bundle(clean_url)
+                if bundle and bundle.cues:
+                    cues = stitch_subtitle_cues(
+                        [
+                            SubCue(
+                                pts_start=c.pts_start,
+                                pts_end=c.pts_end,
+                                text=c.text,
+                                lang=c.lang,
+                                raw_speaker_hint=c.raw_speaker_hint,
+                                inline_cue=c.inline_cue,
+                                is_music=c.is_music,
+                                is_inner_monologue=c.is_inner_monologue,
+                            )
+                            for c in bundle.cues
+                        ]
+                    )
+                    if bundle.title and title in (clean_url, "Web Stream"):
+                        title = bundle.title
+                    if bundle.duration_s > 0 and dur <= 0:
+                        dur = bundle.duration_s
+            except Exception:
+                pass
+
         self._session_seq += 1
+        media_key = normalize_media_key(clean_url, f"url:{self._session_seq}")
         info = CinemaMediaInfo(
             session_id=f"cin_{self._session_seq}_{int(time.time())}",
             title=title,
@@ -337,6 +392,7 @@ class CinemaScout:
             needs_fmp4_remux=needs_remux,
             has_embedded_subs=len(cues) > 0,
             cues=cues,
+            canonical_media_key=media_key,
         )
         await self._activate_session(info)
         return info
@@ -400,12 +456,25 @@ class CinemaScout:
         self._scout_cursor_s = 0.0
         self._paused = False
         self._first_ready_evt.clear()
+        self.lookahead.set_session_id(self.SOURCE_ID, info.session_id)
+
+        # Immutable whole-video context pre-pass before first cue is translated (F11)
+        if info.cues:
+            self.lookahead.prepass_media_context(
+                media_key=info.canonical_media_key or info.session_id,
+                texts=[c.text for c in info.cues if not c.is_music],
+                canonical_url=info.media_source,
+                title=info.title,
+                duration_s=info.duration_s,
+                source_lang=info.cues[0].lang or "auto",
+                timeline_source="embedded_subs" if info.is_local_file else "ytdlp_subs",
+            )
 
         await self.router.acquire_or_heartbeat(
             source_id=self.SOURCE_ID,
             kind=SourceKind.CINEMA_OR_MPV,
             label=f"Cinema: {info.title[:36]}",
-            media_ref=info.session_id,
+            media_ref=info.canonical_media_key or info.session_id,
             has_subtitles=info.has_embedded_subs,
             playhead_s=0.0,
             paused=False,
@@ -413,9 +482,9 @@ class CinemaScout:
         )
         self.lookahead.update_clock(self.SOURCE_ID, 0.0, paused=False, playback_rate=1.0)
         self._scout_task = asyncio.create_task(self._scout_loop(info))
-        # Wait up to 2.2s for initial window so first syllable plays at 0.0s delay immediately!
+        # Wait up to 3.0s for initial window so opening 0..7.5s segments are returned in HTTP response (fixes F05!)
         try:
-            await asyncio.wait_for(self._first_ready_evt.wait(), timeout=2.2)
+            await asyncio.wait_for(self._first_ready_evt.wait(), timeout=3.0)
         except asyncio.TimeoutError:
             pass
 
@@ -510,7 +579,7 @@ class CinemaScout:
                         c for c in info.cues if c.pts_end > win_start and c.pts_start < (win_start + decode_dur)
                     ]
                     if win_cues:
-                        await self.lookahead.submit_cues_window(
+                        emitted_segs = await self.lookahead.submit_cues_window(
                             source_id=self.SOURCE_ID,
                             source_kind=SourceKind.CINEMA_OR_MPV,
                             cues=win_cues,
@@ -519,14 +588,19 @@ class CinemaScout:
                             stitch=False,
                             dispatch_locally=False,  # Cinema WebAudio schedules buffers sample-accurately on video clock!
                         )
+                        if win_start < 1.0 and emitted_segs:
+                            info.initial_segments.extend(emitted_segs)
                 elif len(pcm_16k) >= 1600:
-                    await self.lookahead.submit_audio_window(
+                    emitted_segs = await self.lookahead.submit_audio_window(
                         source_id=self.SOURCE_ID,
                         source_kind=SourceKind.CINEMA_OR_MPV,
                         pts_offset_s=win_start,
                         pcm_16k=pcm_16k,
                         dispatch_locally=False,
+                        vod_mode=True,
                     )
+                    if win_start < 1.0 and emitted_segs:
+                        info.initial_segments.extend(emitted_segs)
 
                 self._first_ready_evt.set()
             except asyncio.CancelledError:
@@ -538,34 +612,54 @@ class CinemaScout:
 
     def build_fmp4_remux_cmd(self, start_s: float = 0.0) -> list[str]:
         """
-        Build live fragmented-MP4 remux command for `.mkv` / `5.1` surround streams:
-        - Copies H.264 video stream directly (`0%` video re-encode CPU!) when compatible.
-        - On `5.1 / 7.1` movies, mixes Left/Right/Surround/LFE at 100% cinema depth while
-          recessing ONLY the Front Center (`0.16*FC`) dialogue channel!
+        Build live fragmented-MP4 remux command for `.mkv` / `5.1` surround streams (v5.0 F05 fix):
+        - At `start_s <= 0.1` on H.264: zero-CPU `-c:v copy`.
+        - On mid-movie seek (`start_s > 0.1`): uses hybrid fast+accurate seek (`-ss coarse` before `-i`,
+          `-ss fine` after `-i` + `libx264 -preset ultrafast -tune zerolatency`) so `.mkv` seeks land
+          within `±0.05s` instead of snapping `+2..8s` backward to the previous keyframe!
+        - On `5.1 / 7.1` movies, keeps Surround/LFE at cinema depth while recessing ONLY Front Center (`0.16*FC`).
         """
         info = self.current_media
         if info is None:
             return []
+        accurate_seek = start_s > 0.1
+        coarse_ss = max(float(start_s) - 4.0, 0.0) if accurate_seek else 0.0
+        fine_ss = (float(start_s) - coarse_ss) if accurate_seek else 0.0
+
         cmd = [
             "ffmpeg",
             "-hide_banner",
             "-loglevel",
             "error",
         ]
-        if start_s > 0.1:
-            cmd += ["-ss", f"{start_s:.3f}"]
+        if accurate_seek and coarse_ss > 0.0:
+            cmd += ["-ss", f"{coarse_ss:.3f}"]
         cmd += ["-i", info.media_source]
         if info.audio_source != info.media_source:
-            if start_s > 0.1:
-                cmd += ["-ss", f"{start_s:.3f}"]
+            if accurate_seek and coarse_ss > 0.0:
+                cmd += ["-ss", f"{coarse_ss:.3f}"]
             cmd += ["-i", info.audio_source, "-map", "0:v:0", "-map", "1:a:0"]
         else:
             cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
 
-        if info.video_codec in ("h264", "avc1"):
+        if accurate_seek and fine_ss > 0.001:
+            cmd += ["-ss", f"{fine_ss:.3f}"]
+
+        if (not accurate_seek) and info.video_codec in ("h264", "avc1"):
             cmd += ["-c:v", "copy"]
         else:
-            cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-pix_fmt", "yuv420p"]
+            cmd += [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-crf",
+                "21",
+                "-pix_fmt",
+                "yuv420p",
+            ]
 
         if info.has_surround_center:
             cmd += [

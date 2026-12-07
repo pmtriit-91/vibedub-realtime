@@ -133,12 +133,18 @@ def estimate_rate_details(
         speedup_ratio = estimated_dur / target_dur
         requested_speedup_pct = max(0, int(math.ceil((speedup_ratio - 1.0) * 100.0)))
 
-    if backlog >= 2:
-        requested_speedup_pct += 12
-    elif backlog == 1:
-        requested_speedup_pct += 5
+    # v5.0 Fix F14: Do NOT double-compound `base_rate_percent` on top of `requested_speedup_pct`!
+    # `estimated_dur` is already computed at 1.0x; take max(base_rate_percent, needed_pct) + backlog boost.
+    if requested_speedup_pct > 0:
+        unclamped_final_pct = max(base_rate_percent, requested_speedup_pct)
+    else:
+        unclamped_final_pct = base_rate_percent
 
-    unclamped_final_pct = base_rate_percent + requested_speedup_pct
+    if backlog >= 2:
+        unclamped_final_pct += 12
+    elif backlog == 1:
+        unclamped_final_pct += 5
+
     final_pct = int(_clamp(unclamped_final_pct, min_rate_percent, max_rate_percent))
     speedup_pct = max(0, final_pct - base_rate_percent)
     speed_mult = round(max(0.50, 1.0 + final_pct / 100.0), 4)
@@ -207,6 +213,85 @@ def _normalize_rate(rate: str) -> str:
     if with_pct.startswith(("+", "-")):
         return with_pct
     return f"+{with_pct}"
+
+
+def compute_slot_budget(
+    start_s: float,
+    end_s: float,
+    next_start_s: Optional[float] = None,
+    *,
+    tight_gap_s: float = 0.25,
+    tight_guard_s: float = 0.035,
+    borrow_gap_min_s: float = 0.30,
+    borrow_ratio: float = 0.68,
+    max_borrow_s: float = 0.85,
+) -> float:
+    """
+    v5.0 Exact Closed-Loop Slot Isochrony (`F14`):
+    - Back-to-back dialogue (`gap < 0.25s`): hard ceiling `(next_start_s - start_s) - 0.035s`
+      so Speaker A always finishes 35ms BEFORE Speaker B opens their mouth!
+    - Natural silence after line (`gap >= 0.30s`): borrows `min(0.68 * gap, 0.85s)` so Vietnamese
+      voice stays relaxed and expressive around 1.0x–1.15x instead of rushing at 1.48x!
+    """
+    raw_dur = max(float(end_s) - float(start_s), 0.45)
+    if next_start_s is None or not math.isfinite(float(next_start_s)):
+        return round(raw_dur + 0.55, 3)
+
+    gap = float(next_start_s) - float(end_s)
+    avail_to_next = max(float(next_start_s) - float(start_s) - tight_guard_s, 0.45)
+    if gap < tight_gap_s:
+        return round(avail_to_next, 3)
+    if gap >= borrow_gap_min_s:
+        borrow = min(gap * borrow_ratio, max_borrow_s)
+        return round(min(raw_dur + borrow, avail_to_next), 3)
+    return round(min(raw_dur, avail_to_next), 3)
+
+
+_VN_CONDENSER_RULES: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\bvề cơ bản thì\s+", re.IGNORECASE), ""),
+    (re.compile(r"\bnói chung thì\s+", re.IGNORECASE), ""),
+    (re.compile(r"\bcó thể nói rằng\s+", re.IGNORECASE), ""),
+    (re.compile(r"\bnói một cách khác,?\s*", re.IGNORECASE), ""),
+    (re.compile(r"\btrên thực tế thì\s+", re.IGNORECASE), "thực tế "),
+    (re.compile(r"\bthực sự là\s+", re.IGNORECASE), "thật sự "),
+    (re.compile(r"\bmột cách\s+(?=[a-zà-ỹ]{2,})", re.IGNORECASE), ""),
+    (re.compile(r"\bđang tiến hành\s+", re.IGNORECASE), "đang "),
+    (re.compile(r"\bcái việc mà\s+", re.IGNORECASE), "việc "),
+    (re.compile(r"\brất là\s+", re.IGNORECASE), "rất "),
+    (re.compile(r"\bchính là\s+", re.IGNORECASE), "là "),
+    (re.compile(r"\bđã và đang\s+", re.IGNORECASE), "đang "),
+]
+
+
+def condense_vietnamese_for_slot(
+    vi_text: str,
+    budget_s: float,
+    *,
+    syl_per_sec: float = 4.15,
+    trigger_ratio: float = 1.18,
+) -> str:
+    """
+    Cinema Condenser (`F14`): when Vietnamese dubbing exceeds `budget_s * 1.18`, gently trims
+    verbose filler words before TTS so single-pass WSOLA stays near natural `1.0x..1.20x`.
+    """
+    t = _normalize_text(vi_text)
+    if not t or budget_s <= 0.4:
+        return t
+    est_s = _count_tokens(t) / max(syl_per_sec, 2.5) + estimate_punctuation_pause_seconds(t)
+    if est_s <= budget_s * trigger_ratio:
+        return t
+
+    out = t
+    for rx, rep in _VN_CONDENSER_RULES:
+        out = rx.sub(rep, out)
+        out = re.sub(r"\s+", " ", out).strip()
+        cur_est = _count_tokens(out) / max(syl_per_sec, 2.5) + estimate_punctuation_pause_seconds(out)
+        if cur_est <= budget_s * 1.08:
+            break
+
+    if out and out[0].islower() and t[0].isupper():
+        out = out[0].upper() + out[1:]
+    return out or t
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:

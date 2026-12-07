@@ -94,7 +94,44 @@ _RECIPROCAL_MAP: dict[tuple[str, str], tuple[str, str]] = {
     ("tôi", "cô"): ("tôi", "anh"),
     ("tôi", "ông"): ("tôi", "anh"),
     ("tôi", "bà"): ("tôi", "anh"),
+    ("tôi", "giáo sư"): ("tôi", "anh"),
+    ("tôi", "bác sĩ"): ("tôi", "anh"),
+    ("tôi", "ngài"): ("ta", "ngươi"),
+    ("muội", "sư huynh"): ("sư huynh", "sư muội"),
+    ("sư huynh", "sư muội"): ("muội", "sư huynh"),
+    ("đệ", "sư huynh"): ("sư huynh", "sư đệ"),
+    ("sư huynh", "sư đệ"): ("đệ", "sư huynh"),
+    ("đồ nhi", "sư phụ"): ("vi sư", "đồ nhi"),
 }
+
+# Japanese & Chinese allocentric 3rd-person self-reference patterns (F13):
+# Male speaker saying `お兄ちゃんはもう大丈夫` or `お兄ちゃんに任せろ` refers to HIMSELF (`anh -> em`),
+# NOT calling someone else `em -> anh`!
+_JA_SELF_BROTHER_RE = re.compile(
+    r"(?:お兄ちゃん|お兄さん|おにいちゃん|おにいさん|兄ちゃん|にいちゃん)"
+    r"(?:は|が|も|に任せ|にまかせ|のこと|を信じ|が守|が行く|がやる|だぞ|だよ)"
+)
+_JA_SELF_SISTER_RE = re.compile(
+    r"(?:お姉ちゃん|お姉さん|おねえちゃん|おねえさん|姉ちゃん|ねえちゃん)"
+    r"(?:は|が|も|に任せ|にまかせ|のこと|を信じ|が守|が行く|がやる|だよ)"
+)
+_JA_SELF_FATHER_RE = re.compile(
+    r"(?:お父さん|おとうさん|パパ|父さん)(?:は|が|も|に任せ|にまかせ|を信じ|が守)"
+)
+_JA_SELF_MOTHER_RE = re.compile(
+    r"(?:お母さん|おかあさん|ママ|母さん)(?:は|が|も|に任せ|にまかせ|を信じ|が守)"
+)
+_ZH_SELF_BROTHER_RE = re.compile(r"(?:哥哥|大哥|师兄)(?:帮|来|会|带|保护|照顾|不|没事|没问题|在)")
+_ZH_SELF_SISTER_RE = re.compile(r"(?:姐姐|大姐|师姐)(?:帮|来|会|带|保护|照顾|不|没事|没问题|在)")
+_ZH_WUXIA_MARKER_RE = re.compile(r"师兄|師兄|师妹|師妹|师弟|師弟|师姐|師姐|师父|師父|宗门|宗門|修炼|修煉|江湖|武林|道友|长老|弟子|徒儿")
+
+# Russian formal Вы / honorifics vs informal ты (F13)
+_RU_PROFESSOR_RE = re.compile(r"(?<!\w)профессор(?:а|у|ом|е)?(?!\w)", re.IGNORECASE)
+_RU_DOCTOR_RE = re.compile(r"(?<!\w)доктор(?:а|у|ом|е)?(?!\w)", re.IGNORECASE)
+_RU_GOSPODIN_RE = re.compile(r"(?<!\w)господин(?:а|у|ом|е)?(?!\w)", re.IGNORECASE)
+_RU_GOSPOZHA_RE = re.compile(r"(?<!\w)госпож[аеиу](?!\w)", re.IGNORECASE)
+_RU_FORMAL_VY_RE = re.compile(r"(?<!\w)(?:вы|вас|вам|вами|ваш|ваша|ваше|ваши)(?!\w)", re.IGNORECASE)
+_RU_INFORMAL_TY_RE = re.compile(r"(?<!\w)(?:ты|тебя|тебе|тобой|тобою|твой|твоя|твоё|твои)(?!\w)", re.IGNORECASE)
 
 
 def _reciprocal_of(self_p: str, addr_p: str) -> tuple[str, str]:
@@ -373,6 +410,42 @@ class RelationshipTracker:
         speaker_gender: str,
         addressee_gender: Optional[str],
     ) -> Optional[tuple[str, str, int]]:
+        # 0. Allocentric 3rd-person self-reference guard (F13):
+        #    When speaker's gender matches the kinship role acting as grammatical subject (`お兄ちゃんはもう大丈夫`,
+        #    `お父さんに任せろ`, `姐姐帮你`), the speaker is referring to THEMSELVES — NEVER invert to `em -> anh`!
+        if source_lang in ("ja", "auto"):
+            if speaker_gender == "male" and _JA_SELF_BROTHER_RE.search(source_text):
+                return ("anh", "em", 11)
+            if speaker_gender == "female" and _JA_SELF_SISTER_RE.search(source_text):
+                return ("chị", "em", 11)
+            if speaker_gender == "male" and _JA_SELF_FATHER_RE.search(source_text):
+                return ("bố", "con", 11)
+            if speaker_gender == "female" and _JA_SELF_MOTHER_RE.search(source_text):
+                return ("mẹ", "con", 11)
+        if source_lang in ("zh", "auto"):
+            if speaker_gender == "male" and _ZH_SELF_BROTHER_RE.search(source_text):
+                return ("sư huynh", "sư muội" if addressee_gender == "female" else "sư đệ", 11) if "师兄" in source_text else ("anh", "em", 11)
+            if speaker_gender == "female" and _ZH_SELF_SISTER_RE.search(source_text):
+                return ("sư tỷ", "sư muội" if addressee_gender == "female" else "sư đệ", 11) if "师姐" in source_text else ("chị", "em", 11)
+            # Wuxia kinship cues (`师兄 / 师妹 / 师父`) preserve sect hierarchy cleanly
+            if "师父" in source_text or "師父" in source_text:
+                return ("đồ nhi", "sư phụ", 10)
+            if ("师兄" in source_text or "師兄" in source_text) and not _ZH_SELF_BROTHER_RE.search(source_text):
+                return ("muội" if speaker_gender == "female" else "đệ", "sư huynh", 10)
+            if "师妹" in source_text or "師妹" in source_text:
+                return ("sư huynh" if speaker_gender == "male" else "sư tỷ", "sư muội", 10)
+
+        # Russian formal Вы / honorifics vs informal ты (F13)
+        if source_lang == "ru":
+            if _RU_PROFESSOR_RE.search(source_text):
+                return ("tôi", "giáo sư", 9)
+            if _RU_DOCTOR_RE.search(source_text):
+                return ("tôi", "bác sĩ", 9)
+            if _RU_GOSPODIN_RE.search(source_text):
+                return ("tôi", "ngài", 9)
+            if _RU_GOSPOZHA_RE.search(source_text):
+                return ("tôi", "bà", 9)
+
         best: Optional[tuple[str, str, int]] = None
         for rx, sp, ap, strength in _KINSHIP_CUES:
             if rx.search(source_text):
@@ -394,6 +467,17 @@ class RelationshipTracker:
 
         if best is not None:
             return best
+
+        if source_lang == "ru":
+            if _RU_FORMAL_VY_RE.search(source_text) and not _RU_INFORMAL_TY_RE.search(source_text):
+                addr_f = "ông" if addressee_gender == "male" else ("cô" if addressee_gender == "female" else "bạn")
+                return ("tôi", addr_f, 7)
+            if _RU_INFORMAL_TY_RE.search(source_text):
+                if speaker_gender == "male" and addressee_gender == "female":
+                    return ("anh", "em", 6)
+                if speaker_gender == "female" and addressee_gender == "male":
+                    return ("em", "anh", 6)
+                return ("mình", "cậu", 6)
 
         if source_lang == "ja":
             if _JA_MALE_FIRST_RE.search(source_text):
@@ -726,13 +810,18 @@ def _apply_japanese_film_fixes(source_text: str, vi_text: str, pair: PronounPair
             t = re.sub(vi_pat, lambda m, r=rep: _match_case(m.group(0), r), t, flags=re.IGNORECASE)
 
     if re.search(r"お兄ちゃん|お兄さん|兄さん|兄貴|にいちゃん", source_text):
-        t = re.sub(r"\banh\s+trai\s+(?:bạn|cậu|em)\b", "anh", t, flags=re.IGNORECASE)
+        t = re.sub(r"\banh\s+trai\s+(?:của\s+)?(?:bạn|cậu|em|tôi)\b", "anh", t, flags=re.IGNORECASE)
         t = re.sub(r",?\s*\banh trai\b", " anh", t, flags=re.IGNORECASE)
         t = re.sub(r"^\s*Anh trai\b", "Anh", t)
+        # Allocentric self-reference (`お兄ちゃんはもう大丈夫` -> `"Anh ổn rồi"`, never `"Anh ấy ổn rồi"`!)
+        if _JA_SELF_BROTHER_RE.search(source_text) and sp == "anh":
+            t = re.sub(r"\banh\s+ấy\b", lambda m: _match_case(m.group(0), "anh"), t, flags=re.IGNORECASE)
     if re.search(r"お姉ちゃん|お姉さん|姉さん|姉貴|ねえちゃん", source_text):
-        t = re.sub(r"\bchị\s+gái\s+(?:bạn|cậu|em)\b", "chị", t, flags=re.IGNORECASE)
+        t = re.sub(r"\bchị\s+gái\s+(?:của\s+)?(?:bạn|cậu|em|tôi)\b", "chị", t, flags=re.IGNORECASE)
         t = re.sub(r",?\s*\bchị gái\b", " chị", t, flags=re.IGNORECASE)
         t = re.sub(r"^\s*Chị gái\b", "Chị", t)
+        if _JA_SELF_SISTER_RE.search(source_text) and sp == "chị":
+            t = re.sub(r"\bchị\s+ấy\b|\bcô\s+ấy\b", lambda m: _match_case(m.group(0), "chị"), t, flags=re.IGNORECASE)
 
     if re.match(r"^\s*(うん|ああ|おう)[、,\s]", source_text) and sp in ("anh", "em", "tao", "mình"):
         t = re.sub(r"^\s*Vâng\b", "Ừ" if sp != "em" else "Ừm", t)
@@ -810,7 +899,7 @@ def _source_pronoun_info(source_text: str, source_lang: str) -> tuple[Optional[i
         m2 = re.search(r"[你妳您](?![们們])", source_text)
     elif source_lang == "ru":
         m1 = re.search(r"(?<!\w)(?:я|меня|мне|мной|мною)(?!\w)", source_text, re.IGNORECASE)
-        m2 = re.search(r"(?<!\w)(?:ты|тебя|тебе|тобой|тобою)(?!\w)", source_text, re.IGNORECASE)
+        m2 = re.search(r"(?<!\w)(?:ты|тебя|тебе|тобой|тобою|вы|вас|вам|вами)(?!\w)", source_text, re.IGNORECASE)
     elif source_lang == "en":
         m1 = re.search(r"\b(?:i|i'm|i've|i'll|i'd|me|myself)\b", source_text, re.IGNORECASE)
         m2 = re.search(r"\b(?:you|you're|you've|you'll|you'd|yourself)\b", source_text, re.IGNORECASE)
@@ -985,12 +1074,26 @@ def _naturalize_vietnamese_dialogue(
     elif source_lang == "en":
         t = _apply_english_film_fixes(source_text, t)
     elif source_lang == "zh" and pair is not None:
-        if re.search(r"哥哥|大哥|师兄|學長|学长", source_text):
-            t = re.sub(r",?\s*\banh trai\b", " anh", t, flags=re.IGNORECASE)
-            t = re.sub(r"^\s*Anh trai\b", "Anh", t)
-        if re.search(r"姐姐|大姐|师姐|學姐|学姐", source_text):
-            t = re.sub(r",?\s*\bchị gái\b", " chị", t, flags=re.IGNORECASE)
-            t = re.sub(r"^\s*Chị gái\b", "Chị", t)
+        is_wuxia = bool(_ZH_WUXIA_MARKER_RE.search(source_text))
+        if is_wuxia:
+            # Preserve Wuxia / Xianxia terms (`sư huynh / sư muội / sư đệ / sư tỷ / sư phụ`) — fixes F13!
+            if re.search(r"师兄|師兄", source_text):
+                t = re.sub(r"\b(?:anh\s+trai|anh\s+cả|tiền\s+bối)\b", lambda m: _match_case(m.group(0), "sư huynh"), t, flags=re.IGNORECASE)
+            if re.search(r"师妹|師妹", source_text):
+                t = re.sub(r"\b(?:em\s+gái|cô\s+em)\b", lambda m: _match_case(m.group(0), "sư muội"), t, flags=re.IGNORECASE)
+            if re.search(r"师弟|師弟", source_text):
+                t = re.sub(r"\bem\s+trai\b", lambda m: _match_case(m.group(0), "sư đệ"), t, flags=re.IGNORECASE)
+            if re.search(r"师姐|師姐", source_text):
+                t = re.sub(r"\bchị\s+gái\b", lambda m: _match_case(m.group(0), "sư tỷ"), t, flags=re.IGNORECASE)
+            if re.search(r"师父|師父", source_text):
+                t = re.sub(r"\b(?:chủ\s+nhân|thầy\s+giáo|bậc\s+thầy)\b", lambda m: _match_case(m.group(0), "sư phụ"), t, flags=re.IGNORECASE)
+        else:
+            if re.search(r"哥哥|大哥|學長|学长", source_text):
+                t = re.sub(r",?\s*\banh trai\b", " anh", t, flags=re.IGNORECASE)
+                t = re.sub(r"^\s*Anh trai\b", "Anh", t)
+            if re.search(r"姐姐|大姐|學姐|学姐", source_text):
+                t = re.sub(r",?\s*\bchị gái\b", " chị", t, flags=re.IGNORECASE)
+                t = re.sub(r"^\s*Chị gái\b", "Chị", t)
 
     replacements = [
         (r"\bĐiều đó có nghĩa là gì\b", "Nghĩa là sao"),
@@ -1050,24 +1153,24 @@ class FilmTranslator:
         ssl_ctx = ssl.create_default_context(cafile=certifi.where())
         # Bind IPv4 directly to bypass macOS ISP IPv6 Happy-Eyeballs 400-800ms stalls (~95ms warm TLS!)
         self._web_client = httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0", verify=ssl_ctx, retries=0),
-            timeout=httpx.Timeout(2.2, connect=1.0),
+            transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0", verify=ssl_ctx, retries=1),
+            timeout=httpx.Timeout(10.0, connect=6.0),
             headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"},
             limits=httpx.Limits(max_keepalive_connections=8, max_connections=16),
             proxy=None,
             trust_env=False,
         )
         self._hedge_client = httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0", verify=ssl_ctx, retries=0),
-            timeout=httpx.Timeout(2.4, connect=1.0),
-            headers={"User-Agent": "Mozilla/5.0"},
+            transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0", verify=ssl_ctx, retries=1),
+            timeout=httpx.Timeout(10.0, connect=6.0),
+            headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"},
             limits=httpx.Limits(max_keepalive_connections=6, max_connections=12),
             proxy=None,
             trust_env=False,
         )
         self._fallback_dual_client = httpx.AsyncClient(
             verify=ssl_ctx,
-            timeout=httpx.Timeout(2.8, connect=1.4),
+            timeout=httpx.Timeout(10.0, connect=6.0),
             headers={"User-Agent": "Mozilla/5.0"},
             proxy=None,
             trust_env=False,
@@ -1126,7 +1229,7 @@ class FilmTranslator:
                 "https://translate.googleapis.com/translate_a/single",
                 params={"client": "gtx", "sl": sl, "tl": "vi", "dt": "t", "q": text},
             )
-        except (httpx.ConnectError, OSError):
+        except (httpx.ConnectError, httpx.TimeoutException, OSError):
             r = await self._fallback_dual_client.get(
                 "https://translate.googleapis.com/translate_a/single",
                 params={"client": "gtx", "sl": sl, "tl": "vi", "dt": "t", "q": text},
@@ -1135,16 +1238,24 @@ class FilmTranslator:
         data = r.json()
         return "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
 
-    async def _fetch_gtrans_backup(self, text: str, sl: str) -> str:
+    async def _fetch_gtrans_post_clients5(self, text: str, sl: str) -> str:
+        """
+        v5.0 HTTP POST `clients5.google.com/translate_a/t` (`application/x-www-form-urlencoded`):
+        Fixes `F02` completely — handles 18–24 turn scene batches across EN/JA/ZH/RU with 200 OK
+        and ZERO `HTTP 302 -> google.com/sorry` errors!
+        """
+        form_data = {"client": "dict-chrome-ex", "sl": sl, "tl": "vi", "q": text}
         try:
-            r = await self._hedge_client.get(
+            r = await self._hedge_client.post(
                 "https://clients5.google.com/translate_a/t",
-                params={"client": "dict-chrome-ex", "sl": sl, "tl": "vi", "q": text},
+                data=form_data,
+                headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
             )
-        except (httpx.ConnectError, OSError):
-            r = await self._fallback_dual_client.get(
+        except (httpx.ConnectError, httpx.TimeoutException, OSError):
+            r = await self._fallback_dual_client.post(
                 "https://clients5.google.com/translate_a/t",
-                params={"client": "dict-chrome-ex", "sl": sl, "tl": "vi", "q": text},
+                data=form_data,
+                headers={"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"},
             )
         r.raise_for_status()
         data = r.json()
@@ -1154,7 +1265,13 @@ class FilmTranslator:
                 return first.strip()
             if isinstance(first, list) and first and isinstance(first[0], str):
                 return "".join(seg[0] for seg in data if isinstance(seg, list) and seg and isinstance(seg[0], str)).strip()
-        return await self._fetch_gtrans_primary(text, sl)
+        raise ValueError("Unexpected clients5 POST response payload")
+
+    async def _fetch_gtrans_backup(self, text: str, sl: str) -> str:
+        try:
+            return await self._fetch_gtrans_post_clients5(text, sl)
+        except Exception:
+            return await self._fetch_gtrans_primary(text, sl)
 
     async def _translate_gtrans(self, text: str, source_lang: str) -> str:
         lang_map = {"en": "en", "zh": "zh-CN", "ja": "ja", "ru": "ru", "auto": "auto"}
@@ -1390,29 +1507,53 @@ class FilmTranslator:
                 mask[tok_id] = -100.0
         return mask
 
-    async def _translate_gtrans_batch_window(self, queries: list[str], sl: str) -> list[str]:
+    async def _translate_gtrans_batch_window(self, queries: list[str], sl: str, _depth: int = 0) -> list[str]:
+        """
+        v5.0 HTTP POST `clients5` Multi-Turn Scene Batcher (18–24 turns/request, fixes F02):
+        - Sends `⟦1⟧ ... \\n ⟦2⟧ ...` via `POST application/x-www-form-urlencoded` (0% HTTP 302).
+        - On any missing marker or transient error, cleanly splits batch in half (`N -> N//2 + rest`)
+          recursively down to single-item hedged fallback instead of failing the whole window!
+        """
         if not queries:
             return []
         if len(queries) == 1:
             return [await self._translate_gtrans_raw_query(queries[0], sl)]
 
         joined = "\n".join(f"⟦{idx + 1}⟧ {q}" for idx, q in enumerate(queries))
-        raw_joined = await self._translate_gtrans_raw_query(joined, sl)
+        raw_joined = ""
+        try:
+            raw_joined = await self._fetch_gtrans_post_clients5(joined, sl)
+        except Exception:
+            if len(queries) <= 4:
+                try:
+                    raw_joined = await self._translate_gtrans_raw_query(joined, sl)
+                except Exception:
+                    raw_joined = ""
 
-        # Parse `⟦k⟧` markers back cleanly; fallback per-item if MT dropped/merged any marker
-        marker_re = re.compile(r"⟦\s*(\d+)\s*⟧")
-        matches = list(marker_re.finditer(raw_joined))
+        # Parse `⟦k⟧` markers back cleanly
         parsed: dict[int, str] = {}
-        for m_idx, m in enumerate(matches):
-            k = int(m.group(1)) - 1
-            seg_start = m.end()
-            seg_end = matches[m_idx + 1].start() if (m_idx + 1) < len(matches) else len(raw_joined)
-            parsed[k] = raw_joined[seg_start:seg_end].strip()
+        if raw_joined:
+            marker_re = re.compile(r"⟦\s*(\d+)\s*⟧")
+            matches = list(marker_re.finditer(raw_joined))
+            for m_idx, m in enumerate(matches):
+                k = int(m.group(1)) - 1
+                seg_start = m.end()
+                seg_end = matches[m_idx + 1].start() if (m_idx + 1) < len(matches) else len(raw_joined)
+                parsed[k] = raw_joined[seg_start:seg_end].strip()
 
         if len(parsed) == len(queries) and all(parsed.get(i) for i in range(len(queries))):
             return [parsed[i] for i in range(len(queries))]
 
-        # Resilient parallel fallback for any missing index
+        # Split-half recursive fallback (`F02`) when batch lost markers or returned error
+        if len(queries) > 2 and _depth < 4:
+            mid = len(queries) // 2
+            left_res, right_res = await asyncio.gather(
+                self._translate_gtrans_batch_window(queries[:mid], sl, _depth=_depth + 1),
+                self._translate_gtrans_batch_window(queries[mid:], sl, _depth=_depth + 1),
+            )
+            return left_res + right_res
+
+        # Leaf resilient parallel fallback for any missing index
         tasks = [
             asyncio.create_task(self._translate_gtrans_raw_query(q, sl))
             if not parsed.get(i)
@@ -1475,7 +1616,7 @@ class FilmTranslator:
         engine: str = "cinema_fast",
         ollama_model: str = "qwen2.5:1.5b",
         pronoun_style: str = "auto",
-        window_size: int = 7,
+        window_size: int = 20,
         enrolled_names: Optional[list[str]] = None,
         media_id: str = "batch",
         context_analysis: Optional[TranslationContextAnalysis] = None,

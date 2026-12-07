@@ -1,10 +1,11 @@
-// extension/content_player_sync.js — In-Player Shadow DOM Ghost Interface, Weighted Subtitle Paginator, Grammar Cue Stitcher & Sample-Accurate Handoff/Rate Sync (v4.1)
+// extension/content_player_sync.js — In-Player Shadow DOM Ghost Interface, Strict Readiness Gate FSM, Weighted Subtitle Paginator & Sample-Accurate Handoff/Rate Sync (v5.0)
 
 (() => {
   // ---------------------------------------------------------------------------
-  // Pure Exportable Algorithms (Subtitle Paginator, Grammar Cue Stitcher & Audio Sync Math)
+  // Pure Exportable Algorithms (Readiness Gate FSM, Subtitle Paginator, Multilingual Cue Stitcher & Audio Sync Math)
   // ---------------------------------------------------------------------------
-  const INITIAL_SYNC_HOLD_MS = 1450;
+  const MAX_READINESS_HOLD_MS = 10000;
+  const COLD_OPEN_FAST_START_S = 4.5;
   const AUDIO_HANDOFF_GRACE_MS = 1200;
   const MIN_PLAYBACK_RATE = 0.5;
   const MAX_PLAYBACK_RATE = 2.5;
@@ -33,7 +34,141 @@
     "near", "off", "onto", "out", "outside", "over", "past", "through",
     "throughout", "toward", "towards", "under", "underneath", "up", "upon",
     "within", "without", "via", "per", "using", "called", "named",
+    // Russian prepositions, conjunctions & pronouns (Cyrillic preserved - F13)
+    "и", "но", "а", "или", "что", "чтобы", "как", "если", "когда",
+    "в", "во", "на", "с", "со", "к", "ко", "по", "из", "у", "о", "об",
+    "от", "до", "для", "за", "под", "над", "при", "без", "про", "через",
+    "не", "ни", "я", "ты", "он", "она", "оно", "мы", "вы", "они",
   ]);
+
+  const CJK_INCOMPLETE_TAILS = [
+    "が", "を", "に", "へ", "と", "で", "から", "まで", "けど", "のに", "ので",
+    "的", "和", "跟", "在", "把", "被", "因为", "所以", "但是", "如果",
+  ];
+
+  /**
+   * 4-State Strict Readiness Gate FSM (fixes F03 & F04):
+   * States: `IDLE` -> `INITIAL_BUFFERING` -> `PLAYING` <-> `SEEK_BUFFERING`
+   * - Cold-Open fast-start: if first known upcoming cue is `>= 4.5s` ahead of `targetPts`, play immediately!
+   * - Instant 0ms seek: if `readySegments` already covers `[targetPts .. targetPts + 2.5s]`, transition straight to `PLAYING`!
+   * - `play_epoch` guard: rejects stale `flush_audio` messages so seeking never double-flushes fresh segments!
+   */
+  function createReadinessGateFSM(opts = {}) {
+    const requiredSegments = Math.max(1, Number(opts.requiredSegments || 2));
+    const coldOpenLeadS = Number(opts.coldOpenLeadS || COLD_OPEN_FAST_START_S);
+    const maxHoldMs = Number(opts.maxHoldMs || MAX_READINESS_HOLD_MS);
+
+    let state = "IDLE"; // IDLE | INITIAL_BUFFERING | PLAYING | SEEK_BUFFERING
+    let targetPts = 0;
+    let holdStartedMs = 0;
+    let currentPlayEpoch = 0;
+    let localSeekEpoch = 0;
+    let firstKnownCuePts = null;
+
+    function countReadyAhead(readySegs, fromPts) {
+      let count = 0;
+      let maxEnd = fromPts;
+      let hasImmediate = false;
+      for (const s of readySegs) {
+        if (!s) continue;
+        if (s.pts_end >= fromPts - 0.15 && s.pts_start <= fromPts + 18.0) {
+          count += 1;
+          if (s.pts_start <= fromPts + 4.5) hasImmediate = true;
+          if (s.pts_end > maxEnd) maxEnd = s.pts_end;
+        }
+      }
+      return { count, hasImmediate, bufferedS: Math.max(0, maxEnd - fromPts) };
+    }
+
+    function isColdOpen(fromPts) {
+      return Number.isFinite(firstKnownCuePts) && firstKnownCuePts - fromPts >= coldOpenLeadS;
+    }
+
+    function evaluateReady(readySegs, nowMs) {
+      if (state !== "INITIAL_BUFFERING" && state !== "SEEK_BUFFERING") {
+        return { ready: state === "PLAYING", reason: state, progress: 1.0, readyCount: 0 };
+      }
+      if (isColdOpen(targetPts)) {
+        state = "PLAYING";
+        return { ready: true, reason: "cold_open_fast_start", progress: 1.0, readyCount: 0 };
+      }
+      const stats = countReadyAhead(readySegs, targetPts);
+      const elapsed = Math.max(0, (nowMs || 0) - holdStartedMs);
+      const minNeeded = state === "SEEK_BUFFERING" ? 1 : requiredSegments;
+
+      if ((stats.count >= minNeeded && stats.hasImmediate) || stats.bufferedS >= 5.5) {
+        state = "PLAYING";
+        return { ready: true, reason: "buffer_ready", progress: 1.0, readyCount: stats.count };
+      }
+      if (elapsed >= maxHoldMs) {
+        state = "PLAYING";
+        return { ready: true, reason: "max_hold_timeout", progress: 1.0, readyCount: stats.count };
+      }
+      return {
+        ready: false,
+        reason: state,
+        progress: Math.min(0.95, stats.count / Math.max(minNeeded, 1)),
+        readyCount: stats.count,
+      };
+    }
+
+    return {
+      getState: () => state,
+      getEpoch: () => currentPlayEpoch,
+      setFirstKnownCuePts: (pts) => {
+        firstKnownCuePts = Number.isFinite(pts) ? Number(pts) : null;
+      },
+      onPlayRequest: (pts, readySegs, nowMs = 0) => {
+        targetPts = Math.max(0, Number(pts) || 0);
+        if (isColdOpen(targetPts)) {
+          state = "PLAYING";
+          return { shouldHold: false, state, reason: "cold_open_fast_start" };
+        }
+        const stats = countReadyAhead(readySegs, targetPts);
+        if (stats.hasImmediate && (stats.count >= 1 || stats.bufferedS >= 3.0)) {
+          state = "PLAYING";
+          return { shouldHold: false, state, reason: "already_buffered" };
+        }
+        state = "INITIAL_BUFFERING";
+        holdStartedMs = nowMs;
+        return { shouldHold: true, state, reason: "waiting_initial_buffer" };
+      },
+      onSeekRequest: (newPts, readySegs, nowMs = 0) => {
+        targetPts = Math.max(0, Number(newPts) || 0);
+        localSeekEpoch += 1;
+        const stats = countReadyAhead(readySegs, targetPts);
+        if (stats.hasImmediate || isColdOpen(targetPts)) {
+          state = "PLAYING";
+          return { shouldHold: false, state, instantSeek: true, localSeekEpoch };
+        }
+        state = "SEEK_BUFFERING";
+        holdStartedMs = nowMs;
+        return { shouldHold: true, state, instantSeek: false, localSeekEpoch };
+      },
+      onSegmentDecoded: (readySegs, nowMs = 0) => evaluateReady(readySegs, nowMs),
+      onServerEpoch: (serverEpoch) => {
+        const ep = Number(serverEpoch || 0);
+        if (ep > currentPlayEpoch) currentPlayEpoch = ep;
+      },
+      shouldAcceptFlush: (flushEpoch, flushReason) => {
+        const ep = Number(flushEpoch || 0);
+        if (flushReason === "seek" && ep > 0 && ep <= currentPlayEpoch) {
+          return false; // F04: Suppress duplicate/stale seek flush!
+        }
+        if (ep > currentPlayEpoch) currentPlayEpoch = ep;
+        return true;
+      },
+      onPause: () => {
+        if (state === "PLAYING") state = "IDLE";
+      },
+      reset: () => {
+        state = "IDLE";
+        targetPts = 0;
+        holdStartedMs = 0;
+        firstKnownCuePts = null;
+      },
+    };
+  }
 
   function normalizePlaybackRate(rate) {
     const r = Number(rate);
@@ -254,11 +389,16 @@
     return weights.length - 1;
   }
 
+  const INNER_MONOLOGUE_CLIENT_RE = /[\(（]\s*(?:心の声|内心|独白|モノローグ|inner\s*thought|thinking)\s*[:：]\s*([^\)）]+)\s*[\)）]/gi;
+
   function cleanCaptionClient(raw) {
-    const cleaned = String(raw || "")
+    let txt = String(raw || "")
       .replace(/&nbsp;/g, " ")
       .replace(/&amp;/g, "&")
-      .replace(/<[^>]+>|\{\\[^}]+\}/g, "")
+      .replace(/<[^>]+>|\{\\[^}]+\}/g, "");
+    // F13: Preserve inner monologue `(心の声：...)` instead of deleting it!
+    txt = txt.replace(INNER_MONOLOGUE_CLIENT_RE, (_, inner) => ` ${String(inner || "").trim()} `);
+    const cleaned = txt
       .replace(/\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫🎵🎶♯♭]+/g, "")
       .replace(/\s+/g, " ")
       .trim();
@@ -295,7 +435,14 @@
 
   function getLastNormalizedWordClient(text) {
     const last = String(text || "").trim().split(/\s+/).pop() || "";
-    return last.toLowerCase().replace(/[^a-z']/g, "");
+    // Preserve Cyrillic (`\u0400-\u04ff`) alongside Latin letters (F13)
+    return last.toLowerCase().replace(/[^a-z\u0400-\u04ff']/g, "");
+  }
+
+  function endsWithIncompleteCjkClient(text) {
+    const t = String(text || "").trim();
+    if (!t || !/[\u3040-\u30ff\u4e00-\u9fff]$/.test(t)) return false;
+    return CJK_INCOMPLETE_TAILS.some((tail) => t.endsWith(tail));
   }
 
   function stitchSubtitleCuesClient(cues) {
@@ -342,7 +489,7 @@
         } else if (gap > 0.85) {
           const term = /[.!?。！？…]["'”’）」』]*$/.test(acc);
           const weakComma = /[,，、]["'”’]*$/.test(acc);
-          const inc = INCOMPLETE_ENDINGS.has(getLastNormalizedWordClient(acc));
+          const inc = INCOMPLETE_ENDINGS.has(getLastNormalizedWordClient(acc)) || endsWithIncompleteCjkClient(acc);
           if (term || (!weakComma && !inc && gap >= 1.5) || gap >= 3.0) {
             flush();
           }
@@ -354,7 +501,7 @@
       const dur = Math.max(...group.map((g) => g.pts_end)) - group[0].pts_start;
       const term = /[.!?。！？…]["'”’）」』]*$/.test(cue.text);
       const weakComma = /[,，、]["'”’]*$/.test(cue.text);
-      const inc = INCOMPLETE_ENDINGS.has(getLastNormalizedWordClient(cue.text));
+      const inc = INCOMPLETE_ENDINGS.has(getLastNormalizedWordClient(cue.text)) || endsWithIncompleteCjkClient(cue.text);
 
       if (term) {
         flush();
@@ -378,13 +525,15 @@
 
       if (merged.length > 0 && isOrphan && cur.pts_start - merged[merged.length - 1].pts_end < 1.5) {
         const prev = merged[merged.length - 1];
-        prev.text = `${prev.text} ${cur.text}`.replace(/\s+/g, " ").trim();
+        const sep = /[\u3040-\u30ff\u4e00-\u9fff]$/.test(prev.text) || /^[\u3040-\u30ff\u4e00-\u9fff]/.test(cur.text) ? "" : " ";
+        prev.text = `${prev.text}${sep}${cur.text}`.replace(/\s+/g, " ").trim();
         prev.pts_end = Math.max(prev.pts_end, cur.pts_end);
         continue;
       }
       if (i + 1 < stitched.length && isOrphan && stitched[i + 1].pts_start - cur.pts_end < 1.5) {
         const nxt = stitched[i + 1];
-        nxt.text = `${cur.text} ${nxt.text}`.replace(/\s+/g, " ").trim();
+        const sep = /[\u3040-\u30ff\u4e00-\u9fff]$/.test(cur.text) || /^[\u3040-\u30ff\u4e00-\u9fff]/.test(nxt.text) ? "" : " ";
+        nxt.text = `${cur.text}${sep}${nxt.text}`.replace(/\s+/g, " ").trim();
         nxt.pts_start = Math.min(cur.pts_start, nxt.pts_start);
         continue;
       }
@@ -396,6 +545,7 @@
   globalThis.__vibedubSyncExports = {
     AUDIO_HANDOFF_GRACE_MS,
     INCOMPLETE_ENDINGS,
+    createReadinessGateFSM,
     normalizePlaybackRate,
     computeHandoffSchedule,
     computeDriftMicroAdjustRate,
@@ -403,6 +553,8 @@
     paginateSubtitleText,
     calculateSubtitlePageWeight,
     selectWeightedPageIndex,
+    cleanCaptionClient,
+    getLastNormalizedWordClient,
     deduplicateAutoCaptionsClient,
     stitchSubtitleCuesClient,
   };
@@ -415,6 +567,7 @@
   window.__vibedubContentSyncInstalled = true;
 
   const MSG_NS = "__VIBEDUB_PAGE_HOOK__";
+  const CTRL_NS = "__VIBEDUB_PAGE_CTRL__";
 
   let settings = {
     enabled: true,
@@ -433,6 +586,8 @@
   let lastSubUrl = "";
   let syncHoldTimer = null;
   let holdingForFirstCue = false;
+  let adActive = false;
+  const readinessFSM = createReadinessGateFSM({ requiredSegments: 2, coldOpenLeadS: 4.5, maxHoldMs: MAX_READINESS_HOLD_MS });
 
   // WebAudio graph state
   let audioCtx = null;
@@ -796,7 +951,7 @@
       <div class="vd-head">
         <div class="vd-brand">
           <span>🎧 VibeDub</span>
-          <span class="vd-ver">v4.1</span>
+          <span class="vd-ver">v5.0</span>
         </div>
         <span id="vd-status-badge" class="vd-status ready">Ready</span>
       </div>
@@ -982,7 +1137,7 @@
           ytControlBtn = document.createElement("button");
           ytControlBtn.type = "button";
           ytControlBtn.className = "ytp-button vibedub-dub-button";
-          ytControlBtn.title = "VibeDub Zero-Delay v4.1";
+          ytControlBtn.title = "VibeDub Zero-Delay v5.0";
           ytControlBtn.innerHTML = `
             <svg viewBox="0 0 24 24" style="width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;">
               <path d="M3 14c0-4.97 4.03-9 9-9s9 4.03 9 9"></path>
@@ -1568,32 +1723,55 @@
 
   async function handleBackendPayload(payload) {
     if (payload.type === "lease_ack") {
+      readinessFSM.onServerEpoch(payload.play_epoch);
       ensureGhostUI(activeVideo);
       updateGhostStatus("active", payload.ready ? "Active 0.0s" : "Warming...");
       if (payload.badge) showBadge(payload.badge, 3000);
       return;
     }
 
-    if (payload.type === "flush_audio") {
-      stopAllDubPlayback(true);
+    if (payload.type === "seek_ack") {
+      readinessFSM.onServerEpoch(payload.play_epoch);
       return;
     }
 
-    if (payload.type === "scheduled_dub" && payload.wav_b64) {
+    if (payload.type === "flush_audio") {
+      if (!readinessFSM.shouldAcceptFlush(payload.play_epoch, payload.reason)) {
+        return; // F04: Ignore stale/duplicate seek flush!
+      }
+      stopAllDubPlayback(payload.reason !== "seek");
+      return;
+    }
+
+    if (payload.type === "scheduled_dub") {
+      const isPassthrough = !!(payload.is_music_passthrough || payload.is_native_vi_passthrough);
+      const rawAudioB64 = payload.audio_b64 || payload.wav_b64 || "";
+      if (isPassthrough || !rawAudioB64) {
+        const seg = { ...payload, audioBuf: null, isPassthrough: true };
+        readySegments.set(seg.seg_id, seg);
+        scheduleDueSegments();
+        return;
+      }
+
       if (!audioCtx && activeVideo) setupWebAudioForVideo(activeVideo);
       if (!audioCtx) return;
 
       try {
-        const wavBuf = base64ToArrayBuffer(payload.wav_b64);
-        const audioBuf = await audioCtx.decodeAudioData(wavBuf);
-        const seg = { ...payload, audioBuf };
+        const audioDataBuf = base64ToArrayBuffer(rawAudioB64);
+        const audioBuf = await audioCtx.decodeAudioData(audioDataBuf);
+        const seg = { ...payload, audioBuf, isPassthrough: false };
         readySegments.set(seg.seg_id, seg);
 
         if (holdingForFirstCue && activeVideo) {
-          holdingForFirstCue = false;
-          if (syncHoldTimer) clearTimeout(syncHoldTimer);
-          showBadge("🟢 VibeDub Web Zero-Delay 0.0s", 2800);
-          activeVideo.play().catch(() => {});
+          const check = readinessFSM.onSegmentDecoded([...readySegments.values()], performance.now());
+          if (check.ready) {
+            holdingForFirstCue = false;
+            if (syncHoldTimer) clearTimeout(syncHoldTimer);
+            showBadge("🟢 VibeDub v5.0 Studio 0.0s", 2800);
+            activeVideo.play().catch(() => {});
+          } else {
+            showBadge(`⏳ Đang chuẩn bị giọng Studio (${check.readyCount}/2)...`, 3000);
+          }
         }
 
         scheduleDueSegments();
@@ -1635,6 +1813,31 @@
         continue;
       }
       if (deltaVideoS <= 2.5) {
+        if (seg.isPassthrough || !seg.audioBuf) {
+          // OP/ED Music or Native Vietnamese passthrough: show subtitle ONLY, 0 vocal cut, keep original singer!
+          const delayMs = Math.max(0, Math.round((Math.max(deltaVideoS, 0) / baseRate) * 1000));
+          const durMs = Math.max(400, Math.round((((seg.pts_end || seg.pts_start + 2.0) - seg.pts_start) / baseRate) * 1000));
+          const passEntry = { seg, node: null, segGain: null, startTimer: null, endAtCtxTime: audioCtx.currentTime, started: false, aborted: false };
+          scheduledEntries.set(segId, passEntry);
+          passEntry.startTimer = setTimeout(() => {
+            if (passEntry.aborted || !activeVideo || activeVideo.paused || !settings.enabled) return;
+            passEntry.started = true;
+            playedSegIds.add(segId);
+            activePresentingSeg = seg;
+            setVocalCutActive(false);
+            ensureGhostUI(activeVideo);
+            renderActiveSubtitles();
+            setTimeout(() => {
+              scheduledEntries.delete(segId);
+              readySegments.delete(segId);
+              if (activePresentingSeg === seg) {
+                activePresentingSeg = null;
+                hideGhostSubtitles();
+              }
+            }, durMs);
+          }, delayMs);
+          continue;
+        }
         const idealDelayWallS = Math.max(deltaVideoS / baseRate, 0);
         const idealStartCtxTime = audioCtx.currentTime + idealDelayWallS;
         const { latestEnd, latestEntry } = getLatestScheduledEndCtxTime();
@@ -1766,11 +1969,41 @@
   }
 
   function harvestDomTextTracks(video) {
+    if (!video) return;
+    // F01: Force disabled `<track>` elements into `"hidden"` mode (never `"showing"`) and also fetch `<track src>` directly!
+    const trackEls = Array.from(video.querySelectorAll?.("track") || []);
+    for (const trEl of trackEls) {
+      const lang = (trEl.srclang || "").toLowerCase();
+      if (lang.startsWith("vi")) continue;
+      if (trEl.track && trEl.track.mode === "disabled") {
+        try { trEl.track.mode = "hidden"; } catch (_) {}
+      }
+      if (!hasSubTrack && trEl.src) {
+        fetch(trEl.src, { credentials: "include" })
+          .then((r) => (r.ok ? r.text() : ""))
+          .then((txt) => {
+            if (!txt) return;
+            const parsed = parseVttOrSrtClient(txt);
+            if (parsed.length > 0 && !hasSubTrack) {
+              hasSubTrack = true;
+              cachedSubCues = parsed;
+              readinessFSM.setFirstKnownCuePts(parsed[0].pts_start);
+              sentCueCursor = -1;
+              pumpSubtitleWindow(true);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+
     if (!video.textTracks || video.textTracks.length === 0) return;
     for (let i = 0; i < video.textTracks.length; i++) {
       const trk = video.textTracks[i];
-      if (!trk.cues || trk.cues.length === 0) continue;
       if ((trk.language || "").toLowerCase().startsWith("vi")) continue;
+      if (trk.mode === "disabled") {
+        try { trk.mode = "hidden"; } catch (_) {}
+      }
+      if (!trk.cues || trk.cues.length === 0) continue;
       const cues = [];
       for (let j = 0; j < trk.cues.length; j++) {
         const c = trk.cues[j];
@@ -1787,6 +2020,9 @@
       if (cues.length > 0) {
         hasSubTrack = true;
         cachedSubCues = stitchSubtitleCuesClient(cues);
+        if (cachedSubCues.length > 0) {
+          readinessFSM.setFirstKnownCuePts(cachedSubCues[0].pts_start);
+        }
         sentCueCursor = -1;
         pumpSubtitleWindow(true);
         break;
@@ -1821,32 +2057,41 @@
     };
 
     video.addEventListener("play", () => {
-      if (!isAudibleContentVideo(video)) return;
+      if (!isAudibleContentVideo(video) || adActive) return;
       activateThisVideo();
       if (!settings.enabled) return;
       updateGhostStatus("active", "Active 0.0s");
       sendToBackend({
         type: "hello",
+        binary_audio: true,
         has_subtitles: hasSubTrack,
         paused: false,
         takeover: !document.hidden,
       });
+      // F08 & F01: Ask page_hook to replay 0..25s pre-play MSE ring + probe active platform metadata
+      window.postMessage({ ns: CTRL_NS, cmd: "flush_mse_ring" }, "*");
+      window.postMessage({ ns: CTRL_NS, cmd: "probe_active_media" }, "*");
       pumpSubtitleWindow(false);
 
-      const hasUpcoming = [...readySegments.values()].some(
-        (s) => s.pts_end >= video.currentTime && s.pts_start <= video.currentTime + 8.0
-      );
-      if (!hasUpcoming && !holdingForFirstCue && video.readyState >= 2 && video.duration > 5) {
-        holdingForFirstCue = true;
-        video.pause();
-        showBadge("⏳ Đang đồng bộ lồng tiếng 0.0s...", INITIAL_SYNC_HOLD_MS + 400);
-        syncHoldTimer = setTimeout(() => {
-          if (holdingForFirstCue) {
-            holdingForFirstCue = false;
-            showBadge("🟢 VibeDub Web Zero-Delay 0.0s", 2600);
-            video.play().catch(() => {});
-          }
-        }, INITIAL_SYNC_HOLD_MS);
+      // F03: 4-State Strict Readiness Gate FSM (replaces blind 1450ms timer!)
+      if (!holdingForFirstCue && video.readyState >= 2 && video.duration > 5) {
+        const gate = readinessFSM.onPlayRequest(video.currentTime, [...readySegments.values()], performance.now());
+        if (gate.shouldHold) {
+          holdingForFirstCue = true;
+          video.pause();
+          showBadge("⏳ Đang chuẩn bị giọng Studio 48kHz (0/2)...", MAX_READINESS_HOLD_MS + 400);
+          if (syncHoldTimer) clearTimeout(syncHoldTimer);
+          syncHoldTimer = setTimeout(() => {
+            if (holdingForFirstCue) {
+              holdingForFirstCue = false;
+              readinessFSM.onSegmentDecoded([...readySegments.values()], performance.now());
+              showBadge("🟢 VibeDub v5.0 Studio 0.0s", 2600);
+              video.play().catch(() => {});
+            }
+          }, MAX_READINESS_HOLD_MS);
+        } else {
+          scheduleDueSegments();
+        }
       } else {
         scheduleDueSegments();
       }
@@ -1884,9 +2129,27 @@
 
     video.addEventListener("seeking", () => {
       if (activeVideo !== video) return;
-      stopAllDubPlayback(true);
-      sendToBackend({ type: "seek", playhead_s: Number(video.currentTime.toFixed(3)) });
+      const seekT = Number(video.currentTime.toFixed(3));
+      const gate = readinessFSM.onSeekRequest(seekT, [...readySegments.values()], performance.now());
+      // Keep already-ready segments in memory for instant 0ms rewind/buffered seeks!
+      stopAllDubPlayback(false);
+      playedSegIds.clear();
+      sendToBackend({ type: "seek", playhead_s: seekT });
       pumpSubtitleWindow(true);
+      if (gate.shouldHold && !video.paused && settings.enabled && !adActive) {
+        holdingForFirstCue = true;
+        video.pause();
+        showBadge("⏳ Đang nạp lời thoại tại điểm tua...", MAX_READINESS_HOLD_MS);
+        if (syncHoldTimer) clearTimeout(syncHoldTimer);
+        syncHoldTimer = setTimeout(() => {
+          if (holdingForFirstCue) {
+            holdingForFirstCue = false;
+            video.play().catch(() => {});
+          }
+        }, Math.min(MAX_READINESS_HOLD_MS, 5500));
+      } else {
+        scheduleDueSegments();
+      }
     });
 
     video.addEventListener("timeupdate", () => {
@@ -1910,7 +2173,42 @@
     if (!settings.enabled) return;
 
     const { eventType, detail } = evt.data;
+
+    if (eventType === "ad_state") {
+      adActive = !!detail?.is_ad;
+      sendToBackend({ type: "ad_state", is_ad: adActive });
+      if (adActive) {
+        stopAllDubPlayback(false);
+        setVocalCutActive(false);
+        updateGhostStatus("paused", "Ad Guard");
+      } else {
+        updateGhostStatus("active", "Active 0.0s");
+        scheduleDueSegments();
+      }
+      return;
+    }
+
+    if (eventType === "active_media_info" && detail?.media_url) {
+      if (adActive) return;
+      currentMediaUrl = detail.media_url;
+      sendToBackend({
+        type: "active_media_info",
+        media_url: detail.media_url,
+        video_id: detail.video_id || "",
+        title: detail.title || document.title || "",
+        duration_s: detail.duration_s || 0,
+      });
+      return;
+    }
+
+    if (eventType === "hls_manifest" && detail?.manifest) {
+      if (adActive) return;
+      sendToBackend({ type: "hls_manifest", base_url: detail.base_url || "", manifest: detail.manifest });
+      return;
+    }
+
     if (eventType === "subtitle_payload") {
+      if (adActive) return;
       let parsed = [];
       if (detail.format === "vtt") {
         parsed = parseVttOrSrtClient(detail.raw);
@@ -1921,6 +2219,7 @@
       }
       if (parsed.length > 0) {
         hasSubTrack = true;
+        readinessFSM.setFirstKnownCuePts(parsed[0].pts_start);
         if (detail.url && detail.url !== lastSubUrl) {
           lastSubUrl = detail.url;
           cachedSubCues = parsed;
@@ -1934,6 +2233,7 @@
     }
 
     if (eventType === "mse_audio_segment" && detail?.data_b64) {
+      if (adActive) return;
       if (activeVideo && !isAudibleContentVideo(activeVideo)) return;
       const curT = activeVideo ? activeVideo.currentTime : 0;
       if (detail.pts_end < curT - 0.5 || detail.pts_start > curT + 28.0) return;

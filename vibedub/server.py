@@ -1,4 +1,4 @@
-# vibedub/server.py — Unified v4.0 Zero-Delay Multi-Source FastAPI & WebSocket Coordinator
+# vibedub/server.py — Unified v5.0 DB-First VOD Zero-Delay & Pure 48kHz Studio FastAPI/WebSocket Coordinator
 from __future__ import annotations
 
 import asyncio
@@ -24,8 +24,10 @@ from fastapi.staticfiles import StaticFiles
 from . import __release__, __version__
 from .cinema_scout import CinemaScout
 from .config import DubConfig, EMOTION_LABELS_VI, LATENCY_PRESETS
+from .dub_cache import normalize_media_key, pack_binary_ws_frame
 from .lookahead_engine import (
     LookaheadEngine,
+    PriorityLevel,
     ScheduledDubSegment,
     SubCue,
     decode_media_bytes_to_16k,
@@ -37,6 +39,7 @@ from .pipeline import DubbedUtterance, RealtimeDubPipeline
 from .source_router import SourceKind, SourceRouter
 from .stream_sniffer import AppStreamSniffer
 from .vad import UtteranceChunk
+from .vod_extractor import extract_youtube_video_id, parse_m3u8_subtitle_tracks
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
@@ -62,7 +65,10 @@ class ServerState:
         self.sniffer = AppStreamSniffer(self.lookahead, self.router)
 
         self.ui_clients: set[WebSocket] = set()
+        self.ui_binary_clients: set[WebSocket] = set()
         self.web_ext_clients: dict[str, WebSocket] = {}
+        self.web_ext_binary_mode: dict[str, bool] = {}
+        self._active_ingest_tasks: dict[str, asyncio.Task] = {}
         self.audio_client: Optional[WebSocket] = None
         self.audio_client_v4: bool = False
         self.dubbing_active = False
@@ -93,6 +99,31 @@ class ServerState:
                 dead.append(ws)
         for ws in dead:
             self.ui_clients.discard(ws)
+            self.ui_binary_clients.discard(ws)
+
+    async def broadcast_ui_segment(self, seg: ScheduledDubSegment) -> None:
+        """Send Binary `[4-byte len][JSON][FLAC]` frame to binary UI clients & JSON fallback to legacy clients."""
+        dead: list[WebSocket] = []
+        bin_frame: Optional[bytes] = None
+        json_msg: Optional[str] = None
+        for ws in list(self.ui_clients):
+            try:
+                if ws in self.ui_binary_clients:
+                    if bin_frame is None:
+                        bin_frame = pack_binary_ws_frame(
+                            seg.to_wire_dict(include_audio_b64=False),
+                            seg.binary_audio_payload(),
+                        )
+                    await ws.send_bytes(bin_frame)
+                else:
+                    if json_msg is None:
+                        json_msg = json.dumps(seg.to_wire_dict(include_audio_b64=True), ensure_ascii=False)
+                    await ws.send_text(json_msg)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.ui_clients.discard(ws)
+            self.ui_binary_clients.discard(ws)
 
     async def send_native_control(self, payload: dict) -> None:
         if self.audio_client is not None and self.audio_client_v4:
@@ -133,28 +164,41 @@ class ServerState:
 
     async def _on_lookahead_segment_ready(self, seg: ScheduledDubSegment) -> None:
         """
-        Pre-ship ready `ScheduledDubSegment` buffers to Browser Extension or Built-in Cinema Player
-        so WebAudio `AudioBufferSourceNode.start(...)` schedules sample-accurate 0.0ms playback!
+        Pre-ship ready `ScheduledDubSegment` buffers (Binary FLAC WS when negotiated, or JSON wav_b64 legacy)
+        to Browser Extension or Built-in Cinema Player for sample-accurate 0.0ms WebAudio playback!
         """
         if seg.source_kind == SourceKind.WEB_EXTENSION:
             ws = self.web_ext_clients.get(seg.source_id)
             if ws is not None:
                 try:
-                    await ws.send_text(json.dumps(seg.to_wire_dict(include_audio_b64=True), ensure_ascii=False))
+                    if self.web_ext_binary_mode.get(seg.source_id, False):
+                        frame = pack_binary_ws_frame(
+                            seg.to_wire_dict(include_audio_b64=False),
+                            seg.binary_audio_payload(),
+                        )
+                        await ws.send_bytes(frame)
+                    else:
+                        await ws.send_text(json.dumps(seg.to_wire_dict(include_audio_b64=True), ensure_ascii=False))
                 except Exception:
                     pass
             await self._record_subtitle_ui_only(seg.utterance, mode_tag="Web 0.0s")
         elif seg.source_id == CinemaScout.SOURCE_ID:
-            await self.broadcast_ui(seg.to_wire_dict(include_audio_b64=True))
+            await self.broadcast_ui_segment(seg)
             await self._record_subtitle_ui_only(seg.utterance, mode_tag="Cinema 0.0s")
 
     async def _on_lookahead_segment_play(self, seg: ScheduledDubSegment, actual_pts_s: float) -> None:
         """
         Exact PTS playback callback for Native-Audio Lookahead sources (`mpv_ipc` & `app_hls_sync`):
-        Pushes 48kHz WAV immediately to `VibeDubApp.swift` (or Web UI fallback) at `playhead == pts_start`!
+        - Triggers dynamic speech-gated MPV vocal filter (`F16`) ONLY for spoken dialogue.
+        - Skips audio emission on `MUSIC_PASSTHROUGH` / `NATIVE_VI_PASSTHROUGH` (keeps original singer/audio!).
         """
         if not self.router.can_emit(seg.source_id, seg.play_epoch):
             return
+        if seg.is_music_passthrough or seg.is_native_vi_passthrough or not seg.wav_bytes:
+            await self._record_subtitle_ui_only(seg.utterance, mode_tag="Passthrough")
+            return
+        if seg.source_id == MPVIPCBridge.SOURCE_ID:
+            await self.mpv.pulse_vocal_cut(seg.duration_s)
         await self.on_dubbed_utterance(seg.utterance, source_id=seg.source_id)
 
     async def _record_subtitle_ui_only(self, utt: DubbedUtterance, mode_tag: str = "") -> None:
@@ -233,7 +277,7 @@ async def lifespan(app: FastAPI):
             await state.broadcast_ui({
                 "type": "loading",
                 "ready": True,
-                "message": "Sẵn sàng lồng tiếng Zero-Delay v4.1 (Web · Cinema · MPV · App Sync · Live)!",
+                "message": "Sẵn sàng lồng tiếng Zero-Delay v5.0 (DB-First VOD · 48kHz Studio · CIT Bridge)!",
                 "warmup": info,
                 "voices": state.pipeline.tts.list_voices(state.config.tts_engine),
                 "router": state.router.snapshot(),
@@ -245,6 +289,10 @@ async def lifespan(app: FastAPI):
     yield
     if state.warmup_task and not state.warmup_task.done():
         state.warmup_task.cancel()
+    for tsk in list(state._active_ingest_tasks.values()):
+        if not tsk.done():
+            tsk.cancel()
+    state._active_ingest_tasks.clear()
     await state.cinema.stop()
     state.cinema.cleanup_temp_files()
     await state.mpv.stop()
@@ -255,7 +303,7 @@ async def lifespan(app: FastAPI):
     await state.pipeline.close()
 
 
-app = FastAPI(title="VibeDub Zero-Delay Unified Server v4.1", lifespan=lifespan)
+app = FastAPI(title="VibeDub v5.0 DB-First VOD Zero-Delay & 48kHz Studio Server", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -312,6 +360,42 @@ async def status():
 @app.get("/api/router")
 async def get_router_state():
     return {"ok": True, "router": state.router.snapshot()}
+
+
+@app.get("/api/vod/status")
+async def get_vod_status(media_key: str = ""):
+    mk = media_key.strip() or state.lookahead._active_pinned_media
+    media_rec = state.lookahead.dub_cache.get_vod_media(mk) if mk else None
+    cast_recs = state.lookahead.dub_cache.get_vod_cast(mk) if mk else []
+    segs = state.lookahead.dub_cache.get_vod_segments(mk, include_audio=False) if mk else []
+    by_state: dict[str, int] = {}
+    for s in segs:
+        by_state[s.state] = by_state.get(s.state, 0) + 1
+    return {
+        "ok": True,
+        "version": __version__,
+        "release": __release__,
+        "media_key": mk,
+        "media": {
+            "title": media_rec.title,
+            "duration_s": media_rec.duration_s,
+            "source_lang": media_rec.source_lang,
+            "timeline_source": media_rec.timeline_source,
+            "genre_profile": media_rec.genre_profile,
+            "context_hash": media_rec.context_hash,
+            "is_native_vi": media_rec.is_native_vi,
+        }
+        if media_rec
+        else None,
+        "cast_count": len(cast_recs),
+        "segments_total": len(segs),
+        "segments_by_state": by_state,
+        "cit_bridge": {
+            "custom_voices": list(state.pipeline.tts._cit_custom_voice_names),
+            "pronunciation_entries": state.pipeline.tts.pronunciation.entry_count(),
+        },
+        "lookahead": state.lookahead.stats(),
+    }
 
 
 @app.post("/api/config")
@@ -659,6 +743,8 @@ async def test_voice(body: dict):
         voicestudio_url=state.config.voicestudio_url,
         pinned_voice=pinned_voice,
         nano_steps=state.config.tts_nano_steps,
+        turbo_temperature=state.config.tts_turbo_temperature,
+        allow_d3_download=state.config.tts_blaze_d3_opt_in,
     )
     try:
         res.voice_used.encode("latin-1")
@@ -818,6 +904,8 @@ async def ws_web_lookahead(ws: WebSocket):
             state.web_ext_clients[sid] = ws
 
             if mtype in ("hello", "heartbeat", "sync"):
+                if mtype == "hello" and "binary_audio" in data:
+                    state.web_ext_binary_mode[sid] = bool(data.get("binary_audio"))
                 dec = await state.router.acquire_or_heartbeat(
                     source_id=sid,
                     kind=SourceKind.WEB_EXTENSION,
@@ -845,7 +933,68 @@ async def ws_web_lookahead(ws: WebSocket):
                             "badge": dec.active_badge,
                             "play_epoch": dec.play_epoch,
                             "ready": state.pipeline.is_ready,
+                            "binary_audio": state.web_ext_binary_mode.get(sid, False),
                             "config": state.config.to_dict(),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+
+            elif mtype == "ad_state":
+                is_ad = bool(data.get("is_ad", False))
+                state.lookahead.set_ad_state(sid, is_ad)
+                await ws.send_text(json.dumps({"type": "ad_state_ack", "is_ad": is_ad}))
+
+            elif mtype == "active_media_info":
+                # F01: Active YouTube/Bilibili/VK extractor triggered even when CC is OFF!
+                media_url = str(data.get("media_url") or data.get("video_id") or "")
+                playhead_s = float(data.get("playhead_s") or 0.0)
+                dec = await state.router.acquire_or_heartbeat(
+                    source_id=sid,
+                    kind=SourceKind.WEB_EXTENSION,
+                    label=str(data.get("label") or data.get("title") or "Web Zero-Delay"),
+                    browser_pid=data.get("browser_pid"),
+                    media_ref=media_url,
+                    has_subtitles=True,
+                    playhead_s=playhead_s,
+                    paused=bool(data.get("paused", False)),
+                )
+                if dec.granted and state.pipeline.is_ready and extract_youtube_video_id(media_url):
+                    prev_task = state._active_ingest_tasks.get(sid)
+                    if prev_task and not prev_task.done():
+                        prev_task.cancel()
+
+                    async def _bg_ingest(source_key: str, target_url: str, ph_s: float) -> None:
+                        try:
+                            res = await state.lookahead.ingest_active_youtube(
+                                source_id=source_key,
+                                source_kind=SourceKind.WEB_EXTENSION,
+                                video_id_or_url=target_url,
+                                playhead_s=ph_s,
+                                preferred_lang=state.config.source_lang,
+                                dispatch_locally=False,
+                            )
+                            ext_ws = state.web_ext_clients.get(source_key)
+                            if ext_ws is not None:
+                                await ext_ws.send_text(
+                                    json.dumps({"type": "active_ingest_status", **res}, ensure_ascii=False)
+                                )
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception as exc:
+                            print(f"[VibeDub ActiveIngest] {source_key} error: {exc}", flush=True)
+
+                    state._active_ingest_tasks[sid] = asyncio.create_task(_bg_ingest(sid, media_url, playhead_s))
+
+            elif mtype == "hls_manifest":
+                manifest_text = str(data.get("manifest") or "")
+                base_url = str(data.get("base_url") or "")
+                sub_tracks = parse_m3u8_subtitle_tracks(manifest_text, base_url=base_url)
+                await ws.send_text(
+                    json.dumps(
+                        {
+                            "type": "hls_subtitles_discovered",
+                            "tracks": sub_tracks,
                         },
                         ensure_ascii=False,
                     )
@@ -967,6 +1116,10 @@ async def ws_web_lookahead(ws: WebSocket):
         if bound_source_id:
             if state.web_ext_clients.get(bound_source_id) is ws:
                 state.web_ext_clients.pop(bound_source_id, None)
+                state.web_ext_binary_mode.pop(bound_source_id, None)
+            prev_ing = state._active_ingest_tasks.pop(bound_source_id, None)
+            if prev_ing and not prev_ing.done():
+                prev_ing.cancel()
             await state.router.release(bound_source_id)
 
 
@@ -1054,9 +1207,11 @@ async def ws_audio(ws: WebSocket, v: int = 1):
 
 
 @app.websocket("/ws/ui")
-async def ws_ui(ws: WebSocket):
+async def ws_ui(ws: WebSocket, binary: int = 0):
     await ws.accept()
     state.ui_clients.add(ws)
+    if int(binary) >= 1:
+        state.ui_binary_clients.add(ws)
     try:
         await ws.send_text(json.dumps({
             "type": "init",
@@ -1081,6 +1236,7 @@ async def ws_ui(ws: WebSocket):
         pass
     finally:
         state.ui_clients.discard(ws)
+        state.ui_binary_clients.discard(ws)
 
 
 if WEB_DIR.exists():

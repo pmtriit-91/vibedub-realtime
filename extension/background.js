@@ -1,10 +1,33 @@
-// extension/background.js — VibeDub v4.0 Manifest V3 Service Worker Bridge
+// extension/background.js — VibeDub v5.0 Manifest V3 Service Worker Bridge (Binary FLAC WS Support)
 // Privileged chrome-extension:// origin connects to ws://127.0.0.1:18765/ws/web-lookahead
 // immune to page CSP and HTTPS Mixed-Content blocks. State persisted in chrome.storage.
 
 const WS_URL = "ws://127.0.0.1:18765/ws/web-lookahead";
 const HEALTH_URL = "http://127.0.0.1:18765/api/health";
 const ALARM_NAME = "vibedub-keepalive";
+
+function uint8ToBase64(u8) {
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < u8.length; i += step) {
+    binary += String.fromCharCode.apply(null, u8.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+function unpackBinaryWsFrame(arrayBuf) {
+  const view = new DataView(arrayBuf);
+  if (view.byteLength < 4) return null;
+  const hdrLen = view.getUint32(0, false);
+  if (hdrLen <= 0 || 4 + hdrLen > view.byteLength) return null;
+  const hdrBytes = new Uint8Array(arrayBuf, 4, hdrLen);
+  const meta = JSON.parse(new TextDecoder("utf-8").decode(hdrBytes));
+  const audioBytes = new Uint8Array(arrayBuf, 4 + hdrLen);
+  if (audioBytes.byteLength > 0) {
+    meta.audio_b64 = uint8ToBase64(audioBytes);
+  }
+  return meta;
+}
 
 // Active port bridges exist only while content script ports are open (auto-reconnected by content script if SW wakes)
 const activeBridges = new Map();
@@ -83,6 +106,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
     try {
       ws = new WebSocket(WS_URL);
+      ws.binaryType = "arraybuffer";
     } catch (err) {
       return;
     }
@@ -98,6 +122,13 @@ chrome.runtime.onConnect.addListener((port) => {
     ws.onmessage = (evt) => {
       if (closed) return;
       try {
+        if (evt.data instanceof ArrayBuffer) {
+          const payload = unpackBinaryWsFrame(evt.data);
+          if (payload) {
+            port.postMessage({ type: "backend_event", payload });
+          }
+          return;
+        }
         const payload = JSON.parse(evt.data);
         port.postMessage({ type: "backend_event", payload });
       } catch (_) {}
