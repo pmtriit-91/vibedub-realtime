@@ -49,11 +49,14 @@ from .tts_engine import encode_flac_bytes, flac_to_wav_bytes, wav_to_flac_bytes
 from .vad import StreamingVADSegmenter
 from .vod_extractor import (
     ExtractedCue,
+    YouTubeExtractResult,
     detect_native_vietnamese_media,
+    extract_youtube_video_id,
     fetch_youtube_audio_slice_pcm16k,
     fetch_youtube_innertube_bundle,
     is_music_lyric_text,
     mark_op_ed_music_cues,
+    parse_caption_payload_to_extracted_cues,
     strip_fake_ts_header,
 )
 
@@ -1207,18 +1210,39 @@ class LookaheadEngine:
         preferred_lang: str = "auto",
         dispatch_locally: bool = False,
         fetch_zone0_audio: bool = True,
+        browser_caption_fetcher: Optional[Callable[[str, str, str], Awaitable[Optional[str]]]] = None,
+        prefetched_caption_body: Optional[str] = None,
+        prefetched_caption_lang: str = "",
+        audio_fallback_if_no_captions: bool = True,
     ) -> dict:
         """
         v5.0 Active YouTube VOD Extractor (F01 + Global Cast Clustering + DB-First State-Machine):
-        Works WITHOUT CC enabled on YouTube!
+        Works WITHOUT CC enabled on YouTube AND survives backend `HTTP 429` rate limits!
         1. Fetches captions (`&fmt=json3`) + original-audio `itag=139` via InnerTube `ANDROID 20.10.38`.
-        2. Stitches cues, marks OP/ED singing (`MUSIC_PASSTHROUGH`), detects native Vietnamese (`NATIVE_VI_PASSTHROUGH`).
-        3. Runs immutable `prepass_media_context()` & persists all segments (`CUE_PARSED`) into SQLite `vod_segments`.
-        4. Fetches Zone-0 reference audio slice (`[playhead .. playhead + 45s]`) and runs 2-stage Mean-Centered
+        2. If backend `GET /api/timedtext` gets `HTTP 429` or `0` bytes:
+           - Tier-1B: Uses Browser-First `prefetched_caption_body` (authenticated Chrome `credentials: "include"`).
+           - Tier-1C: Asks connected Chrome extension tab via `browser_caption_fetcher` (`fetch_caption_url` relay).
+           - Tier-1D: Automatically falls back to Zone-0 `audio_url` -> `VOD VAD` + `MLX Whisper` pre-transcription!
+        3. Stitches cues, marks OP/ED singing (`MUSIC_PASSTHROUGH`), detects native Vietnamese (`NATIVE_VI_PASSTHROUGH`).
+        4. Runs immutable `prepass_media_context()` & persists all segments (`CUE_PARSED`) into SQLite `vod_segments`.
+        5. Fetches Zone-0 reference audio slice (`[playhead .. playhead + 45s]`) and runs 2-stage Mean-Centered
            `cluster_vod_cast()` to lock speaker gender & voices before synthesizing!
-        5. Dispatches P0 Urgent (`[playhead .. playhead + 22s]`) immediately + queues P1 Near (`[+22..+65s]`).
+        6. Dispatches P0 Urgent (`[playhead .. playhead + 22s]`) immediately + queues P1 Near (`[+22..+65s]`).
         """
-        bundle = await fetch_youtube_innertube_bundle(video_id_or_url, preferred_lang=preferred_lang)
+        try:
+            bundle = await fetch_youtube_innertube_bundle(video_id_or_url, preferred_lang=preferred_lang)
+        except Exception as exc:
+            if prefetched_caption_body:
+                vid_fb = extract_youtube_video_id(video_id_or_url) or ""
+                bundle = YouTubeExtractResult(
+                    video_id=vid_fb or str(video_id_or_url),
+                    source_lang=prefetched_caption_lang or preferred_lang or "auto",
+                    canonical_url=f"https://www.youtube.com/watch?v={vid_fb}" if vid_fb else str(video_id_or_url),
+                    media_key=f"yt:{vid_fb}" if vid_fb else normalize_media_key(video_id_or_url, source_id),
+                )
+            else:
+                return {"ok": False, "reason": "innertube_error", "error": str(exc), "video": video_id_or_url}
+
         if bundle is None:
             return {"ok": False, "reason": "no_innertube_response", "video": video_id_or_url}
 
@@ -1249,12 +1273,126 @@ class LookaheadEngine:
                 "media_key": media_key,
                 "title": bundle.title,
                 "native_vi_passthrough": True,
+                "caption_http_status": int(getattr(bundle, "caption_http_status", 0) or 0),
+                "timeline_source": "innertube_native_vi",
                 "total_cues": 0,
                 "first_cue_pts_s": None,
             }
 
+        # Tier-1B: Browser-First authenticated caption payload (zero backend 429!)
+        if not bundle.cues and not bundle.is_native_vi and prefetched_caption_body:
+            p_lang = prefetched_caption_lang or bundle.source_lang or preferred_lang or "auto"
+            p_cues, p_fmt = parse_caption_payload_to_extracted_cues(prefetched_caption_body, default_lang=p_lang)
+            if p_cues:
+                bundle.cues = p_cues
+                bundle.source_lang = p_lang
+                bundle.timeline_source = f"browser_prefetched_{p_fmt}"
+                if detect_native_vietnamese_media(
+                    [c.text for c in p_cues[:20]], title=bundle.title, lang_hint=p_lang
+                ):
+                    bundle.is_native_vi = True
+
+        # Tier-1C: Backend-to-Browser Relay Fallback (`fetch_caption_url` over `/ws/web-lookahead`)
+        if (
+            not bundle.cues
+            and not bundle.is_native_vi
+            and bundle.caption_url
+            and browser_caption_fetcher is not None
+        ):
+            try:
+                relayed_body = await browser_caption_fetcher(
+                    bundle.caption_url,
+                    media_key,
+                    bundle.source_lang or preferred_lang or "auto",
+                )
+            except Exception:
+                relayed_body = None
+            if relayed_body:
+                r_lang = bundle.source_lang or preferred_lang or "auto"
+                r_cues, r_fmt = parse_caption_payload_to_extracted_cues(relayed_body, default_lang=r_lang)
+                if r_cues:
+                    bundle.cues = r_cues
+                    bundle.timeline_source = f"browser_relay_{r_fmt}"
+                    if detect_native_vietnamese_media(
+                        [c.text for c in r_cues[:20]], title=bundle.title, lang_hint=r_lang
+                    ):
+                        bundle.is_native_vi = True
+
+        # Register on-demand audio slice fetcher for future seeks / audio fallback (matching exact `vod_extractor` signature!)
+        if bundle.audio_url or bundle.video_id:
+            async def _fetch_slice(s0: float, s1: float) -> np.ndarray:
+                return await fetch_youtube_audio_slice_pcm16k(
+                    bundle.video_id or video_id_or_url,
+                    start_s=s0,
+                    duration_s=max(s1 - s0, 1.0),
+                    audio_url=bundle.audio_url,
+                    bitrate_bps=bundle.audio_bitrate or 48800,
+                )
+
+            self.register_audio_fetcher(media_key, _fetch_slice)
+
+        # Tier-1D: Automatic Audio Pre-Transcription Fallback (`Zone 0` `audio_url` -> `VOD VAD` + `MLX Whisper`)
+        # Never stalls with 0 cues on headless/Cinema mode or if timedtext is 429/unavailable!
         if not bundle.cues:
-            return {"ok": False, "reason": "no_innertube_captions", "media_key": media_key, "video": video_id_or_url}
+            zone0_start = max(0.0, float(playhead_s) - 2.0)
+            zone0_dur = 45.0
+            if (
+                audio_fallback_if_no_captions
+                and not bundle.is_native_vi
+                and (bundle.audio_url or bundle.video_id)
+            ):
+                zone0_pcm = await fetch_youtube_audio_slice_pcm16k(
+                    bundle.video_id or video_id_or_url,
+                    start_s=zone0_start,
+                    duration_s=zone0_dur,
+                    audio_url=bundle.audio_url,
+                    bitrate_bps=bundle.audio_bitrate or 48800,
+                )
+                if len(zone0_pcm) >= 1600:
+                    self.store_speaker_audio(source_id, zone0_start, zone0_pcm)
+                    eff_lang = bundle.source_lang if bundle.source_lang and bundle.source_lang != "auto" else preferred_lang
+                    ctx = self.prepass_media_context(
+                        media_key=media_key,
+                        texts=[bundle.title] if bundle.title else [],
+                        canonical_url=canonical_url,
+                        title=bundle.title,
+                        duration_s=bundle.duration_s,
+                        source_lang=eff_lang or "auto",
+                        timeline_source="innertube_audio_asr_fallback",
+                        is_native_vi=False,
+                    )
+                    self.submit_audio_window(
+                        source_id=source_id,
+                        source_kind=source_kind,
+                        pts_offset_s=zone0_start,
+                        pcm_16k=zone0_pcm,
+                        source_lang=eff_lang or "auto",
+                        dispatch_locally=dispatch_locally,
+                        priority=PriorityLevel.P0_URGENT,
+                        vod_mode=True,
+                        contiguous_stream=False,
+                    )
+                    return {
+                        "ok": True,
+                        "media_key": media_key,
+                        "title": bundle.title,
+                        "source_lang": eff_lang or "auto",
+                        "genre_profile": ctx.profile.content_type,
+                        "timeline_source": "innertube_audio_asr_fallback",
+                        "caption_http_status": int(getattr(bundle, "caption_http_status", 0) or 0),
+                        "fallback_mode": "audio_pretranscription",
+                        "total_cues": 0,
+                        "first_cue_pts_s": None,
+                        "has_zone0_audio": True,
+                        "audio_fallback_dispatched": True,
+                    }
+            return {
+                "ok": False,
+                "reason": "no_innertube_captions",
+                "caption_http_status": int(getattr(bundle, "caption_http_status", 0) or 0),
+                "media_key": media_key,
+                "video": video_id_or_url,
+            }
 
         raw_sub_cues = [
             SubCue(
@@ -1351,19 +1489,6 @@ class LookaheadEngine:
                 "genre_profile": ctx.profile.content_type,
             }
 
-        # Register on-demand audio slice fetcher for future seeks (matching exact `vod_extractor` signature!)
-        if bundle.audio_url or bundle.video_id:
-            async def _fetch_slice(s0: float, s1: float) -> np.ndarray:
-                return await fetch_youtube_audio_slice_pcm16k(
-                    bundle.video_id or video_id_or_url,
-                    start_s=s0,
-                    duration_s=max(s1 - s0, 1.0),
-                    audio_url=bundle.audio_url,
-                    bitrate_bps=bundle.audio_bitrate or 48800,
-                )
-
-            self.register_audio_fetcher(media_key, _fetch_slice)
-
         # Fetch Zone-0 reference audio & run 2-stage Mean-Centered Global Cast Clustering
         zone0_start = max(0.0, float(playhead_s) - 2.0)
         zone0_dur = 45.0
@@ -1401,6 +1526,8 @@ class LookaheadEngine:
             "title": bundle.title,
             "source_lang": bundle.source_lang,
             "genre_profile": ctx.profile.content_type,
+            "timeline_source": bundle.timeline_source or "innertube_json3",
+            "caption_http_status": int(getattr(bundle, "caption_http_status", 0) or 0),
             "total_cues": len(stitched),
             "first_cue_pts_s": round(first_spoken, 3),
             "replayed_ready": disp["replayed_ready"],

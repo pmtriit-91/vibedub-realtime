@@ -594,6 +594,8 @@
   let resumingFromGate = false;
   let nativeViPassthrough = false;
   let adActive = false;
+  let activeYoutubeIngestOk = false;
+  let ytSubFallbackTimer = null;
   const readinessFSM = createReadinessGateFSM({ requiredSegments: 2, coldOpenLeadS: 4.5, maxHoldMs: MAX_READINESS_HOLD_MS });
 
   // WebAudio graph state
@@ -1704,8 +1706,43 @@
     }
   }
 
+  function parseTimedtextXmlClient(rawXml) {
+    try {
+      const txt = String(rawXml || "").trim();
+      if (!txt || typeof DOMParser === "undefined") return [];
+      const head = txt.slice(0, 300).toLowerCase();
+      if (head.includes("<!doctype html") || head.includes("<html") || head.includes("<title>sorry")) {
+        return [];
+      }
+      const doc = new DOMParser().parseFromString(txt, "text/xml");
+      const rootName = String(doc?.documentElement?.nodeName || "").toLowerCase();
+      if (!["timedtext", "transcript", "tt"].includes(rootName)) return [];
+      let nodes = Array.from(doc.getElementsByTagName("p"));
+      if (nodes.length === 0) nodes = Array.from(doc.getElementsByTagName("text"));
+      const out = [];
+      for (const n of nodes) {
+        const hasT = n.hasAttribute("t");
+        const hasStart = n.hasAttribute("start");
+        if (!hasT && !hasStart) continue;
+        const cleaned = cleanCaptionClient(n.textContent || "");
+        if (!cleaned) continue;
+        const ps = hasT ? Number(n.getAttribute("t") || 0) / 1000 : Number(n.getAttribute("start") || 0);
+        const dur = hasT ? Number(n.getAttribute("d") || 2000) / 1000 : Number(n.getAttribute("dur") || 2.0);
+        out.push({
+          pts_start: Number(ps.toFixed(3)),
+          pts_end: Number(Math.max(ps + dur, ps + 0.25).toFixed(3)),
+          text: cleaned,
+        });
+      }
+      return stitchSubtitleCuesClient(out);
+    } catch (_) {
+      return [];
+    }
+  }
+
   function pumpSubtitleWindow(forceFromPlayhead = false) {
     if (!settings.enabled || !hasSubTrack || cachedSubCues.length === 0) return;
+    if (activeYoutubeIngestOk || ytSubFallbackTimer) return;
     const curT = activeVideo ? activeVideo.currentTime || 0 : 0;
     if (forceFromPlayhead || sentCueCursor < curT - 0.5 || sentCueCursor > curT + 30.0) {
       sentCueCursor = Math.max(curT - 0.4, 0);
@@ -1742,7 +1779,34 @@
       return;
     }
 
+    if (payload.type === "fetch_caption_url" && payload.url) {
+      window.postMessage(
+        {
+          ns: CTRL_NS,
+          cmd: "fetch_caption_url",
+          req_id: payload.req_id || "",
+          url: payload.url,
+          media_key: payload.media_key || "",
+          source_lang: payload.source_lang || "auto",
+        },
+        "*"
+      );
+      return;
+    }
+
     if (payload.type === "active_ingest_status") {
+      if (ytSubFallbackTimer) {
+        clearTimeout(ytSubFallbackTimer);
+        ytSubFallbackTimer = null;
+      }
+      if (payload.ok && ((payload.total_cues || 0) > 0 || payload.native_vi_passthrough)) {
+        activeYoutubeIngestOk = true;
+      } else if (!payload.ok) {
+        activeYoutubeIngestOk = false;
+        if (hasSubTrack && cachedSubCues.length > 0 && !nativeViPassthrough) {
+          pumpSubtitleWindow(true);
+        }
+      }
       if (payload.native_vi_passthrough) {
         nativeViPassthrough = true;
         if (holdingForFirstCue && activeVideo) {
@@ -2094,6 +2158,11 @@
       if (currentMediaUrl && nextUrl !== currentMediaUrl) {
         hasSubTrack = false;
         nativeViPassthrough = false;
+        activeYoutubeIngestOk = false;
+        if (ytSubFallbackTimer) {
+          clearTimeout(ytSubFallbackTimer);
+          ytSubFallbackTimer = null;
+        }
         cachedSubCues = [];
         sentCueCursor = -1;
         readinessFSM.reset();
@@ -2125,7 +2194,10 @@
       });
       // F08 & F01: Ask page_hook to replay 0..25s pre-play MSE ring + probe active platform metadata
       window.postMessage({ ns: CTRL_NS, cmd: "flush_mse_ring" }, "*");
-      window.postMessage({ ns: CTRL_NS, cmd: "probe_active_media" }, "*");
+      window.postMessage(
+        { ns: CTRL_NS, cmd: "probe_active_media", preferred_lang: settings.sourceLang || "auto" },
+        "*"
+      );
       pumpSubtitleWindow(false);
 
       // F03: 4-State Strict Readiness Gate FSM (replaces blind 1450ms timer; guarded against infinite re-pause!)
@@ -2248,15 +2320,33 @@
       return;
     }
 
+    if (eventType === "caption_url_result" && detail?.req_id) {
+      sendToBackend({
+        type: "caption_url_result",
+        req_id: detail.req_id,
+        ok: !!detail.ok,
+        status: Number(detail.status || 0),
+        url: detail.url || "",
+        media_key: detail.media_key || "",
+        caption_lang: detail.source_lang || "auto",
+        source_lang: detail.source_lang || "auto",
+        body: detail.body || "",
+      });
+      return;
+    }
+
     if (eventType === "active_media_info" && detail?.media_url) {
       if (adActive) return;
       currentMediaUrl = detail.media_url;
       sendToBackend({
         type: "active_media_info",
         media_url: detail.media_url,
+        media_key: detail.media_key || "",
         video_id: detail.video_id || "",
         title: detail.title || document.title || "",
         duration_s: detail.duration_s || 0,
+        is_native_vi: !!detail.is_native_vi,
+        caption_lang: detail.source_lang || "auto",
       });
       return;
     }
@@ -2274,6 +2364,8 @@
         parsed = parseVttOrSrtClient(detail.raw);
       } else if (detail.format === "json3") {
         parsed = parseJson3Client(detail.raw);
+      } else if (detail.format === "xml") {
+        parsed = parseTimedtextXmlClient(detail.raw);
       } else if (detail.format === "cues" && Array.isArray(detail.cues)) {
         parsed = stitchSubtitleCuesClient(detail.cues);
       }
@@ -2287,7 +2379,31 @@
         } else if (parsed.length >= cachedSubCues.length) {
           cachedSubCues = parsed;
         }
-        pumpSubtitleWindow(false);
+        if (detail.relay_only) {
+          return;
+        }
+        const mk = String(detail.media_key || "");
+        if (mk.startsWith("yt:") && detail.raw) {
+          sendToBackend({
+            type: "subtitle_payload",
+            format: detail.format,
+            url: detail.url || "",
+            raw: detail.raw,
+            caption_lang: detail.lang || "auto",
+            lang: detail.lang || "auto",
+            source_lang: detail.lang || "auto",
+            media_key: mk,
+          });
+          if (ytSubFallbackTimer) clearTimeout(ytSubFallbackTimer);
+          ytSubFallbackTimer = setTimeout(() => {
+            ytSubFallbackTimer = null;
+            if (!activeYoutubeIngestOk && !nativeViPassthrough && hasSubTrack && cachedSubCues.length > 0) {
+              pumpSubtitleWindow(false);
+            }
+          }, 2500);
+        } else {
+          pumpSubtitleWindow(false);
+        }
       }
       return;
     }
@@ -2331,6 +2447,12 @@
 
   document.addEventListener("yt-navigate-finish", () => {
     hasSubTrack = false;
+    nativeViPassthrough = false;
+    activeYoutubeIngestOk = false;
+    if (ytSubFallbackTimer) {
+      clearTimeout(ytSubFallbackTimer);
+      ytSubFallbackTimer = null;
+    }
     cachedSubCues = [];
     sentCueCursor = -1;
     stopAllDubPlayback(true);

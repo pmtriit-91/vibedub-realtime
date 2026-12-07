@@ -357,26 +357,29 @@ class CinemaScout:
         if not cues and extract_youtube_video_id(clean_url):
             try:
                 bundle = await fetch_youtube_innertube_bundle(clean_url)
-                if bundle and bundle.cues:
-                    cues = stitch_subtitle_cues(
-                        [
-                            SubCue(
-                                pts_start=c.pts_start,
-                                pts_end=c.pts_end,
-                                text=c.text,
-                                lang=c.lang,
-                                raw_speaker_hint=c.raw_speaker_hint,
-                                inline_cue=c.inline_cue,
-                                is_music=c.is_music,
-                                is_inner_monologue=c.is_inner_monologue,
-                            )
-                            for c in bundle.cues
-                        ]
-                    )
-                    if bundle.title and title in (clean_url, "Web Stream"):
+                if bundle:
+                    if bundle.title and title in (clean_url, "Web Stream", "watch"):
                         title = bundle.title
                     if bundle.duration_s > 0 and dur <= 0:
                         dur = bundle.duration_s
+                    if bundle.audio_url and audio_url == clean_url:
+                        audio_url = bundle.audio_url
+                    if bundle.cues:
+                        cues = stitch_subtitle_cues(
+                            [
+                                SubCue(
+                                    pts_start=c.pts_start,
+                                    pts_end=c.pts_end,
+                                    text=c.text,
+                                    lang=c.lang,
+                                    raw_speaker_hint=c.raw_speaker_hint,
+                                    inline_cue=c.inline_cue,
+                                    is_music=c.is_music,
+                                    is_inner_monologue=c.is_inner_monologue,
+                                )
+                                for c in bundle.cues
+                            ]
+                        )
             except Exception:
                 pass
 

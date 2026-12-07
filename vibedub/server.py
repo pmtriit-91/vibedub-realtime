@@ -69,6 +69,9 @@ class ServerState:
         self.web_ext_clients: dict[str, WebSocket] = {}
         self.web_ext_binary_mode: dict[str, bool] = {}
         self._active_ingest_tasks: dict[str, asyncio.Task] = {}
+        self._pending_caption_fetches: dict[str, tuple[str, str, asyncio.Future[Optional[str]]]] = {}
+        self._browser_caption_cache: dict[str, tuple[str, str, str, float]] = {}
+        self._caption_fetch_seq: int = 0
         self.audio_client: Optional[WebSocket] = None
         self.audio_client_v4: bool = False
         self.dubbing_active = False
@@ -82,6 +85,90 @@ class ServerState:
         self.lookahead.on_segment_ready(self._on_lookahead_segment_ready)
         self.lookahead.on_segment_play(self._on_lookahead_segment_play)
         self.pipeline.set_stream_chunk_callback(self.on_dubbed_stream_chunk)
+
+    def cache_browser_caption(self, media_key: str, raw_body: str, lang: str = "auto", url: str = "") -> None:
+        if not media_key or not raw_body:
+            return
+        self._browser_caption_cache[media_key] = (raw_body, lang or "auto", url or "", time.time())
+        if len(self._browser_caption_cache) > 24:
+            self._browser_caption_cache.pop(next(iter(self._browser_caption_cache)), None)
+
+    def get_cached_browser_caption(self, media_key: str, max_age_s: float = 600.0) -> Optional[tuple[str, str, str]]:
+        if not media_key:
+            return None
+        entry = self._browser_caption_cache.get(media_key)
+        if not entry:
+            return None
+        raw_body, lang, url, ts = entry
+        if (time.time() - ts) > max_age_s:
+            self._browser_caption_cache.pop(media_key, None)
+            return None
+        return raw_body, lang, url
+
+    def resolve_caption_fetch(self, req_id: str, body: Optional[str]) -> None:
+        entry = self._pending_caption_fetches.get(req_id)
+        if entry is not None:
+            _sid, _mk, fut = entry
+            if not fut.done():
+                fut.set_result(body or None)
+
+    def resolve_caption_fetch_for_media(self, source_id: str, media_key: str, body: str) -> None:
+        if not media_key or not body:
+            return
+        for _rid, (p_sid, p_mk, fut) in list(self._pending_caption_fetches.items()):
+            if p_sid == source_id and p_mk == media_key and not fut.done():
+                fut.set_result(body)
+
+    def cancel_caption_fetches_for_source(self, source_id: str) -> None:
+        for _rid, (p_sid, _p_mk, fut) in list(self._pending_caption_fetches.items()):
+            if p_sid == source_id and not fut.done():
+                fut.set_result(None)
+
+    async def request_browser_caption_fetch(
+        self,
+        source_id: str,
+        url: str,
+        media_key: str,
+        source_lang: str = "auto",
+        timeout_s: float = 5.0,
+    ) -> Optional[str]:
+        """
+        Backend-to-Browser Relay Fallback:
+        First checks authenticated browser caption cache (`subtitle_payload`), otherwise asks the
+        connected Chrome extension tab (`source_id`) over `/ws/web-lookahead` to fetch `url` via
+        in-page `origFetch(url, { credentials: "include" })` (real Chrome cookies + TLS -> zero 429!).
+        """
+        cached = self.get_cached_browser_caption(media_key)
+        if cached and cached[0]:
+            return cached[0]
+        ws = self.web_ext_clients.get(source_id)
+        if ws is None or not url:
+            return None
+        self._caption_fetch_seq += 1
+        req_id = f"cap_{self._caption_fetch_seq}_{int(time.time() * 1000)}"
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Optional[str]] = loop.create_future()
+        self._pending_caption_fetches[req_id] = (source_id, media_key, fut)
+        try:
+            await ws.send_text(
+                json.dumps(
+                    {
+                        "type": "fetch_caption_url",
+                        "req_id": req_id,
+                        "url": url,
+                        "media_key": media_key,
+                        "source_lang": source_lang,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return await asyncio.wait_for(fut, timeout=timeout_s)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            return None
+        except Exception:
+            return None
+        finally:
+            self._pending_caption_fetches.pop(req_id, None)
 
     def save_config(self) -> None:
         try:
@@ -972,6 +1059,15 @@ async def ws_web_lookahead(ws: WebSocket):
 
                     async def _bg_ingest(source_key: str, target_url: str, ph_s: float) -> None:
                         try:
+                            vid_k = extract_youtube_video_id(target_url)
+                            mk_k = f"yt:{vid_k}" if vid_k else ""
+                            cached_cap = state.get_cached_browser_caption(mk_k) if mk_k else None
+
+                            async def _relay_fetcher(cap_url: str, m_key: str, s_lang: str) -> Optional[str]:
+                                return await state.request_browser_caption_fetch(
+                                    source_key, cap_url, m_key, s_lang
+                                )
+
                             res = await state.lookahead.ingest_active_youtube(
                                 source_id=source_key,
                                 source_kind=SourceKind.WEB_EXTENSION,
@@ -979,6 +1075,9 @@ async def ws_web_lookahead(ws: WebSocket):
                                 playhead_s=ph_s,
                                 preferred_lang=state.config.source_lang,
                                 dispatch_locally=False,
+                                browser_caption_fetcher=_relay_fetcher,
+                                prefetched_caption_body=cached_cap[0] if cached_cap else None,
+                                prefetched_caption_lang=cached_cap[1] if cached_cap else "",
                             )
                             ext_ws = state.web_ext_clients.get(source_key)
                             if ext_ws is not None:
@@ -991,6 +1090,84 @@ async def ws_web_lookahead(ws: WebSocket):
                             print(f"[VibeDub ActiveIngest] {source_key} error: {exc}", flush=True)
 
                     state._active_ingest_tasks[sid] = asyncio.create_task(_bg_ingest(sid, media_url, playhead_s))
+
+            elif mtype == "subtitle_payload":
+                # Browser-First authenticated caption payload (Chrome cookies + TLS -> zero backend 429!)
+                raw_body = str(data.get("raw") or "")
+                sub_lang = str(data.get("caption_lang") or data.get("lang") or data.get("source_lang") or "auto")
+                sub_url = str(data.get("url") or "")
+                media_url_sp = str(data.get("media_url") or "")
+                mk_sp = str(data.get("media_key") or "")
+                vid_sp = extract_youtube_video_id(mk_sp) or extract_youtube_video_id(media_url_sp)
+                if not mk_sp and vid_sp:
+                    mk_sp = f"yt:{vid_sp}"
+                if raw_body and mk_sp:
+                    state.cache_browser_caption(mk_sp, raw_body, lang=sub_lang, url=sub_url)
+                    state.resolve_caption_fetch_for_media(sid, mk_sp, raw_body)
+                    # If YouTube DB ingest hasn't started yet and pipeline is ready, launch it now with cached payload
+                    prev_t = state._active_ingest_tasks.get(sid)
+                    if (
+                        vid_sp
+                        and state.pipeline.is_ready
+                        and (prev_t is None or prev_t.done())
+                        and not state.lookahead.dub_cache.get_vod_segments(mk_sp, include_audio=False)
+                    ):
+                        playhead_sp = float(data.get("playhead_s") or 0.0)
+                        target_sp = media_url_sp or f"https://www.youtube.com/watch?v={vid_sp}"
+                        dec_sp = await state.router.acquire_or_heartbeat(
+                            source_id=sid,
+                            kind=SourceKind.WEB_EXTENSION,
+                            label=str(data.get("label") or "Web Zero-Delay"),
+                            browser_pid=data.get("browser_pid"),
+                            media_ref=target_sp,
+                            has_subtitles=True,
+                            playhead_s=playhead_sp,
+                            paused=bool(data.get("paused", False)),
+                        )
+                        if dec_sp.granted:
+                            async def _bg_sub_ingest(source_key: str, target_url: str, ph_s: float, raw_txt: str, lg: str) -> None:
+                                try:
+                                    async def _relay_fetcher(cap_url: str, m_key: str, s_lang: str) -> Optional[str]:
+                                        return await state.request_browser_caption_fetch(
+                                            source_key, cap_url, m_key, s_lang
+                                        )
+
+                                    res = await state.lookahead.ingest_active_youtube(
+                                        source_id=source_key,
+                                        source_kind=SourceKind.WEB_EXTENSION,
+                                        video_id_or_url=target_url,
+                                        playhead_s=ph_s,
+                                        preferred_lang=state.config.source_lang,
+                                        dispatch_locally=False,
+                                        browser_caption_fetcher=_relay_fetcher,
+                                        prefetched_caption_body=raw_txt,
+                                        prefetched_caption_lang=lg,
+                                    )
+                                    ext_ws = state.web_ext_clients.get(source_key)
+                                    if ext_ws is not None:
+                                        await ext_ws.send_text(
+                                            json.dumps({"type": "active_ingest_status", **res}, ensure_ascii=False)
+                                        )
+                                except asyncio.CancelledError:
+                                    pass
+                                except Exception as exc:
+                                    print(f"[VibeDub SubPayloadIngest] {source_key} error: {exc}", flush=True)
+
+                            state._active_ingest_tasks[sid] = asyncio.create_task(
+                                _bg_sub_ingest(sid, target_sp, playhead_sp, raw_body, sub_lang)
+                            )
+
+            elif mtype == "caption_url_result":
+                req_id = str(data.get("req_id") or "")
+                ok_cap = bool(data.get("ok", False))
+                body_cap = str(data.get("body") or "") if ok_cap else ""
+                mk_cap = str(data.get("media_key") or "")
+                lang_cap = str(data.get("caption_lang") or data.get("lang") or data.get("source_lang") or "auto")
+                url_cap = str(data.get("url") or "")
+                if body_cap and mk_cap:
+                    state.cache_browser_caption(mk_cap, body_cap, lang=lang_cap, url=url_cap)
+                if req_id:
+                    state.resolve_caption_fetch(req_id, body_cap or None)
 
             elif mtype == "hls_manifest":
                 manifest_text = str(data.get("manifest") or "")
@@ -1141,6 +1318,7 @@ async def ws_web_lookahead(ws: WebSocket):
             prev_ing = state._active_ingest_tasks.pop(bound_source_id, None)
             if prev_ing and not prev_ing.done():
                 prev_ing.cancel()
+            state.cancel_caption_fetches_for_source(bound_source_id)
             await state.router.release(bound_source_id)
 
 

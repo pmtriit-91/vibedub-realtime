@@ -71,6 +71,7 @@ class YouTubeExtractResult:
     audio_mime: str = ""
     audio_content_length: int = 0
     caption_url: str = ""
+    caption_http_status: int = 0
     timeline_source: str = "none"
     canonical_url: str = ""
     media_key: str = ""
@@ -234,22 +235,29 @@ def select_youtube_caption_track(
     def _is_asr(trk: dict) -> bool:
         return str(trk.get("kind") or "").lower() == "asr" or str(trk.get("vssId") or "").startswith("a.")
 
+    def _has_tlang(trk: dict) -> bool:
+        return bool(re.search(r"([?&])tlang=[^&]*", str(trk.get("baseUrl") or ""), re.IGNORECASE))
+
+    valid_tracks = [t for t in caption_tracks if isinstance(t, dict) and not _has_tlang(t)]
+    if not valid_tracks:
+        return None, False
+
     # Detect native Vietnamese video:
     # YouTube ONLY generates an `asr` track (`kind="asr"` / `a.<lang>`) for the video's ACTUAL spoken audio language!
     # Therefore, when `preferred_lang == "auto"`, an `a.vi` ASR track proves spoken audio is Vietnamese
     # even if the uploader also provided manual English subtitles for international viewers.
     pref = (preferred_lang or "auto").lower().split("-")[0]
-    asr_tracks = [t for t in caption_tracks if _is_asr(t)]
+    asr_tracks = [t for t in valid_tracks if _is_asr(t)]
     if asr_tracks and all(_base_lang(t) == "vi" for t in asr_tracks):
         if pref in ("", "auto", "vi"):
             return None, True
-    if all(_base_lang(t) == "vi" for t in caption_tracks):
+    if all(_base_lang(t) == "vi" for t in valid_tracks):
         return None, True
 
     # Filter out Vietnamese target tracks (we translate foreign -> VI, not VI -> VI)
-    foreign_tracks = [t for t in caption_tracks if _base_lang(t) != "vi" and t.get("baseUrl")]
+    foreign_tracks = [t for t in valid_tracks if _base_lang(t) != "vi" and t.get("baseUrl")]
     if not foreign_tracks:
-        return None, True
+        return None, all(_base_lang(t) == "vi" for t in valid_tracks)
 
     if pref and pref != "auto":
         exact = [t for t in foreign_tracks if _base_lang(t) == pref]
@@ -369,13 +377,21 @@ def parse_timedtext_xml_to_extracted_cues(raw_xml: str, default_lang: str = "aut
 
     if not raw_xml or "<" not in raw_xml:
         return []
+    head_l = raw_xml.lstrip()[:300].lower()
+    if "<!doctype html" in head_l or "<html" in head_l or "<title>sorry" in head_l:
+        return []
     try:
         root = ET.fromstring(raw_xml)
     except Exception:
         return []
+    root_tag = root.tag.lower().rsplit("}", 1)[-1]
+    if root_tag not in ("timedtext", "transcript", "tt"):
+        return []
     cues: list[ExtractedCue] = []
     nodes = list(root.iter("p")) or list(root.iter("text"))
     for node in nodes:
+        if "t" not in node.attrib and "start" not in node.attrib:
+            continue
         raw_text = _html.unescape("".join(node.itertext())).replace("\n", " ").strip()
         if not raw_text:
             continue
@@ -390,6 +406,11 @@ def parse_timedtext_xml_to_extracted_cues(raw_xml: str, default_lang: str = "aut
         if m_mono:
             body = m_mono.group(1).strip()
             is_mono = True
+        spk_hint = ""
+        m_spk = re.match(r"^\s*(?:\[([^\]]{1,24})\]|([A-Z][A-Za-z0-9\s]{1,18}))\s*:\s*(.+)$", body)
+        if m_spk:
+            spk_hint = (m_spk.group(1) or m_spk.group(2) or "").strip()
+            body = m_spk.group(3).strip()
         if not is_music:
             body = re.sub(
                 r"[\[\(（]\s*(?:music|applause|cheering|clapping|bell\s+rings?|door\s+slams?|gunshot|explosion|siren|silence|inaudible|音楽|拍手|効果音|音乐|掌声|музыка|аплодисменты)[^\]\)）]*[\]\)）]",
@@ -412,12 +433,102 @@ def parse_timedtext_xml_to_extracted_cues(raw_xml: str, default_lang: str = "aut
                 pts_end=round(max(t_start + dur, t_start + 0.25), 3),
                 text=body,
                 lang=default_lang,
+                raw_speaker_hint=spk_hint,
                 inline_cue=inline_cue,
                 is_music=is_music,
                 is_inner_monologue=is_mono,
             )
         )
     return mark_op_ed_music_cues(cues)
+
+
+_VTT_TS_RE = re.compile(
+    r"(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{3})"
+)
+
+
+def parse_caption_payload_to_extracted_cues(
+    raw_text: str,
+    default_lang: str = "auto",
+) -> tuple[list[ExtractedCue], str]:
+    """
+    Parse a raw caption body (YouTube JSON3, YouTube timedtext XML, Bilibili JSON body, or WebVTT/SRT)
+    into `ExtractedCue` objects while rejecting HTML error/429 pages.
+    Returns `(cues, detected_format)`.
+    """
+    trimmed = (raw_text or "").strip()
+    if not trimmed or len(trimmed) < 8:
+        return [], "empty"
+    head_l = trimmed[:300].lower()
+    if "<!doctype html" in head_l or "<html" in head_l or "<title>sorry" in head_l:
+        return [], "html_error"
+    if trimmed.startswith("{"):
+        try:
+            obj = json.loads(trimmed)
+        except Exception:
+            return [], "invalid_json"
+        if isinstance(obj, dict) and isinstance(obj.get("events"), list):
+            return parse_json3_to_extracted_cues(obj, default_lang=default_lang), "json3"
+        if isinstance(obj, dict) and isinstance(obj.get("body"), list):
+            cues_b: list[ExtractedCue] = []
+            for b in obj["body"]:
+                if not isinstance(b, dict) or not b.get("content"):
+                    continue
+                ps = float(b.get("from", 0.0))
+                pe = float(b.get("to", ps + 1.5))
+                txt = str(b.get("content") or "").replace("\n", " ").strip()
+                if txt and pe > ps:
+                    cues_b.append(
+                        ExtractedCue(
+                            pts_start=round(ps, 3),
+                            pts_end=round(max(pe, ps + 0.25), 3),
+                            text=txt,
+                            lang=default_lang,
+                            is_music=is_music_lyric_text(txt),
+                        )
+                    )
+            return mark_op_ed_music_cues(cues_b), "json_body"
+        return [], "unknown_json"
+    if trimmed.startswith("<"):
+        cues_x = parse_timedtext_xml_to_extracted_cues(trimmed, default_lang=default_lang)
+        return cues_x, "xml" if cues_x else "unknown_xml"
+    if trimmed.startswith("WEBVTT") or "-->" in trimmed:
+        cues_v: list[ExtractedCue] = []
+        for blk in re.split(r"\r?\n\r?\n+", trimmed):
+            lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+            if not lines or re.match(r"^(WEBVTT|NOTE|STYLE)", lines[0], re.IGNORECASE):
+                continue
+            m_ts = None
+            ts_idx = -1
+            for i, ln in enumerate(lines[:3]):
+                m_ts = _VTT_TS_RE.search(ln)
+                if m_ts:
+                    ts_idx = i
+                    break
+            if not m_ts:
+                continue
+            ps = (int(m_ts.group(1) or 0) * 3600) + int(m_ts.group(2)) * 60 + int(m_ts.group(3)) + int(m_ts.group(4)) / 1000.0
+            pe = (int(m_ts.group(5) or 0) * 3600) + int(m_ts.group(6)) * 60 + int(m_ts.group(7)) + int(m_ts.group(8)) / 1000.0
+            raw_body = " ".join(lines[ts_idx + 1 :]).strip()
+            raw_body = re.sub(r"<[^>]+>", "", raw_body).strip()
+            if not raw_body or pe <= ps + 0.05:
+                continue
+            is_music = is_music_lyric_text(raw_body)
+            body, inline_cue = extract_sdh_inline_cue(raw_body)
+            if not body or not re.search(r"\w", body, re.UNICODE):
+                continue
+            cues_v.append(
+                ExtractedCue(
+                    pts_start=round(ps, 3),
+                    pts_end=round(max(pe, ps + 0.25), 3),
+                    text=body,
+                    lang=default_lang,
+                    inline_cue=inline_cue,
+                    is_music=is_music,
+                )
+            )
+        return mark_op_ed_music_cues(cues_v), "vtt" if cues_v else "empty_vtt"
+    return [], "unknown"
 
 
 async def fetch_youtube_innertube_bundle(
@@ -493,14 +604,18 @@ async def fetch_youtube_innertube_bundle(
             trk_lang = str(chosen_trk.get("languageCode") or "auto").lower().split("-")[0]
             res.source_lang = trk_lang or "auto"
 
-            r_sub = await client.get(json3_url)
-            body_txt = (r_sub.text or "").strip()
-            if r_sub.status_code == 200 and body_txt.startswith("{"):
-                res.cues = parse_json3_to_extracted_cues(body_txt, default_lang=res.source_lang)
-                res.timeline_source = "innertube_json3"
-            elif r_sub.status_code == 200 and body_txt.startswith("<"):
-                res.cues = parse_timedtext_xml_to_extracted_cues(body_txt, default_lang=res.source_lang)
-                res.timeline_source = "innertube_xml"
+            try:
+                r_sub = await client.get(json3_url)
+                res.caption_http_status = int(r_sub.status_code)
+                body_txt = (r_sub.text or "").strip()
+            except httpx.HTTPError as exc:
+                res.caption_http_status = int(getattr(getattr(exc, "response", None), "status_code", 0) or 0)
+                body_txt = ""
+            if res.caption_http_status == 200 and body_txt:
+                parsed_cues, parsed_fmt = parse_caption_payload_to_extracted_cues(body_txt, default_lang=res.source_lang)
+                if parsed_cues:
+                    res.cues = parsed_cues
+                    res.timeline_source = f"innertube_{parsed_fmt}"
             if res.cues and detect_native_vietnamese_media(
                 [c.text for c in res.cues[:20]], title=res.title, lang_hint=res.source_lang
             ):

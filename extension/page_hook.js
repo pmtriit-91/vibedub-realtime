@@ -253,6 +253,107 @@
     return { isMediaPlaylist: segments.length > 0, encrypted, segments };
   }
 
+  /**
+   * Rewrite any existing `fmt=...` query parameter (e.g. `fmt=srv3`) to `fmt=json3`,
+   * or append `&fmt=json3` / `?fmt=json3` cleanly without duplicating `fmt=`.
+   */
+  function rewriteTimedtextFmtJson3(baseUrl) {
+    if (!baseUrl || typeof baseUrl !== "string") return "";
+    if (/([?&])fmt=[^&]*/i.test(baseUrl)) {
+      return baseUrl.replace(/([?&])fmt=[^&]*/i, "$1fmt=json3");
+    }
+    return baseUrl.includes("?") ? `${baseUrl}&fmt=json3` : `${baseUrl}?fmt=json3`;
+  }
+
+  /**
+   * Exact JS mirror of Python `select_youtube_caption_track`:
+   * - Skips auto-translated `tlang=` tracks.
+   * - Detects native Vietnamese videos (`a.vi` ASR or VI-only tracks) -> `{ track: null, isNativeVi: true }`.
+   * - Prefers manual original-language track matching ASR spoken language, else manual priority (`ja/zh/ru/en/ko`), else ASR.
+   */
+  function selectYouTubeCaptionTrack(captionTracks, preferredLang = "auto") {
+    if (!Array.isArray(captionTracks) || captionTracks.length === 0) {
+      return { track: null, isNativeVi: false };
+    }
+    const baseLang = (t) => String(t?.languageCode || "").toLowerCase().split("-")[0];
+    const isAsr = (t) =>
+      String(t?.kind || "").toLowerCase() === "asr" || String(t?.vssId || "").startsWith("a.");
+    const hasTlang = (t) => /([?&])tlang=[^&]*/i.test(String(t?.baseUrl || ""));
+
+    const valid = captionTracks.filter((t) => t && typeof t === "object" && !hasTlang(t));
+    if (valid.length === 0) {
+      return { track: null, isNativeVi: false };
+    }
+
+    const pref = String(preferredLang || "auto").toLowerCase().split("-")[0];
+    const asrTracks = valid.filter(isAsr);
+    if (asrTracks.length > 0 && asrTracks.every((t) => baseLang(t) === "vi")) {
+      if (!pref || pref === "auto" || pref === "vi") {
+        return { track: null, isNativeVi: true };
+      }
+    }
+    if (valid.every((t) => baseLang(t) === "vi")) {
+      return { track: null, isNativeVi: true };
+    }
+
+    const foreign = valid.filter((t) => baseLang(t) !== "vi" && t.baseUrl);
+    if (foreign.length === 0) {
+      return { track: null, isNativeVi: valid.every((t) => baseLang(t) === "vi") };
+    }
+
+    if (pref && pref !== "auto") {
+      const exact = foreign.filter((t) => baseLang(t) === pref);
+      if (exact.length > 0) {
+        exact.sort((a, b) => (isAsr(a) ? 1 : 0) - (isAsr(b) ? 1 : 0));
+        return { track: exact[0], isNativeVi: false };
+      }
+    }
+
+    const asrOrigLang = asrTracks.length > 0 ? baseLang(asrTracks[0]) : "";
+    if (asrOrigLang && asrOrigLang !== "vi") {
+      const sameManual = foreign.filter((t) => baseLang(t) === asrOrigLang && !isAsr(t));
+      if (sameManual.length > 0) return { track: sameManual[0], isNativeVi: false };
+      const sameAny = foreign.filter((t) => baseLang(t) === asrOrigLang);
+      if (sameAny.length > 0) return { track: sameAny[0], isNativeVi: false };
+    }
+
+    const langPriority = { ja: 0, zh: 1, ru: 2, en: 3, ko: 4 };
+    foreign.sort((a, b) => {
+      const asrDiff = (isAsr(a) ? 1 : 0) - (isAsr(b) ? 1 : 0);
+      if (asrDiff !== 0) return asrDiff;
+      const pa = Object.prototype.hasOwnProperty.call(langPriority, baseLang(a)) ? langPriority[baseLang(a)] : 9;
+      const pb = Object.prototype.hasOwnProperty.call(langPriority, baseLang(b)) ? langPriority[baseLang(b)] : 9;
+      return pa - pb;
+    });
+    return { track: foreign[0], isNativeVi: false };
+  }
+
+  /**
+   * Validate a fetched subtitle payload and reject HTML 429/Sorry error pages.
+   */
+  function isValidSubtitleText(text) {
+    if (!text || typeof text !== "string") return false;
+    const trimmed = text.trim();
+    if (trimmed.length < 12 || trimmed.length > 2000000) return false;
+    const head = trimmed.slice(0, 300).toLowerCase();
+    if (head.includes("<!doctype html") || head.includes("<html") || head.includes("<title>sorry")) {
+      return false;
+    }
+    if (trimmed.startsWith("WEBVTT") || trimmed.includes("-->")) return true;
+    if (trimmed.startsWith("{")) {
+      try {
+        const obj = JSON.parse(trimmed);
+        return Array.isArray(obj.events) || Array.isArray(obj.body);
+      } catch (_) {
+        return false;
+      }
+    }
+    if (trimmed.startsWith("<") && (/<timedtext\b/i.test(head) || /<transcript\b/i.test(head))) {
+      return trimmed.includes("<p ") || trimmed.includes("<text ");
+    }
+    return false;
+  }
+
   // Export pure algorithms for automated Node.js unit verification
   if (typeof globalThis !== "undefined") {
     globalThis.__vibedubPageHookExports = {
@@ -263,6 +364,9 @@
       stripFakeTsHeader,
       parseM3u8Subtitles,
       parseM3u8MediaSegments,
+      rewriteTimedtextFmtJson3,
+      selectYouTubeCaptionTrack,
+      isValidSubtitleText,
     };
   }
 
@@ -282,6 +386,7 @@
   const prefetchedHlsSegUrls = new Set();
   let lastAdState = false;
   let lastActiveVideoKey = "";
+  let lastSubtitlePayload = null;
 
   function emitToContent(eventType, detail) {
     window.postMessage({ ns: MSG_NS, eventType, detail }, "*");
@@ -344,6 +449,7 @@
   }
 
   // Allow content script to request replay of 0..25s pre-buffered MSE segments on Play/reconnect (F08)
+  // and relay authenticated caption fetches when backend Python hits HTTP 429 on shared IPs.
   window.addEventListener("message", (evt) => {
     if (evt.source !== window || !evt.data || evt.data.ns !== CTRL_NS) return;
     if (evt.data.cmd === "flush_mse_ring") {
@@ -352,7 +458,9 @@
         emitToContent("mse_audio_segment", seg);
       }
     } else if (evt.data.cmd === "probe_active_media") {
-      probeActivePlatformMedia(true);
+      probeActivePlatformMedia(true, evt.data.preferred_lang || "auto");
+    } else if (evt.data.cmd === "fetch_caption_url" && evt.data.url) {
+      handleRelayCaptionFetch(evt.data);
     }
   });
 
@@ -467,19 +575,27 @@
     return url.toLowerCase().includes(".m3u8");
   }
 
-  function handleSubtitleBody(url, text, langHint) {
+  function handleSubtitleBody(url, text, langHint, mediaKey = "", extra = {}) {
     if (syncAdGuard()) return;
-    if (!text || text.length < 12 || text.length > 2000000) return;
+    if (!isValidSubtitleText(text)) return;
     const trimmed = text.trim();
+    const mk = mediaKey || "";
+    const emitSub = (payload) => {
+      if (mk && payload.raw) {
+        lastSubtitlePayload = { ...payload };
+      }
+      emitToContent("subtitle_payload", { ...payload, ...extra });
+    };
+
     if (trimmed.startsWith("WEBVTT") || trimmed.includes("-->")) {
-      emitToContent("subtitle_payload", { format: "vtt", url, raw: trimmed, lang: langHint || "auto" });
+      emitSub({ format: "vtt", url, raw: trimmed, lang: langHint || "auto", media_key: mk });
       return;
     }
     if (trimmed.startsWith("{")) {
       try {
         const obj = JSON.parse(trimmed);
         if (Array.isArray(obj.events)) {
-          emitToContent("subtitle_payload", { format: "json3", url, raw: trimmed, lang: langHint || "auto" });
+          emitSub({ format: "json3", url, raw: trimmed, lang: langHint || "auto", media_key: mk });
         } else if (Array.isArray(obj.body)) {
           const cues = obj.body
             .filter((b) => b && b.content)
@@ -489,18 +605,24 @@
               text: String(b.content).trim(),
             }));
           if (cues.length > 0) {
-            emitToContent("subtitle_payload", { format: "cues", url, cues, lang: langHint || "zh" });
+            emitSub({ format: "cues", url, cues, lang: langHint || "zh", media_key: mk });
           }
         }
       } catch (_) {}
+      return;
+    }
+    if (trimmed.startsWith("<")) {
+      emitSub({ format: "xml", url, raw: trimmed, lang: langHint || "auto", media_key: mk });
     }
   }
 
-  async function fetchSubtitleUrlInPage(subUrl, langHint) {
-    if (!subUrl || typeof origFetch !== "function") return;
+  async function fetchSubtitleUrlInPage(subUrl, langHint, opts = {}) {
+    if (!subUrl || typeof origFetch !== "function") return false;
+    const mediaKey = opts.mediaKey || "";
+    const extra = opts.extra || {};
     try {
       const resp = await origFetch.call(window, subUrl, { credentials: "include" });
-      if (!resp.ok) return;
+      if (!resp.ok) return false;
       const txt = await resp.text();
       if (txt.includes("#EXTM3U") && !txt.includes("WEBVTT")) {
         // Sub-playlist pointing to segmented .vtt chunks: fetch first few segments
@@ -520,24 +642,126 @@
             }
           } catch (_) {}
         }
-        handleSubtitleBody(subUrl, mergedVtt, langHint);
-      } else {
-        handleSubtitleBody(subUrl, txt, langHint);
+        handleSubtitleBody(subUrl, mergedVtt, langHint, mediaKey, extra);
+        return isValidSubtitleText(mergedVtt);
       }
-    } catch (_) {}
+      if (!isValidSubtitleText(txt)) return false;
+      handleSubtitleBody(subUrl, txt, langHint, mediaKey, extra);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
-  async function probeYouTubeActiveMedia(force) {
+  function getActiveYouTubePlayerResponse() {
+    const urlVid =
+      new URLSearchParams(location.search).get("v") ||
+      ((location.pathname.match(/\/(?:shorts|embed|live)\/([A-Za-z0-9_-]{11})/) || [])[1] || "");
+    const player = document.getElementById("movie_player");
+    const playerPr = player && typeof player.getPlayerResponse === "function" ? player.getPlayerResponse() : null;
+    const initPr = window.ytInitialPlayerResponse || null;
+    const pr =
+      playerPr && (!urlVid || playerPr?.videoDetails?.videoId === urlVid)
+        ? playerPr
+        : initPr && (!urlVid || initPr?.videoDetails?.videoId === urlVid)
+          ? initPr
+          : playerPr || null;
+    return { pr, urlVid };
+  }
+
+  async function handleRelayCaptionFetch(req) {
+    const reqId = String(req?.req_id || "");
+    const targetUrl = String(req?.url || "");
+    const mediaKey = String(req?.media_key || "");
+    const sourceLang = String(req?.source_lang || "auto");
+
+    const emitResult = (ok, status, usedUrl, body, lang) => {
+      emitToContent("caption_url_result", {
+        req_id: reqId,
+        ok: !!ok,
+        status: Number(status || 0),
+        url: usedUrl || targetUrl,
+        media_key: mediaKey,
+        source_lang: lang || sourceLang,
+        body: body || "",
+      });
+    };
+
+    if (typeof origFetch !== "function") {
+      emitResult(false, 0, targetUrl, "", sourceLang);
+      return;
+    }
+
+    // 1. Reuse already-fetched authenticated payload for this exact video immediately (0ms!)
+    if (mediaKey && lastSubtitlePayload && lastSubtitlePayload.media_key === mediaKey && lastSubtitlePayload.raw) {
+      emitResult(
+        true,
+        200,
+        lastSubtitlePayload.url || targetUrl,
+        lastSubtitlePayload.raw,
+        lastSubtitlePayload.lang || sourceLang
+      );
+      return;
+    }
+
+    // 2. Fetch the exact backend-relayed caption_url via real Chrome cookies & TLS
+    let lastStatus = 0;
+    if (targetUrl) {
+      try {
+        const resp = await origFetch.call(window, targetUrl, { credentials: "include" });
+        lastStatus = resp.status || 0;
+        if (resp.ok) {
+          const txt = await resp.text();
+          if (isValidSubtitleText(txt)) {
+            handleSubtitleBody(targetUrl, txt, sourceLang, mediaKey, { relay_only: true });
+            emitResult(true, lastStatus, targetUrl, txt, sourceLang);
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 3. Fallback on YouTube: fetch fresh in-page WEB captionTrack from `movie_player.getPlayerResponse()`
+    try {
+      const host = location.hostname || "";
+      if (host.includes("youtube.com") || host.includes("youtu.be")) {
+        const { pr } = getActiveYouTubePlayerResponse();
+        const vid = pr?.videoDetails?.videoId || "";
+        const expectedVid = mediaKey.startsWith("yt:") ? mediaKey.slice(3) : "";
+        if (vid && (!expectedVid || vid === expectedVid)) {
+          const tracks = pr?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+          const sel = selectYouTubeCaptionTrack(tracks, sourceLang || "auto");
+          if (!sel.isNativeVi && sel.track && sel.track.baseUrl) {
+            const pageSubUrl = rewriteTimedtextFmtJson3(sel.track.baseUrl);
+            if (pageSubUrl && pageSubUrl !== targetUrl) {
+              const r2 = await origFetch.call(window, pageSubUrl, { credentials: "include" });
+              lastStatus = r2.status || lastStatus;
+              if (r2.ok) {
+                const txt2 = await r2.text();
+                if (isValidSubtitleText(txt2)) {
+                  const lang2 =
+                    String(sel.track.languageCode || sourceLang || "auto").toLowerCase().split("-")[0] || "auto";
+                  handleSubtitleBody(pageSubUrl, txt2, lang2, mediaKey, { relay_only: true });
+                  emitResult(true, lastStatus, pageSubUrl, txt2, lang2);
+                  return;
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    emitResult(false, lastStatus, targetUrl, "", sourceLang);
+  }
+
+  async function probeYouTubeActiveMedia(force, preferredLang = "auto") {
     try {
       const host = location.hostname || "";
       if (!host.includes("youtube.com") && !host.includes("youtu.be")) return;
-      const player = document.getElementById("movie_player");
-      const pr =
-        (player && typeof player.getPlayerResponse === "function" ? player.getPlayerResponse() : null) ||
-        window.ytInitialPlayerResponse ||
-        null;
+      const { pr, urlVid } = getActiveYouTubePlayerResponse();
       const vd = pr && pr.videoDetails ? pr.videoDetails : null;
-      const videoId = (vd && vd.videoId) || new URLSearchParams(location.search).get("v") || "";
+      const videoId = (vd && vd.videoId) || urlVid || "";
       if (!videoId) return;
       const key = `yt:${videoId}`;
       if (!force && key === lastActiveVideoKey) return;
@@ -548,25 +772,36 @@
           ? pr.captions.playerCaptionsTracklistRenderer.captionTracks || []
           : [];
 
+      const sel = selectYouTubeCaptionTrack(tracks, preferredLang || "auto");
+      const detectedLang = sel.isNativeVi
+        ? "vi"
+        : sel.track
+          ? String(sel.track.languageCode || "auto").toLowerCase().split("-")[0] || "auto"
+          : "auto";
+
       emitToContent("active_media_info", {
         platform: "youtube",
         video_id: videoId,
+        media_key: key,
         media_url: `https://www.youtube.com/watch?v=${videoId}`,
         title: (vd && vd.title) || document.title || "",
         duration_s: Number((vd && vd.lengthSeconds) || 0),
         caption_tracks_count: tracks.length,
+        is_native_vi: sel.isNativeVi,
+        source_lang: detectedLang,
       });
 
-      // Also proactively fetch non-VI caption track in-page with YouTube cookies (`&fmt=json3`) even if CC is OFF!
-      if (tracks.length > 0 && typeof origFetch === "function") {
-        const nonVi = tracks.filter((t) => !String(t.languageCode || "").toLowerCase().startsWith("vi"));
-        const manual = nonVi.find((t) => t.kind !== "asr");
-        const picked = manual || nonVi[0];
-        if (picked && picked.baseUrl) {
-          const u = picked.baseUrl.includes("fmt=")
-            ? picked.baseUrl.replace(/fmt=[^&]+/, "fmt=json3")
-            : `${picked.baseUrl}&fmt=json3`;
-          fetchSubtitleUrlInPage(u, String(picked.languageCode || "auto").split("-")[0]);
+      if (sel.isNativeVi) {
+        return;
+      }
+
+      // Browser-First authenticated caption fetch (`credentials: "include"`) — zero CC click & zero backend 429!
+      if (sel.track && sel.track.baseUrl && typeof origFetch === "function") {
+        const u = rewriteTimedtextFmtJson3(sel.track.baseUrl);
+        if (lastSubtitlePayload && lastSubtitlePayload.media_key === key && lastSubtitlePayload.raw) {
+          emitToContent("subtitle_payload", lastSubtitlePayload);
+        } else {
+          fetchSubtitleUrlInPage(u, detectedLang, { mediaKey: key });
         }
       }
     } catch (_) {}
@@ -620,9 +855,9 @@
     } catch (_) {}
   }
 
-  function probeActivePlatformMedia(force = false) {
+  function probeActivePlatformMedia(force = false, preferredLang = "auto") {
     if (syncAdGuard()) return;
-    probeYouTubeActiveMedia(force);
+    probeYouTubeActiveMedia(force, preferredLang);
     probeBilibiliActiveMedia(force);
     probeVkActiveMedia(force);
   }
@@ -632,6 +867,7 @@
   window.addEventListener("yt-navigate-finish", () => {
     prePlayRing.length = 0;
     lastActiveVideoKey = "";
+    lastSubtitlePayload = null;
     setTimeout(() => probeActivePlatformMedia(true), 600);
   });
 

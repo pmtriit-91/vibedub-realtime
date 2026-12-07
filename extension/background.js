@@ -179,7 +179,7 @@ chrome.runtime.onConnect.addListener((port) => {
       ...msg,
       source_id: sourceId,
       label: `Web: ${(msg.pageTitle || tabTitle).slice(0, 34)}`,
-      source_lang: settings.sourceLang,
+      source_lang: msg.source_lang && msg.source_lang !== "auto" ? msg.source_lang : settings.sourceLang,
     };
     const serialized = JSON.stringify(enriched);
     if (ws && ws.readyState === WebSocket.OPEN) {
