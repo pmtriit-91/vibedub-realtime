@@ -1120,6 +1120,7 @@ async def ws_web_lookahead(ws: WebSocket):
                                     "ok": True,
                                     "media_key": mk_in,
                                     "title": str(data.get("title") or ""),
+                                    "native_vi_passthrough": False,
                                     "timeline_source": "vod_sqlite_db",
                                     "caption_http_status": 200,
                                     "total_cues": len(existing_vod),
@@ -1160,7 +1161,14 @@ async def ws_web_lookahead(ws: WebSocket):
                             ext_ws = state.web_ext_clients.get(source_key)
                             if ext_ws is not None:
                                 await ext_ws.send_text(
-                                    json.dumps({"type": "active_ingest_status", **res}, ensure_ascii=False)
+                                    json.dumps(
+                                        {
+                                            "type": "active_ingest_status",
+                                            "native_vi_passthrough": bool(res.get("native_vi_passthrough", False)),
+                                            **res,
+                                        },
+                                        ensure_ascii=False,
+                                    )
                                 )
                         except asyncio.CancelledError:
                             pass

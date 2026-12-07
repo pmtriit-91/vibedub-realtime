@@ -1393,8 +1393,10 @@ async def test_8_regression_hardening_integration():
                 # 5I. FastAPI `/ws/web-lookahead`: `active_media_info` Native-VI fast-path & DB-First SQLite fast-path!
                 orig_ready = srv.state.pipeline._ready
                 orig_srv_cache = srv.state.lookahead.dub_cache
+                orig_src_lang = srv.state.config.source_lang
                 srv.state.pipeline._ready = True
                 srv.state.lookahead.dub_cache = db
+                srv.state.config.source_lang = "auto"
                 try:
                     ws_rel.send_text(
                         json.dumps(
@@ -1446,10 +1448,12 @@ async def test_8_regression_hardening_integration():
                             db_ack = m_d
                             break
                     assert db_ack is not None and db_ack["ok"] is True and db_ack["timeline_source"] == "vod_sqlite_db"
+                    assert db_ack["native_vi_passthrough"] is False
                     assert db_ack["replayed_ready"] >= 1
                 finally:
                     srv.state.pipeline._ready = orig_ready
                     srv.state.lookahead.dub_cache = orig_srv_cache
+                    srv.state.config.source_lang = orig_src_lang
         finally:
             la_mod.fetch_youtube_innertube_bundle = orig_fb
             la_mod.fetch_youtube_audio_slice_pcm16k = orig_fs
