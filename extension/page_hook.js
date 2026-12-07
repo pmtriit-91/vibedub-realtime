@@ -173,12 +173,16 @@
    * Strip fake PNG/JPG/GIF wrapper bytes prepended before MPEG-TS `0x47` 188-byte sync packets (F01!).
    */
   function stripFakeTsHeader(u8) {
-    if (!u8 || u8.length < 380) return u8;
+    if (!u8 || u8.length < 376) return u8;
     if (u8[0] === 0x47 && u8[188] === 0x47) return u8;
-    const lim = Math.min(u8.length - 377, 8192);
-    for (let i = 1; i < lim; i++) {
-      if (u8[i] === 0x47 && u8[i + 188] === 0x47 && u8[i + 376] === 0x47) {
-        return u8.subarray(i);
+    const lim = Math.min(u8.length - 376, 8192);
+    for (let i = 1; i <= lim; i++) {
+      if (u8[i] === 0x47 && u8[i + 188] === 0x47) {
+        if (i + 376 < u8.length) {
+          if (u8[i + 376] === 0x47) return u8.subarray(i);
+        } else {
+          return u8.subarray(i);
+        }
       }
     }
     return u8;
@@ -213,6 +217,42 @@
     return tracks;
   }
 
+  /**
+   * Parse HLS Media Playlist (`#EXTINF:` segments) into timed URL entries (F01 in-page `.ts`/fake-`.png` prefetch).
+   */
+  function parseM3u8MediaSegments(manifestText, baseUrl) {
+    const segments = [];
+    if (!manifestText || typeof manifestText !== "string") {
+      return { isMediaPlaylist: false, encrypted: false, segments };
+    }
+    const lines = manifestText.split(/\r?\n/).map((l) => l.trim());
+    let encrypted = false;
+    let pendingDur = null;
+    let cursorS = 0.0;
+    for (const line of lines) {
+      if (!line) continue;
+      if (line.startsWith("#EXT-X-KEY:") && !/METHOD=NONE/i.test(line)) {
+        encrypted = true;
+      } else if (line.startsWith("#EXTINF:")) {
+        const m = line.match(/^#EXTINF:\s*([0-9]+(?:\.[0-9]+)?)/);
+        if (m) pendingDur = parseFloat(m[1]);
+      } else if (!line.startsWith("#") && pendingDur !== null && Number.isFinite(pendingDur) && pendingDur > 0) {
+        let resolved = line;
+        try {
+          if (baseUrl && typeof URL !== "undefined") {
+            resolved = new URL(line, baseUrl).href;
+          }
+        } catch (_) {}
+        const ptsStart = Number(cursorS.toFixed(3));
+        const ptsEnd = Number((cursorS + pendingDur).toFixed(3));
+        segments.push({ url: resolved, duration: pendingDur, pts_start: ptsStart, pts_end: ptsEnd });
+        cursorS += pendingDur;
+        pendingDur = null;
+      }
+    }
+    return { isMediaPlaylist: segments.length > 0, encrypted, segments };
+  }
+
   // Export pure algorithms for automated Node.js unit verification
   if (typeof globalThis !== "undefined") {
     globalThis.__vibedubPageHookExports = {
@@ -222,6 +262,7 @@
       diffTimeRanges,
       stripFakeTsHeader,
       parseM3u8Subtitles,
+      parseM3u8MediaSegments,
     };
   }
 
@@ -238,6 +279,7 @@
 
   // F08: Ring buffer retaining pre-buffered MSE segments (0..25s) before Play / port ready
   const prePlayRing = [];
+  const prefetchedHlsSegUrls = new Set();
   let lastAdState = false;
   let lastActiveVideoKey = "";
 
@@ -593,6 +635,55 @@
     setTimeout(() => probeActivePlatformMedia(true), 600);
   });
 
+  async function prefetchHlsMediaSegmentsInPage(manifestText, baseUrl) {
+    if (syncAdGuard() || typeof origFetch !== "function") return;
+    const parsed = parseM3u8MediaSegments(manifestText, baseUrl);
+    if (!parsed.isMediaPlaylist || parsed.encrypted || parsed.segments.length === 0) return;
+
+    const vid = document.querySelector("video");
+    const curT = vid && Number.isFinite(vid.currentTime) ? vid.currentTime : 0;
+    const upcoming = parsed.segments
+      .filter((s) => s.pts_end >= curT - 0.5 && s.pts_start <= curT + 30.0)
+      .slice(0, 6);
+
+    for (const seg of upcoming) {
+      if (syncAdGuard()) return;
+      if (prefetchedHlsSegUrls.has(seg.url)) continue;
+      prefetchedHlsSegUrls.add(seg.url);
+      if (prefetchedHlsSegUrls.size > 300) prefetchedHlsSegUrls.clear();
+      try {
+        const r = await origFetch.call(window, seg.url, { credentials: "include" });
+        if (!r.ok) continue;
+        const buf = await r.arrayBuffer();
+        if (!buf || buf.byteLength < 188 || buf.byteLength > MAX_SEG_BYTES) continue;
+        // Strip fake `.png`/`.jpg`/`.gif` headers prepended before MPEG-TS `0x47` sync byte (F01)!
+        const cleanU8 = stripFakeTsHeader(new Uint8Array(buf));
+        if (!cleanU8 || cleanU8.byteLength < 188 || cleanU8.byteLength > MAX_SEG_BYTES) continue;
+        pushToRingAndEmit({
+          mime: "video/mp2t",
+          pts_start: seg.pts_start,
+          pts_end: seg.pts_end,
+          data_b64: arrayBufferToBase64(cleanU8),
+        });
+      } catch (_) {}
+    }
+  }
+
+  function handleM3u8Manifest(reqUrl, txt) {
+    if (!txt || typeof txt !== "string") return;
+    const tracks = parseM3u8Subtitles(txt, reqUrl);
+    if (tracks.length > 0) {
+      emitToContent("hls_manifest", { base_url: reqUrl, manifest: txt, tracks });
+      const nonVi = tracks.find((t) => !t.lang.startsWith("vi")) || tracks[0];
+      if (nonVi && nonVi.url) {
+        fetchSubtitleUrlInPage(nonVi.url, nonVi.lang);
+      }
+    }
+    if (txt.includes("#EXTINF:")) {
+      prefetchHlsMediaSegmentsInPage(txt, reqUrl);
+    }
+  }
+
   if (typeof origFetch === "function") {
     window.fetch = async function (...args) {
       const resp = await origFetch.apply(this, args);
@@ -605,14 +696,7 @@
         } else if (looksLikeM3u8Url(reqUrl)) {
           const clone = resp.clone();
           const txt = await clone.text();
-          const tracks = parseM3u8Subtitles(txt, reqUrl);
-          if (tracks.length > 0) {
-            emitToContent("hls_manifest", { base_url: reqUrl, manifest: txt, tracks });
-            const nonVi = tracks.find((t) => !t.lang.startsWith("vi")) || tracks[0];
-            if (nonVi && nonVi.url) {
-              fetchSubtitleUrlInPage(nonVi.url, nonVi.lang);
-            }
-          }
+          handleM3u8Manifest(reqUrl, txt);
         }
       } catch (_) {}
       return resp;
@@ -627,14 +711,7 @@
         if (looksLikeSubtitleUrl(this.__vibedubUrl) && typeof this.responseText === "string") {
           handleSubtitleBody(this.__vibedubUrl, this.responseText);
         } else if (looksLikeM3u8Url(this.__vibedubUrl) && typeof this.responseText === "string") {
-          const tracks = parseM3u8Subtitles(this.responseText, this.__vibedubUrl);
-          if (tracks.length > 0) {
-            emitToContent("hls_manifest", { base_url: this.__vibedubUrl, manifest: this.responseText, tracks });
-            const nonVi = tracks.find((t) => !t.lang.startsWith("vi")) || tracks[0];
-            if (nonVi && nonVi.url) {
-              fetchSubtitleUrlInPage(nonVi.url, nonVi.lang);
-            }
-          }
+          handleM3u8Manifest(this.__vibedubUrl, this.responseText);
         }
       } catch (_) {}
     });

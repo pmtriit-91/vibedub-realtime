@@ -22,6 +22,7 @@ from .dub_cache import (
     VODMediaRecord,
     VODSegmentRecord,
     build_segment_key,
+    encode_ref_codes_blob,
     normalize_media_key,
     quantize_speed_bucket,
 )
@@ -73,6 +74,7 @@ class SubCue:
     inline_cue: str = ""
     is_music: bool = False
     is_inner_monologue: bool = False
+    seg_index: int = -1
 
 
 @dataclass
@@ -757,9 +759,8 @@ def scan_utterances_with_pts(
         if tail is not None:
             emitted.append(tail)
     elif carry_tail_out is not None:
-        carry = vad.extract_carry_tail()
-        if carry is not None:
-            start_samp, carry_pcm = carry
+        carry_pcm, start_samp = vad.extract_carry_tail()
+        if carry_pcm.size > 0:
             carry_pts = pts_offset_s + (start_samp / sr)
             carry_tail_out.append((carry_pts, carry_pcm))
 
@@ -1095,6 +1096,7 @@ class LookaheadEngine:
         dispatch_locally: bool = True,
         priority: PriorityLevel = PriorityLevel.P0_URGENT,
         vod_mode: bool = True,
+        contiguous_stream: bool = False,
     ) -> asyncio.Task:
         dur_s = max(len(pcm_16k) / 16000.0, 0.5)
         win_start = float(pts_offset_s)
@@ -1117,6 +1119,7 @@ class LookaheadEngine:
                     source_lang=source_lang,
                     dispatch_locally=dispatch_locally,
                     vod_mode=vod_mode,
+                    contiguous_stream=contiguous_stream,
                     _job_id=jid,
                 )
             except asyncio.CancelledError:
@@ -1216,11 +1219,42 @@ class LookaheadEngine:
         5. Dispatches P0 Urgent (`[playhead .. playhead + 22s]`) immediately + queues P1 Near (`[+22..+65s]`).
         """
         bundle = await fetch_youtube_innertube_bundle(video_id_or_url, preferred_lang=preferred_lang)
-        if bundle is None or not bundle.cues:
-            return {"ok": False, "reason": "no_innertube_captions", "video": video_id_or_url}
+        if bundle is None:
+            return {"ok": False, "reason": "no_innertube_response", "video": video_id_or_url}
 
-        media_key = bundle.media_key or normalize_media_key(video_id_or_url, source_id)
+        media_key = (
+            getattr(bundle, "media_key", "")
+            or (f"yt:{bundle.video_id}" if bundle.video_id else "")
+            or normalize_media_key(video_id_or_url, source_id)
+        )
+        canonical_url = (
+            getattr(bundle, "canonical_url", "")
+            or (f"https://www.youtube.com/watch?v={bundle.video_id}" if bundle.video_id else video_id_or_url)
+        )
         self._activate_media_pin(media_key)
+
+        if bundle.is_native_vi and not bundle.cues:
+            self.prepass_media_context(
+                media_key=media_key,
+                texts=[bundle.title] if bundle.title else [],
+                canonical_url=canonical_url,
+                title=bundle.title,
+                duration_s=bundle.duration_s,
+                source_lang="vi",
+                timeline_source="innertube_native_vi",
+                is_native_vi=True,
+            )
+            return {
+                "ok": True,
+                "media_key": media_key,
+                "title": bundle.title,
+                "native_vi_passthrough": True,
+                "total_cues": 0,
+                "first_cue_pts_s": None,
+            }
+
+        if not bundle.cues:
+            return {"ok": False, "reason": "no_innertube_captions", "media_key": media_key, "video": video_id_or_url}
 
         raw_sub_cues = [
             SubCue(
@@ -1254,25 +1288,33 @@ class LookaheadEngine:
             for c in stitched
         ]
         mark_op_ed_music_cues(ext_for_music)
-        for c, em in zip(stitched, ext_for_music):
+        for idx, (c, em) in enumerate(zip(stitched, ext_for_music)):
             c.is_music = em.is_music
+            c.seg_index = idx
 
         # Whole-video immutable context pre-pass & native-VI guard
         all_texts = [c.text for c in stitched if not c.is_music]
         ctx = self.prepass_media_context(
             media_key=media_key,
             texts=all_texts,
-            canonical_url=bundle.canonical_url,
+            canonical_url=canonical_url,
             title=bundle.title,
             duration_s=bundle.duration_s,
             source_lang=bundle.source_lang,
-            timeline_source="innertube_json3",
+            timeline_source=bundle.timeline_source or "innertube_json3",
             is_native_vi=bundle.is_native_vi,
         )
 
-        # Persist full VOD segment table in `CUE_PARSED` (or `MUSIC_PASSTHROUGH` / `NATIVE_VI_PASSTHROUGH`)
+        # Persist full VOD segment table in `CUE_PARSED` (or `MUSIC_PASSTHROUGH` / `NATIVE_VI_PASSTHROUGH`),
+        # preserving any already-synthesized `AUDIO_READY` rows from a previous session!
+        existing_ready = {
+            r.seg_index
+            for r in self.dub_cache.get_vod_segments(media_key, states=["AUDIO_READY"], include_audio=False)
+        }
         vod_rows: list[VODSegmentRecord] = []
         for idx, c in enumerate(stitched):
+            if idx in existing_ready:
+                continue
             nxt_start = stitched[idx + 1].pts_start if idx + 1 < len(stitched) else None
             st_init = (
                 "NATIVE_VI_PASSTHROUGH"
@@ -1294,43 +1336,45 @@ class LookaheadEngine:
                     source_lang=c.lang,
                 )
             )
-        self.dub_cache.upsert_vod_segments(vod_rows)
+        if vod_rows:
+            self.dub_cache.upsert_vod_segments(vod_rows)
 
+        first_spoken = next((c.pts_start for c in stitched if not c.is_music), stitched[0].pts_start)
         if bundle.is_native_vi:
             return {
                 "ok": True,
                 "media_key": media_key,
+                "title": bundle.title,
                 "native_vi_passthrough": True,
                 "total_cues": len(stitched),
+                "first_cue_pts_s": round(first_spoken, 3),
                 "genre_profile": ctx.profile.content_type,
             }
 
-        # Register on-demand audio slice fetcher for future seeks
-        if bundle.audio_url:
+        # Register on-demand audio slice fetcher for future seeks (matching exact `vod_extractor` signature!)
+        if bundle.audio_url or bundle.video_id:
             async def _fetch_slice(s0: float, s1: float) -> np.ndarray:
                 return await fetch_youtube_audio_slice_pcm16k(
-                    bundle.audio_url,
+                    bundle.video_id or video_id_or_url,
                     start_s=s0,
-                    end_s=s1,
-                    bitrate_bps=bundle.audio_bitrate or 48000,
-                    content_length=bundle.audio_content_length,
-                    video_url=bundle.canonical_url,
+                    duration_s=max(s1 - s0, 1.0),
+                    audio_url=bundle.audio_url,
+                    bitrate_bps=bundle.audio_bitrate or 48800,
                 )
 
             self.register_audio_fetcher(media_key, _fetch_slice)
 
         # Fetch Zone-0 reference audio & run 2-stage Mean-Centered Global Cast Clustering
         zone0_start = max(0.0, float(playhead_s) - 2.0)
-        zone0_end = zone0_start + 45.0
+        zone0_dur = 45.0
         zone0_pcm = np.zeros(0, dtype=np.float32)
-        if fetch_zone0_audio and bundle.audio_url:
+        if fetch_zone0_audio and (bundle.audio_url or bundle.video_id):
             zone0_pcm = await fetch_youtube_audio_slice_pcm16k(
-                bundle.audio_url,
+                bundle.video_id or video_id_or_url,
                 start_s=zone0_start,
-                end_s=zone0_end,
-                bitrate_bps=bundle.audio_bitrate or 48000,
-                content_length=bundle.audio_content_length,
-                video_url=bundle.canonical_url,
+                duration_s=zone0_dur,
+                audio_url=bundle.audio_url,
+                bitrate_bps=bundle.audio_bitrate or 48800,
             )
             if len(zone0_pcm) >= 1600:
                 self.store_speaker_audio(source_id, zone0_start, zone0_pcm)
@@ -1341,32 +1385,15 @@ class LookaheadEngine:
                     pcm_offset_s=zone0_start,
                 )
 
-        # Dispatch P0 Urgent ([playhead-1 .. playhead+22s]) immediately & enqueue P1 Near ([+22..+65s])
-        p0_cues = [c for c in stitched if c.pts_end >= (playhead_s - 1.0) and c.pts_start <= (playhead_s + 22.0)][:16]
-        p1_cues = [c for c in stitched if c.pts_start > (playhead_s + 22.0) and c.pts_start <= (playhead_s + 65.0)][:24]
-
-        if p0_cues:
-            self.submit_cues_window(
-                source_id=source_id,
-                source_kind=source_kind,
-                cues=p0_cues,
-                window_pcm_16k=zone0_pcm if len(zone0_pcm) >= 1600 else None,
-                window_pts_offset_s=zone0_start,
-                stitch=False,
-                source_lang=bundle.source_lang,
-                dispatch_locally=dispatch_locally,
-                priority=PriorityLevel.P0_URGENT,
-            )
-        if p1_cues:
-            self.enqueue_priority_cues(
-                source_id=source_id,
-                source_kind=source_kind,
-                cues=p1_cues,
-                priority=PriorityLevel.P1_NEAR,
-                source_lang=bundle.source_lang,
-                dispatch_locally=dispatch_locally,
-                stitch=False,
-            )
+        # Replay already-ready SQLite FLAC segments & dispatch P0 Urgent + P1 Near + P2 Background (+180s horizon)
+        disp = await self.dispatch_vod_window_from_db(
+            source_id=source_id,
+            source_kind=source_kind,
+            playhead_s=playhead_s,
+            window_pcm_16k=zone0_pcm if len(zone0_pcm) >= 1600 else None,
+            window_pts_offset_s=zone0_start,
+            dispatch_locally=dispatch_locally,
+        )
 
         return {
             "ok": True,
@@ -1375,9 +1402,191 @@ class LookaheadEngine:
             "source_lang": bundle.source_lang,
             "genre_profile": ctx.profile.content_type,
             "total_cues": len(stitched),
+            "first_cue_pts_s": round(first_spoken, 3),
+            "replayed_ready": disp["replayed_ready"],
+            "p0_dispatched": disp["p0_dispatched"],
+            "p1_queued": disp["p1_queued"],
+            "p2_queued": disp["p2_queued"],
+            "has_zone0_audio": len(zone0_pcm) >= 1600,
+        }
+
+    async def dispatch_vod_window_from_db(
+        self,
+        source_id: str,
+        source_kind: SourceKind,
+        playhead_s: float,
+        *,
+        window_pcm_16k: Optional[np.ndarray] = None,
+        window_pts_offset_s: float = 0.0,
+        dispatch_locally: bool = False,
+    ) -> dict:
+        """
+        True DB-First VOD Dispatcher (used on initial ingest, seeks, and rolling forward playback):
+        1. Replays any `AUDIO_READY` SQLite `FLAC` rows in `[playhead - 0.5 .. playhead + 30s]` in ~1-3ms!
+        2. Dispatches un-synthesized rows in `[playhead - 0.5 .. playhead + 22s]` immediately as `P0_URGENT`.
+        3. Queues `[+22 .. +65s]` as `P1_NEAR` and `[+65 .. +180s]` (in 20-cue chunks) as `P2_BACKGROUND`,
+           preserving canonical global `seg_index` on every `SubCue`!
+        """
+        lease = self.router.active_lease
+        if lease is None or lease.source_id != source_id or self.is_ad_active(source_id):
+            return {"replayed_ready": 0, "p0_dispatched": 0, "p1_queued": 0, "p2_queued": 0}
+
+        media_key = normalize_media_key(lease.media_ref, source_id)
+        rows = self.dub_cache.get_vod_segments(
+            media_key,
+            start_s=max(0.0, float(playhead_s) - 0.5),
+            end_s=float(playhead_s) + 180.0,
+            include_audio=True,
+        )
+        if not rows:
+            # Cold-open handling: if no cue starts within +180s, check for first upcoming cue anywhere
+            all_ahead = self.dub_cache.get_vod_segments(
+                media_key,
+                start_s=max(0.0, float(playhead_s) - 0.5),
+                include_audio=False,
+            )
+            if not all_ahead:
+                return {"replayed_ready": 0, "p0_dispatched": 0, "p1_queued": 0, "p2_queued": 0}
+            rows = all_ahead[:12]
+
+        eff_epoch = lease.play_epoch
+        replayed = 0
+        p0_cues: list[SubCue] = []
+        p1_cues: list[SubCue] = []
+        p2_cues: list[SubCue] = []
+
+        for r in rows:
+            if self._is_already_covered(source_id, eff_epoch, r.start_s, r.end_s):
+                continue
+            if r.state == "AUDIO_READY" and r.audio_flac and r.start_s <= playhead_s + 30.0:
+                flac_b = bytes(r.audio_flac)
+                wav_b = flac_to_wav_bytes(flac_b)
+                self.pipeline._seq += 1
+                self._seg_counter += 1
+                utt = DubbedUtterance(
+                    seq=self.pipeline._seq,
+                    source_lang=r.source_lang or "auto",
+                    source_text=r.source_text,
+                    vi_text=r.vi_text,
+                    emotion=r.emotion or "neutral",
+                    emotion_vi=EMOTION_LABELS_VI.get(r.emotion or "neutral", "Tự nhiên"),
+                    gender=r.gender or "female",
+                    voice_used=r.voice_used or "vieneu_turbo",
+                    tts_engine=r.engine_used or "vieneu_turbo",
+                    translator_engine="vod_sqlite_db",
+                    wav_bytes=wav_b,
+                    sample_rate=48000,
+                    audio_duration_s=r.audio_dur_s or max(r.end_s - r.start_s, 0.5),
+                    asr_ms=0,
+                    translate_ms=0,
+                    tts_ms=0,
+                    total_ms=0,
+                    timestamp=time.time(),
+                    speaker_id=r.speaker_id or "spk_1",
+                    speaker_name=r.speaker_name or r.raw_speaker_hint or "NV1",
+                    speaker_color=r.speaker_color or "#38bdf8",
+                    speaker_similarity=1.0,
+                    pronoun_pair=r.pronoun_pair or "",
+                )
+                seg = ScheduledDubSegment(
+                    seg_id=f"seg_{self._seg_counter}",
+                    source_id=source_id,
+                    source_kind=source_kind,
+                    play_epoch=eff_epoch,
+                    pts_start=r.start_s,
+                    pts_end=max(r.end_s, r.start_s + utt.audio_duration_s),
+                    wav_bytes=wav_b,
+                    flac_bytes=flac_b,
+                    sample_rate=48000,
+                    duration_s=utt.audio_duration_s,
+                    utterance=utt,
+                    cache_hit=True,
+                    session_id=self._source_session_ids.get(source_id, ""),
+                    seg_index=r.seg_index,
+                    media_key=media_key,
+                )
+                async with self._lock:
+                    self._mark_span_covered(source_id, eff_epoch, r.start_s, r.end_s)
+                    if dispatch_locally:
+                        self._scheduled.append(seg)
+                        self._scheduled.sort(key=lambda s: s.pts_start)
+                if dispatch_locally:
+                    self._wakeup.set()
+                for cb in self._on_segment_ready:
+                    try:
+                        await cb(seg)
+                    except Exception:
+                        pass
+                replayed += 1
+                continue
+
+            if r.state in ("AUDIO_READY", "SYNTHESIZING"):
+                continue
+
+            cue_obj = SubCue(
+                pts_start=r.start_s,
+                pts_end=r.end_s,
+                text=r.source_text,
+                lang=r.source_lang or "auto",
+                raw_speaker_hint=r.raw_speaker_hint,
+                inline_cue=r.inline_cue,
+                is_music=(r.state == "MUSIC_PASSTHROUGH"),
+                seg_index=r.seg_index,
+            )
+            if r.start_s <= playhead_s + 22.0:
+                if len(p0_cues) < 16:
+                    p0_cues.append(cue_obj)
+                else:
+                    p1_cues.append(cue_obj)
+            elif r.start_s <= playhead_s + 65.0:
+                p1_cues.append(cue_obj)
+            else:
+                p2_cues.append(cue_obj)
+
+        # Cold-open: if no cue within +22s, promote first upcoming batch from p1/p2 to P1 so it's ready before playhead arrives
+        if not p0_cues and not p1_cues and p2_cues:
+            p1_cues = p2_cues[:12]
+            p2_cues = p2_cues[12:]
+
+        src_lang = rows[0].source_lang if rows else None
+        if p0_cues:
+            self.submit_cues_window(
+                source_id=source_id,
+                source_kind=source_kind,
+                cues=p0_cues,
+                window_pcm_16k=window_pcm_16k,
+                window_pts_offset_s=window_pts_offset_s,
+                stitch=False,
+                source_lang=src_lang,
+                dispatch_locally=dispatch_locally,
+                priority=PriorityLevel.P0_URGENT,
+            )
+        for i in range(0, len(p1_cues), 20):
+            self.enqueue_priority_cues(
+                source_id=source_id,
+                source_kind=source_kind,
+                cues=p1_cues[i : i + 20],
+                priority=PriorityLevel.P1_NEAR,
+                source_lang=src_lang,
+                dispatch_locally=dispatch_locally,
+                stitch=False,
+            )
+        for i in range(0, len(p2_cues), 20):
+            self.enqueue_priority_cues(
+                source_id=source_id,
+                source_kind=source_kind,
+                cues=p2_cues[i : i + 20],
+                priority=PriorityLevel.P2_BACKGROUND,
+                source_lang=src_lang,
+                dispatch_locally=dispatch_locally,
+                stitch=False,
+            )
+
+        return {
+            "replayed_ready": replayed,
             "p0_dispatched": len(p0_cues),
             "p1_queued": len(p1_cues),
-            "has_zone0_audio": len(zone0_pcm) >= 1600,
+            "p2_queued": len(p2_cues),
         }
 
     async def _run_zone_global_cast_clustering(
@@ -1808,10 +2017,9 @@ class LookaheadEngine:
         fetched_pcm: Optional[np.ndarray] = None
         fetched_offset_s = 0.0
 
-        # Branch A active audio-slice fallback (F10): fetch reference audio for gender/voice matching before locking!
+        # Branch A active audio-slice fallback (F10): fetch or briefly await MSE reference audio before locking gender!
         if (
             window_pcm_16k is None
-            and fetcher is not None
             and self.pipeline.config.voice_mode == "auto_gender"
             and clean_cues
         ):
@@ -1820,7 +2028,7 @@ class LookaheadEngine:
                 for c in clean_cues[:3]
                 if not c.is_music
             )
-            if missing_audio:
+            if missing_audio and fetcher is not None:
                 s0 = max(0.0, min(c.pts_start for c in clean_cues) - 0.5)
                 s1 = min(max(c.pts_end for c in clean_cues) + 0.5, s0 + 35.0)
                 try:
@@ -1830,9 +2038,20 @@ class LookaheadEngine:
                         self.store_speaker_audio(source_id, s0, fetched_pcm)
                 except Exception:
                     fetched_pcm = None
+            elif missing_audio and source_id in self._speaker_audio_cache:
+                # MSE audio stream is active for this tab; wait up to 350ms for matching PTS chunk to arrive
+                deadline = time.monotonic() + 0.35
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                    if any(
+                        len(self._slice_cached_speaker_audio(source_id, c.pts_start, c.pts_end)) >= 1600
+                        for c in clean_cues[:3]
+                        if not c.is_music
+                    ):
+                        break
 
         spans: list[LookaheadSpan] = []
-        for idx, c in enumerate(clean_cues):
+        for c in clean_cues:
             audio_slice = np.zeros(0, dtype=np.float32)
             if window_pcm_16k is not None and len(window_pcm_16k) > 0:
                 s0 = max(int(round((c.pts_start - window_pts_offset_s) * 16000)), 0)
@@ -1857,7 +2076,7 @@ class LookaheadEngine:
                     inline_cue=c.inline_cue,
                     is_music=c.is_music,
                     is_inner_monologue=c.is_inner_monologue,
-                    seg_index=idx,
+                    seg_index=c.seg_index,
                 )
             )
 
@@ -2183,6 +2402,26 @@ class LookaheadEngine:
                         prof.clone_ref_codes = c_codes
                         clone_emb = c_emb
                         clone_codes = c_codes
+                        # Persist Zero-Disk actor voice clone into SQLite `vod_cast` for reuse across seeks/reopens
+                        self.dub_cache.upsert_vod_cast(
+                            [
+                                VODCastRecord(
+                                    media_key=media_key,
+                                    speaker_id=prof.speaker_id,
+                                    display_name=prof.name,
+                                    gender=prof.gender,
+                                    voice_id=prof.voice_id or "",
+                                    pitch_st=prof.pitch_offset_st,
+                                    centroid_f32=prof.centroid.astype(np.float32).tobytes(),
+                                    clone_emb_blob=c_emb.astype(np.float32).tobytes(),
+                                    ref_codes_blob=encode_ref_codes_blob(c_codes),
+                                    golden_ref_flac=prof.golden_ref_flac,
+                                    golden_snr_db=prof.golden_snr_db,
+                                    pronoun_self=prof.pronoun_self,
+                                    pronoun_addr=prof.pronoun_addr,
+                                )
+                            ]
+                        )
                     except Exception:
                         pass
             else:
@@ -2329,6 +2568,19 @@ class LookaheadEngine:
                         pronoun_pair=tr_r.pronoun_pair,
                         quality_score=float(tr_r.quality_score),
                     )
+                    sp_tr = prepared[orig_i][0]
+                    if sp_tr.seg_index >= 0:
+                        self.dub_cache.transition_vod_segment_state(
+                            media_key,
+                            sp_tr.seg_index,
+                            "TRANSLATED",
+                            vi_text=tr_r.vi_text,
+                            speaker_id=b_in.speaker_id,
+                            speaker_name=b_in.speaker_name,
+                            gender=b_in.speaker_gender,
+                            emotion=tr_r.emotion,
+                            pronoun_pair=tr_r.pronoun_pair,
+                        )
             tr_results = [
                 r if r is not None else TranslationResult("", lang_cfg, "", "neutral", "", 0.0, "sqlite_cache")
                 for r in cached_tr_results
@@ -2408,6 +2660,14 @@ class LookaheadEngine:
                 tts_ms = 0
                 is_cache_hit = True
             else:
+                if sp.seg_index >= 0 and not is_provisional:
+                    self.dub_cache.transition_vod_segment_state(
+                        media_key,
+                        sp.seg_index,
+                        "SYNTHESIZING",
+                        vi_text=tr_res.vi_text,
+                        speaker_id=sid,
+                    )
                 tts_res = await self.pipeline.tts.synthesize(
                     vi_text=vi_for_tts,
                     emotion=tr_res.emotion,
@@ -2458,8 +2718,8 @@ class LookaheadEngine:
                         wav_bytes=flac_bytes or wav_bytes,
                     )
 
-                # Update VOD SQLite state machine (`AUDIO_READY` with lossless FLAC)
-                if sp.seg_index >= 0 and actual_engine_matches and (flac_bytes or wav_bytes):
+                # Update VOD SQLite state machine (`AUDIO_READY` with lossless FLAC; never poison with provisional/fallback!)
+                if sp.seg_index >= 0 and (not is_provisional) and actual_engine_matches and (flac_bytes or wav_bytes):
                     self.dub_cache.transition_vod_segment_state(
                         media_key,
                         sp.seg_index,
@@ -2470,6 +2730,11 @@ class LookaheadEngine:
                         voice_used=voice_used,
                         vi_text=tr_res.vi_text,
                         speaker_id=sid,
+                        speaker_name=sname,
+                        speaker_color=scolor,
+                        gender=sgender,
+                        emotion=tr_res.emotion,
+                        pronoun_pair=tr_res.pronoun_pair,
                     )
 
             if self._is_job_aborted(source_id, play_epoch, job_id):
@@ -2550,6 +2815,8 @@ class LookaheadEngine:
                 to_fire: list[tuple[ScheduledDubSegment, float]] = []
 
                 async with self._lock:
+                    # Clear wakeup BEFORE inspecting clocks/queue to eliminate lost-wakeup races!
+                    self._wakeup.clear()
                     now_mono = time.monotonic()
                     remaining: list[ScheduledDubSegment] = []
                     for seg in self._scheduled:
@@ -2565,7 +2832,7 @@ class LookaheadEngine:
                             continue
                         dt_pts = seg.pts_start - cur_pts
                         dt_wall = dt_pts / max(clk.playback_rate, 0.1)
-                        if dt_wall <= 0.003:
+                        if dt_wall <= 0.0025:
                             to_fire.append((seg, cur_pts))
                         else:
                             remaining.append(seg)
@@ -2584,12 +2851,13 @@ class LookaheadEngine:
                 if to_fire:
                     continue
 
-                self._wakeup.clear()
+                # Adaptive precision sleep: fine-grained (<=3ms) in final 25ms defeats macOS timer coalescing
+                if next_sleep <= 0.025:
+                    sleep_s = max(min(next_sleep * 0.45, 0.003), 0.0005)
+                else:
+                    sleep_s = min(next_sleep - 0.015, 0.030)
                 try:
-                    await asyncio.wait_for(
-                        self._wakeup.wait(),
-                        timeout=max(min(next_sleep - 0.002, 0.035), 0.001),
-                    )
+                    await asyncio.wait_for(self._wakeup.wait(), timeout=sleep_s)
                 except asyncio.TimeoutError:
                     pass
             except asyncio.CancelledError:

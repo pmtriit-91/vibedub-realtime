@@ -1331,9 +1331,11 @@ class MediaCastRegistry:
 
 
 def load_vod_cast_profiles(tracker: SpeakerTracker, cast_records: list) -> int:
-    """Hydrate persisted `VODCastRecord` rows from SQLite into a `SpeakerTracker` instance."""
+    """Hydrate persisted `VODCastRecord` rows from SQLite (including Zero-Disk clone embeddings & ref codes)."""
     if not cast_records:
         return 0
+    from .dub_cache import decode_ref_codes_blob
+
     loaded = 0
     with tracker._lock:
         for idx, rec in enumerate(cast_records, start=1):
@@ -1343,6 +1345,16 @@ def load_vod_cast_profiles(tracker: SpeakerTracker, cast_records: list) -> int:
                 centroid = _l2_normalize(np.frombuffer(raw_c, dtype=np.float32).copy())
             else:
                 centroid = np.zeros(192, dtype=np.float32)
+
+            raw_clone_emb = bytes(getattr(rec, "clone_emb_blob", b"") or b"")
+            clone_emb = (
+                np.frombuffer(raw_clone_emb, dtype=np.float32).copy()
+                if raw_clone_emb and (len(raw_clone_emb) % 4 == 0)
+                else None
+            )
+            raw_ref_codes = bytes(getattr(rec, "ref_codes_blob", b"") or b"")
+            clone_codes = decode_ref_codes_blob(raw_ref_codes) if raw_ref_codes else None
+
             num_m = re.search(r"(\d+)$", sid)
             spk_num = int(num_m.group(1)) if num_m else idx
             color = CHARACTER_COLORS[(spk_num - 1) % len(CHARACTER_COLORS)]
@@ -1364,6 +1376,8 @@ def load_vod_cast_profiles(tracker: SpeakerTracker, cast_records: list) -> int:
                 utterance_count=1,
                 golden_ref_flac=bytes(getattr(rec, "golden_ref_flac", b"") or b""),
                 golden_snr_db=float(getattr(rec, "golden_snr_db", 0.0) or 0.0),
+                clone_speaker_emb=clone_emb,
+                clone_ref_codes=clone_codes,
             )
             tracker._characters[sid] = prof
             if sid not in tracker._order:

@@ -69,8 +69,11 @@ class YouTubeExtractResult:
     audio_itag: int = 0
     audio_bitrate: int = 48800
     audio_mime: str = ""
+    audio_content_length: int = 0
     caption_url: str = ""
     timeline_source: str = "none"
+    canonical_url: str = ""
+    media_key: str = ""
 
 
 def extract_youtube_video_id(url_or_id: str) -> Optional[str]:
@@ -231,10 +234,14 @@ def select_youtube_caption_track(
     def _is_asr(trk: dict) -> bool:
         return str(trk.get("kind") or "").lower() == "asr" or str(trk.get("vssId") or "").startswith("a.")
 
-    # Detect native Vietnamese video: only track (or sole ASR track) is Vietnamese
+    # Detect native Vietnamese video:
+    # YouTube ONLY generates an `asr` track (`kind="asr"` / `a.<lang>`) for the video's ACTUAL spoken audio language!
+    # Therefore, when `preferred_lang == "auto"`, an `a.vi` ASR track proves spoken audio is Vietnamese
+    # even if the uploader also provided manual English subtitles for international viewers.
+    pref = (preferred_lang or "auto").lower().split("-")[0]
     asr_tracks = [t for t in caption_tracks if _is_asr(t)]
     if asr_tracks and all(_base_lang(t) == "vi" for t in asr_tracks):
-        if not any(_base_lang(t) in ("en", "ja", "zh", "ru", "ko") for t in caption_tracks):
+        if pref in ("", "auto", "vi"):
             return None, True
     if all(_base_lang(t) == "vi" for t in caption_tracks):
         return None, True
@@ -244,7 +251,6 @@ def select_youtube_caption_track(
     if not foreign_tracks:
         return None, True
 
-    pref = (preferred_lang or "auto").lower().split("-")[0]
     if pref and pref != "auto":
         exact = [t for t in foreign_tracks if _base_lang(t) == pref]
         if exact:
@@ -343,6 +349,77 @@ def parse_json3_to_extracted_cues(raw_json: str | dict, default_lang: str = "aut
     return mark_op_ed_music_cues(cues)
 
 
+def _rewrite_timedtext_fmt_json3(base_url: str) -> str:
+    """
+    Replace existing `fmt=...` (e.g., InnerTube ANDROID's default `&fmt=srv3`) with `fmt=json3`,
+    or append `&fmt=json3` if absent. Appending a duplicate `&fmt=json3` after `&fmt=srv3`
+    causes YouTube to obey the first `fmt=srv3` and return XML instead of JSON!
+    """
+    if not base_url:
+        return ""
+    if re.search(r"([?&])fmt=[^&]*", base_url):
+        return re.sub(r"([?&])fmt=[^&]*", r"\1fmt=json3", base_url)
+    return f"{base_url}&fmt=json3" if "?" in base_url else f"{base_url}?fmt=json3"
+
+
+def parse_timedtext_xml_to_extracted_cues(raw_xml: str, default_lang: str = "auto") -> list[ExtractedCue]:
+    """Fallback parser if YouTube timedtext ever returns XML (`<timedtext format="3"><p t=... d=...>`)."""
+    import html as _html
+    import xml.etree.ElementTree as ET
+
+    if not raw_xml or "<" not in raw_xml:
+        return []
+    try:
+        root = ET.fromstring(raw_xml)
+    except Exception:
+        return []
+    cues: list[ExtractedCue] = []
+    nodes = list(root.iter("p")) or list(root.iter("text"))
+    for node in nodes:
+        raw_text = _html.unescape("".join(node.itertext())).replace("\n", " ").strip()
+        if not raw_text:
+            continue
+        is_music = is_music_lyric_text(raw_text)
+        body, inline_cue = extract_sdh_inline_cue(raw_text)
+        is_mono = False
+        m_mono = re.match(
+            r"^\s*[\(（]\s*(?:心の声|独白|内心|内心の声|thinking|thought|inner\s+voice)\s*[:：]\s*(.+?)\s*[\)）]\s*$",
+            body,
+            re.IGNORECASE,
+        )
+        if m_mono:
+            body = m_mono.group(1).strip()
+            is_mono = True
+        if not is_music:
+            body = re.sub(
+                r"[\[\(（]\s*(?:music|applause|cheering|clapping|bell\s+rings?|door\s+slams?|gunshot|explosion|siren|silence|inaudible|音楽|拍手|効果音|音乐|掌声|музыка|аплодисменты)[^\]\)）]*[\]\)）]",
+                "",
+                body,
+                flags=re.IGNORECASE,
+            )
+            body = re.sub(r"\s+", " ", body).strip()
+        if not body or not re.search(r"\w", body, re.UNICODE):
+            continue
+        if "t" in node.attrib:
+            t_start = float(node.attrib.get("t", 0)) / 1000.0
+            dur = float(node.attrib.get("d", 2000)) / 1000.0
+        else:
+            t_start = float(node.attrib.get("start", 0))
+            dur = float(node.attrib.get("dur", 2.0))
+        cues.append(
+            ExtractedCue(
+                pts_start=round(t_start, 3),
+                pts_end=round(max(t_start + dur, t_start + 0.25), 3),
+                text=body,
+                lang=default_lang,
+                inline_cue=inline_cue,
+                is_music=is_music,
+                is_inner_monologue=is_mono,
+            )
+        )
+    return mark_op_ed_music_cues(cues)
+
+
 async def fetch_youtube_innertube_bundle(
     video_id: str,
     preferred_lang: str = "auto",
@@ -351,11 +428,15 @@ async def fetch_youtube_innertube_bundle(
     """
     Active Tier-1A YouTube Extractor (NO `CC` button required — fixes F01 & F17):
     Calls `POST /youtubei/v1/player` with `ANDROID 20.10.38` client in ~250–450ms to obtain:
-    - Full caption track (`&fmt=json3`) + native-VI detection
+    - Full caption track (`&fmt=json3`, properly replacing InnerTube's default `fmt=srv3`) + native-VI detection
     - Clean lightweight original-language audio URL (`itag=139/249/250`, excluding `isDrc` & Auto-Dub)
     """
     vid = extract_youtube_video_id(video_id) or video_id
-    res = YouTubeExtractResult(video_id=vid)
+    res = YouTubeExtractResult(
+        video_id=vid,
+        canonical_url=f"https://www.youtube.com/watch?v={vid}" if _YT_ID_RE.match(vid) else str(video_id),
+        media_key=f"yt:{vid}" if _YT_ID_RE.match(vid) else "",
+    )
     ssl_ctx = ssl.create_default_context(cafile=certifi.where())
 
     async with httpx.AsyncClient(
@@ -390,6 +471,10 @@ async def fetch_youtube_innertube_bundle(
             res.audio_itag = int(chosen_fmt.get("itag") or 0)
             res.audio_bitrate = int(chosen_fmt.get("bitrate") or chosen_fmt.get("averageBitrate") or 48800)
             res.audio_mime = str(chosen_fmt.get("mimeType") or "")
+            try:
+                res.audio_content_length = int(chosen_fmt.get("contentLength") or 0)
+            except (TypeError, ValueError):
+                res.audio_content_length = 0
 
         # 2. Extract captionTracks without requiring CC enabled in browser!
         tracks = (
@@ -403,17 +488,23 @@ async def fetch_youtube_innertube_bundle(
 
         if chosen_trk and chosen_trk.get("baseUrl"):
             base_url = str(chosen_trk["baseUrl"])
-            json3_url = base_url if "fmt=json3" in base_url else (f"{base_url}&fmt=json3" if "?" in base_url else f"{base_url}?fmt=json3")
+            json3_url = _rewrite_timedtext_fmt_json3(base_url)
             res.caption_url = json3_url
             trk_lang = str(chosen_trk.get("languageCode") or "auto").lower().split("-")[0]
             res.source_lang = trk_lang or "auto"
 
             r_sub = await client.get(json3_url)
-            if r_sub.status_code == 200 and r_sub.text.strip().startswith("{"):
-                res.cues = parse_json3_to_extracted_cues(r_sub.text, default_lang=res.source_lang)
+            body_txt = (r_sub.text or "").strip()
+            if r_sub.status_code == 200 and body_txt.startswith("{"):
+                res.cues = parse_json3_to_extracted_cues(body_txt, default_lang=res.source_lang)
                 res.timeline_source = "innertube_json3"
-                if detect_native_vietnamese_media([c.text for c in res.cues[:20]], title=res.title, lang_hint=res.source_lang):
-                    res.is_native_vi = True
+            elif r_sub.status_code == 200 and body_txt.startswith("<"):
+                res.cues = parse_timedtext_xml_to_extracted_cues(body_txt, default_lang=res.source_lang)
+                res.timeline_source = "innertube_xml"
+            if res.cues and detect_native_vietnamese_media(
+                [c.text for c in res.cues[:20]], title=res.title, lang_hint=res.source_lang
+            ):
+                res.is_native_vi = True
         elif not res.is_native_vi and res.title:
             # Title-only heuristic if no captions exist (still allows Whisper to confirm)
             if detect_native_vietnamese_media([], title=res.title):
@@ -452,41 +543,97 @@ def _decode_bytes_to_16k(raw_bytes: bytes, timeout_s: float = 10.0) -> np.ndarra
     return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
+def select_original_ytdlp_audio_format(formats: list[dict]) -> Optional[dict]:
+    """
+    Pick the best lightweight original-language audio format from `yt-dlp --dump-single-json` `formats`,
+    strictly rejecting DRC (`-drc`) and YouTube Auto-Dub foreign tracks (`F17`).
+    """
+    preferred_ids = {"139": 0, "249": 1, "250": 2, "140": 3, "251": 4}
+    audio_only: list[tuple[int, int, float, dict]] = []
+    muxed: list[tuple[int, float, dict]] = []
+
+    for fmt in formats or []:
+        url = str(fmt.get("url") or "")
+        if not url:
+            continue
+        acodec = str(fmt.get("acodec") or "none").lower()
+        if acodec in ("none", ""):
+            continue
+        fid = str(fmt.get("format_id") or "").lower()
+        note = str(fmt.get("format_note") or "").lower()
+        fmt_str = str(fmt.get("format") or "").lower()
+        # Reject DRC & Auto-Dub / Descriptive non-original tracks (F17)
+        if "drc" in fid or "drc" in note:
+            continue
+        if "dubbed" in note or "auto-dub" in note or "descriptive" in note or "dubbed" in fmt_str:
+            continue
+        # yt-dlp marks original language tracks with language_preference >= 0 or "original" in note
+        lang_pref = fmt.get("language_preference")
+        if isinstance(lang_pref, (int, float)) and lang_pref < 0 and "original" not in note:
+            continue
+
+        orig_bonus = 0 if ("original" in note or (isinstance(lang_pref, (int, float)) and lang_pref > 0)) else 1
+        base_id = fid.split("-")[0]
+        vcodec = str(fmt.get("vcodec") or "none").lower()
+        abr = float(fmt.get("abr") or fmt.get("tbr") or 96.0)
+        if vcodec in ("none", ""):
+            rank = preferred_ids.get(base_id, 10)
+            audio_only.append((orig_bonus, rank, abr, fmt))
+        else:
+            muxed.append((orig_bonus, abr, fmt))
+
+    if audio_only:
+        audio_only.sort(key=lambda t: (t[0], t[1], t[2]))
+        return audio_only[0][3]
+    if muxed:
+        muxed.sort(key=lambda t: (t[0], t[1]))
+        return muxed[0][2]
+    return None
+
+
 def resolve_ytdlp_tvhtml5_audio_url(video_id: str, timeout_s: float = 20.0) -> Optional[str]:
     """
     Fallback resolver using `.venv` `python -m yt_dlp` (`certifi` SSL, never broken Homebrew yt-dlp!)
-    with `TVHTML5` client (`itag=250/249/139`, anti-Auto-Dub) when `googlevideo.com` demands `poToken` (403).
+    with `tv_embedded` / `android_sdkless` clients (`itag=139/249/250`, anti-DRC & anti-Auto-Dub)
+    when direct `googlevideo.com` URLs demand `poToken` (HTTP 403).
     """
     vid = extract_youtube_video_id(video_id) or video_id
     url = f"https://www.youtube.com/watch?v={vid}"
     env = dict(os.environ)
     env["SSL_CERT_FILE"] = certifi.where()
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "yt_dlp",
-            "--no-playlist",
-            "--dump-single-json",
-            "--extractor-args",
-            "youtube:player_client=tv,web",
-            "-f",
-            "250/249/139/bestaudio[abr<=96]/bestaudio",
-            url,
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-        timeout=timeout_s,
-    )
-    if proc.returncode != 0 or not proc.stdout:
-        return None
-    try:
-        meta = json.loads(proc.stdout)
-        return str(meta.get("url") or "") or None
-    except Exception:
-        return None
+    env["REQUESTS_CA_BUNDLE"] = certifi.where()
+
+    for client_arg in ("tv_embedded", "android_sdkless", "tv_simply,android"):
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "yt_dlp",
+                    "--no-playlist",
+                    "--dump-single-json",
+                    "--extractor-args",
+                    f"youtube:player_client={client_arg}",
+                    url,
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+                timeout=timeout_s,
+            )
+            if proc.returncode != 0 or not proc.stdout or not proc.stdout.strip().startswith("{"):
+                continue
+            meta = json.loads(proc.stdout)
+            picked = select_original_ytdlp_audio_format(meta.get("formats") or [])
+            if picked and picked.get("url"):
+                return str(picked["url"])
+            direct = str(meta.get("url") or "")
+            if direct:
+                return direct
+        except Exception:
+            continue
+    return None
 
 
 async def fetch_youtube_audio_slice_pcm16k(
@@ -607,8 +754,13 @@ def strip_fake_ts_header(raw_bytes: bytes) -> bytes:
     # Already starts with clean MPEG-TS sync pattern
     if raw_bytes[0] == 0x47 and raw_bytes[188] == 0x47:
         return raw_bytes
-    scan_limit = min(len(raw_bytes) - 376, 8192)
-    for i in range(scan_limit):
-        if raw_bytes[i] == 0x47 and raw_bytes[i + 188] == 0x47 and raw_bytes[i + 376] == 0x47:
-            return raw_bytes[i:]
+    n = len(raw_bytes)
+    scan_limit = min(n - 376, 8192)
+    for i in range(scan_limit + 1):
+        if raw_bytes[i] == 0x47 and raw_bytes[i + 188] == 0x47:
+            if i + 376 < n:
+                if raw_bytes[i + 376] == 0x47:
+                    return raw_bytes[i:]
+            else:
+                return raw_bytes[i:]
     return raw_bytes

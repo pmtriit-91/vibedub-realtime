@@ -109,6 +109,30 @@ class VODMediaRecord:
     last_access_at: float = 0.0
 
 
+def encode_ref_codes_blob(codes: Optional[np.ndarray]) -> bytes:
+    """Serialize `(T, n_vq)` int64 actor voice clone ref codes into a compact self-describing BLOB (zero pickle)."""
+    if codes is None:
+        return b""
+    arr = np.asarray(codes, dtype=np.int64)
+    if arr.size == 0:
+        return b""
+    if arr.ndim == 1:
+        arr = arr.reshape(-1, 1)
+    rows, cols = int(arr.shape[0]), int(arr.shape[1])
+    return struct.pack(">II", rows, cols) + np.ascontiguousarray(arr, dtype="<i8").tobytes()
+
+
+def decode_ref_codes_blob(blob: bytes) -> Optional[np.ndarray]:
+    """Deserialize `(T, n_vq)` int64 ref codes from `vod_cast.ref_codes_blob`."""
+    if not blob or len(blob) < 8:
+        return None
+    rows, cols = struct.unpack(">II", blob[:8])
+    expected_bytes = rows * cols * 8
+    if rows <= 0 or cols <= 0 or len(blob) - 8 != expected_bytes:
+        return None
+    return np.frombuffer(blob[8:], dtype="<i8").reshape(rows, cols).astype(np.int64, copy=True)
+
+
 @dataclass
 class VODCastRecord:
     media_key: str
@@ -118,6 +142,7 @@ class VODCastRecord:
     voice_id: str
     pitch_st: float = 0.0
     centroid_f32: bytes = b""
+    clone_emb_blob: bytes = b""
     ref_codes_blob: bytes = b""
     golden_ref_flac: bytes = b""
     golden_snr_db: float = 0.0
@@ -371,6 +396,7 @@ class DubCache:
                     voice_id TEXT NOT NULL,
                     pitch_st REAL NOT NULL DEFAULT 0.0,
                     centroid_f32 BLOB NOT NULL DEFAULT X'',
+                    clone_emb_blob BLOB NOT NULL DEFAULT X'',
                     ref_codes_blob BLOB NOT NULL DEFAULT X'',
                     golden_ref_flac BLOB NOT NULL DEFAULT X'',
                     golden_snr_db REAL NOT NULL DEFAULT 0.0,
@@ -426,6 +452,11 @@ class DubCache:
                 """
             )
             self._conn.commit()
+            # Safe migration for pre-existing `.vibedub_cache.sqlite3` created without `clone_emb_blob`
+            vc_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(vod_cast)").fetchall()}
+            if "clone_emb_blob" not in vc_cols:
+                self._conn.execute("ALTER TABLE vod_cast ADD COLUMN clone_emb_blob BLOB NOT NULL DEFAULT X''")
+                self._conn.commit()
             self.prune()
 
     def close(self) -> None:
@@ -891,15 +922,16 @@ class DubCache:
                 """
                 INSERT INTO vod_cast (
                     media_key, speaker_id, display_name, gender, voice_id, pitch_st,
-                    centroid_f32, ref_codes_blob, golden_ref_flac, golden_snr_db,
+                    centroid_f32, clone_emb_blob, ref_codes_blob, golden_ref_flac, golden_snr_db,
                     pronoun_self, pronoun_addr
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(media_key, speaker_id) DO UPDATE SET
                     display_name = excluded.display_name,
                     gender = excluded.gender,
                     voice_id = excluded.voice_id,
                     pitch_st = excluded.pitch_st,
                     centroid_f32 = CASE WHEN length(excluded.centroid_f32) > 0 THEN excluded.centroid_f32 ELSE vod_cast.centroid_f32 END,
+                    clone_emb_blob = CASE WHEN length(excluded.clone_emb_blob) > 0 THEN excluded.clone_emb_blob ELSE vod_cast.clone_emb_blob END,
                     ref_codes_blob = CASE WHEN length(excluded.ref_codes_blob) > 0 THEN excluded.ref_codes_blob ELSE vod_cast.ref_codes_blob END,
                     golden_ref_flac = CASE WHEN length(excluded.golden_ref_flac) > 0 THEN excluded.golden_ref_flac ELSE vod_cast.golden_ref_flac END,
                     golden_snr_db = CASE WHEN excluded.golden_snr_db > vod_cast.golden_snr_db THEN excluded.golden_snr_db ELSE vod_cast.golden_snr_db END,
@@ -915,6 +947,7 @@ class DubCache:
                         c.voice_id,
                         float(c.pitch_st),
                         sqlite3.Binary(c.centroid_f32 or b""),
+                        sqlite3.Binary(c.clone_emb_blob or b""),
                         sqlite3.Binary(c.ref_codes_blob or b""),
                         sqlite3.Binary(c.golden_ref_flac or b""),
                         float(c.golden_snr_db),
@@ -940,6 +973,7 @@ class DubCache:
                     voice_id=r["voice_id"],
                     pitch_st=float(r["pitch_st"]),
                     centroid_f32=bytes(r["centroid_f32"] or b""),
+                    clone_emb_blob=bytes(r["clone_emb_blob"] or b"") if "clone_emb_blob" in r.keys() else b"",
                     ref_codes_blob=bytes(r["ref_codes_blob"] or b""),
                     golden_ref_flac=bytes(r["golden_ref_flac"] or b""),
                     golden_snr_db=float(r["golden_snr_db"]),
@@ -1040,6 +1074,11 @@ class DubCache:
         voice_used: Optional[str] = None,
         vi_text: Optional[str] = None,
         speaker_id: Optional[str] = None,
+        speaker_name: Optional[str] = None,
+        speaker_color: Optional[str] = None,
+        gender: Optional[str] = None,
+        emotion: Optional[str] = None,
+        pronoun_pair: Optional[str] = None,
         now: Optional[float] = None,
     ) -> None:
         if new_state not in VALID_VOD_STATES:
@@ -1066,6 +1105,21 @@ class DubCache:
         if speaker_id is not None:
             sets.append("speaker_id = ?")
             params.append(speaker_id)
+        if speaker_name is not None:
+            sets.append("speaker_name = ?")
+            params.append(speaker_name)
+        if speaker_color is not None:
+            sets.append("speaker_color = ?")
+            params.append(speaker_color)
+        if gender is not None:
+            sets.append("gender = ?")
+            params.append(gender)
+        if emotion is not None:
+            sets.append("emotion = ?")
+            params.append(emotion)
+        if pronoun_pair is not None:
+            sets.append("pronoun_pair = ?")
+            params.append(pronoun_pair)
         params.extend([media_key, int(seg_index)])
         with self._lock:
             self._conn.execute(

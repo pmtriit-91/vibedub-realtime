@@ -891,6 +891,7 @@ async def ws_web_lookahead(ws: WebSocket):
                             pcm_16k=pcm_16k,
                             source_lang=hdr.get("source_lang"),
                             dispatch_locally=False,
+                            contiguous_stream=True,
                         )
                 continue
 
@@ -919,12 +920,17 @@ async def ws_web_lookahead(ws: WebSocket):
                     takeover=bool(data.get("takeover", mtype == "hello")),
                 )
                 if data.get("playhead_s") is not None:
+                    ph_now = float(data["playhead_s"])
                     state.lookahead.update_clock(
                         sid,
-                        float(data["playhead_s"]),
+                        ph_now,
                         paused=bool(data.get("paused", False)),
                         playback_rate=float(data.get("playback_rate") or 1.0),
                     )
+                    if dec.granted and state.pipeline.is_ready and mtype in ("heartbeat", "sync"):
+                        await state.lookahead.dispatch_vod_window_from_db(
+                            sid, SourceKind.WEB_EXTENSION, ph_now, dispatch_locally=False
+                        )
                 await ws.send_text(
                     json.dumps(
                         {
@@ -1004,6 +1010,10 @@ async def ws_web_lookahead(ws: WebSocket):
                 new_pts = float(data.get("playhead_s") or 0.0)
                 ep = await state.router.on_seek(sid, new_pts)
                 await ws.send_text(json.dumps({"type": "seek_ack", "play_epoch": ep, "playhead_s": new_pts}))
+                if state.pipeline.is_ready:
+                    await state.lookahead.dispatch_vod_window_from_db(
+                        sid, SourceKind.WEB_EXTENSION, new_pts, dispatch_locally=False
+                    )
 
             elif mtype == "pause":
                 await state.router.on_pause(sid, bool(data.get("paused", True)), playhead_s=data.get("playhead_s"))
@@ -1027,12 +1037,17 @@ async def ws_web_lookahead(ws: WebSocket):
                     paused=data.get("paused"),
                 )
                 if data.get("playhead_s") is not None:
+                    ph_now = float(data["playhead_s"])
                     state.lookahead.update_clock(
                         sid,
-                        float(data["playhead_s"]),
+                        ph_now,
                         paused=bool(data.get("paused", False)),
                         playback_rate=float(data.get("playback_rate") or 1.0),
                     )
+                    if dec.granted and state.pipeline.is_ready and mtype in ("heartbeat", "sync"):
+                        await state.lookahead.dispatch_vod_window_from_db(
+                            sid, SourceKind.WEB_EXTENSION, ph_now, dispatch_locally=False
+                        )
                 if not dec.granted or not state.pipeline.is_ready:
                     continue
                 pts_off = float(data.get("pts_offset_s") or 0.0)
@@ -1054,6 +1069,7 @@ async def ws_web_lookahead(ws: WebSocket):
                             pcm_16k=pcm_16k,
                             source_lang=data.get("source_lang"),
                             dispatch_locally=False,
+                            contiguous_stream=True,
                         )
 
             elif mtype == "cues_window":
@@ -1069,12 +1085,17 @@ async def ws_web_lookahead(ws: WebSocket):
                     paused=data.get("paused"),
                 )
                 if data.get("playhead_s") is not None:
+                    ph_now = float(data["playhead_s"])
                     state.lookahead.update_clock(
                         sid,
-                        float(data["playhead_s"]),
+                        ph_now,
                         paused=bool(data.get("paused", False)),
                         playback_rate=float(data.get("playback_rate") or 1.0),
                     )
+                    if dec.granted and state.pipeline.is_ready and mtype in ("heartbeat", "sync"):
+                        await state.lookahead.dispatch_vod_window_from_db(
+                            sid, SourceKind.WEB_EXTENSION, ph_now, dispatch_locally=False
+                        )
                 if not dec.granted or not state.pipeline.is_ready:
                     continue
 

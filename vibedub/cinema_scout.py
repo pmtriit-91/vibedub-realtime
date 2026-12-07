@@ -300,33 +300,35 @@ class CinemaScout:
 
         def _resolve_ytdlp(u: str) -> dict:
             # F17: Run `.venv` python `-m yt_dlp` with certifi SSL bundle (never broken bare `yt-dlp`)
+            # Use `tv_embedded` / `android_sdkless` / `tv_simply,android` clients resilient to YouTube JS challenges
             env = dict(os.environ)
             env["SSL_CERT_FILE"] = certifi.where()
             env["REQUESTS_CA_BUNDLE"] = certifi.where()
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "yt_dlp",
-                    "--no-playlist",
-                    "--dump-single-json",
-                    "--extractor-args",
-                    "youtube:player_client=tv,android",
-                    "-f",
-                    "best[ext=mp4][height<=1080]/best[height<=1080]/best",
-                    u,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=25.0,
-                env=env,
-            )
-            if proc.returncode == 0 and proc.stdout:
+            for client_arg in ("tv_embedded", "android_sdkless", "tv_simply,android"):
                 try:
-                    return json.loads(proc.stdout)
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            "-m",
+                            "yt_dlp",
+                            "--no-playlist",
+                            "--dump-single-json",
+                            "--extractor-args",
+                            f"youtube:player_client={client_arg}",
+                            "-f",
+                            "best[ext=mp4][height<=1080]/best[height<=1080]/best",
+                            u,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=25.0,
+                        env=env,
+                    )
+                    if proc.returncode == 0 and proc.stdout and proc.stdout.strip().startswith("{"):
+                        return json.loads(proc.stdout)
                 except Exception:
-                    return {}
+                    continue
             return {}
 
         meta = await asyncio.to_thread(_resolve_ytdlp, clean_url)
@@ -503,7 +505,7 @@ class CinemaScout:
             source_id=self.SOURCE_ID,
             kind=SourceKind.CINEMA_OR_MPV,
             label=f"Cinema: {self.current_media.title[:36]}",
-            media_ref=self.current_media.session_id,
+            media_ref=self.current_media.canonical_media_key or self.current_media.session_id,
             has_subtitles=self.current_media.has_embedded_subs,
             playhead_s=self._playhead_s,
             playback_rate=playback_rate,
@@ -528,7 +530,7 @@ class CinemaScout:
                         source_id=self.SOURCE_ID,
                         kind=SourceKind.CINEMA_OR_MPV,
                         label=f"Cinema: {info.title[:36]}",
-                        media_ref=info.session_id,
+                        media_ref=info.canonical_media_key or info.session_id,
                         has_subtitles=info.has_embedded_subs,
                         playhead_s=self._playhead_s,
                         paused=self._paused,
@@ -543,7 +545,7 @@ class CinemaScout:
                         source_id=self.SOURCE_ID,
                         kind=SourceKind.CINEMA_OR_MPV,
                         label=f"Cinema: {info.title[:36]}",
-                        media_ref=info.session_id,
+                        media_ref=info.canonical_media_key or info.session_id,
                         has_subtitles=info.has_embedded_subs,
                         playhead_s=self._playhead_s,
                         paused=self._paused,

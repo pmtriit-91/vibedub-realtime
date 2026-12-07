@@ -119,7 +119,12 @@
         firstKnownCuePts = Number.isFinite(pts) ? Number(pts) : null;
       },
       onPlayRequest: (pts, readySegs, nowMs = 0) => {
-        targetPts = Math.max(0, Number(pts) || 0);
+        const reqPts = Math.max(0, Number(pts) || 0);
+        if (state === "PLAYING" && Math.abs(reqPts - targetPts) < 1.5) {
+          targetPts = reqPts;
+          return { shouldHold: false, state, reason: "already_playing" };
+        }
+        targetPts = reqPts;
         if (isColdOpen(targetPts)) {
           state = "PLAYING";
           return { shouldHold: false, state, reason: "cold_open_fast_start" };
@@ -586,6 +591,8 @@
   let lastSubUrl = "";
   let syncHoldTimer = null;
   let holdingForFirstCue = false;
+  let resumingFromGate = false;
+  let nativeViPassthrough = false;
   let adActive = false;
   const readinessFSM = createReadinessGateFSM({ requiredSegments: 2, coldOpenLeadS: 4.5, maxHoldMs: MAX_READINESS_HOLD_MS });
 
@@ -1735,6 +1742,37 @@
       return;
     }
 
+    if (payload.type === "active_ingest_status") {
+      if (payload.native_vi_passthrough) {
+        nativeViPassthrough = true;
+        if (holdingForFirstCue && activeVideo) {
+          holdingForFirstCue = false;
+          if (syncHoldTimer) clearTimeout(syncHoldTimer);
+          resumingFromGate = true;
+          activeVideo.play().catch(() => { resumingFromGate = false; });
+        }
+        stopAllDubPlayback(false);
+        setVocalCutActive(false);
+        updateGhostStatus("active", "VN gốc");
+        showBadge("🇻🇳 Video Tiếng Việt gốc — giữ nguyên âm thanh", 3200);
+        return;
+      }
+      if (Number.isFinite(payload.first_cue_pts_s)) {
+        readinessFSM.setFirstKnownCuePts(payload.first_cue_pts_s);
+        if (holdingForFirstCue && activeVideo) {
+          const check = readinessFSM.onSegmentDecoded([...readySegments.values()], performance.now());
+          if (check.ready) {
+            holdingForFirstCue = false;
+            if (syncHoldTimer) clearTimeout(syncHoldTimer);
+            resumingFromGate = true;
+            showBadge("🟢 Cold-Open Fast-Start (0.0s)", 2600);
+            activeVideo.play().catch(() => { resumingFromGate = false; });
+          }
+        }
+      }
+      return;
+    }
+
     if (payload.type === "flush_audio") {
       if (!readinessFSM.shouldAcceptFlush(payload.play_epoch, payload.reason)) {
         return; // F04: Ignore stale/duplicate seek flush!
@@ -1749,6 +1787,15 @@
       if (isPassthrough || !rawAudioB64) {
         const seg = { ...payload, audioBuf: null, isPassthrough: true };
         readySegments.set(seg.seg_id, seg);
+        if (holdingForFirstCue && activeVideo) {
+          const check = readinessFSM.onSegmentDecoded([...readySegments.values()], performance.now());
+          if (check.ready) {
+            holdingForFirstCue = false;
+            if (syncHoldTimer) clearTimeout(syncHoldTimer);
+            resumingFromGate = true;
+            activeVideo.play().catch(() => { resumingFromGate = false; });
+          }
+        }
         scheduleDueSegments();
         return;
       }
@@ -1767,8 +1814,9 @@
           if (check.ready) {
             holdingForFirstCue = false;
             if (syncHoldTimer) clearTimeout(syncHoldTimer);
+            resumingFromGate = true;
             showBadge("🟢 VibeDub v5.0 Studio 0.0s", 2800);
-            activeVideo.play().catch(() => {});
+            activeVideo.play().catch(() => { resumingFromGate = false; });
           } else {
             showBadge(`⏳ Đang chuẩn bị giọng Studio (${check.readyCount}/2)...`, 3000);
           }
@@ -2045,8 +2093,10 @@
       const nextUrl = video.currentSrc || location.href;
       if (currentMediaUrl && nextUrl !== currentMediaUrl) {
         hasSubTrack = false;
+        nativeViPassthrough = false;
         cachedSubCues = [];
         sentCueCursor = -1;
+        readinessFSM.reset();
         stopAllDubPlayback(true);
       }
       activeVideo = video;
@@ -2058,8 +2108,13 @@
 
     video.addEventListener("play", () => {
       if (!isAudibleContentVideo(video) || adActive) return;
+      if (resumingFromGate) {
+        resumingFromGate = false;
+        scheduleDueSegments();
+        return;
+      }
       activateThisVideo();
-      if (!settings.enabled) return;
+      if (!settings.enabled || nativeViPassthrough) return;
       updateGhostStatus("active", "Active 0.0s");
       sendToBackend({
         type: "hello",
@@ -2073,7 +2128,7 @@
       window.postMessage({ ns: CTRL_NS, cmd: "probe_active_media" }, "*");
       pumpSubtitleWindow(false);
 
-      // F03: 4-State Strict Readiness Gate FSM (replaces blind 1450ms timer!)
+      // F03: 4-State Strict Readiness Gate FSM (replaces blind 1450ms timer; guarded against infinite re-pause!)
       if (!holdingForFirstCue && video.readyState >= 2 && video.duration > 5) {
         const gate = readinessFSM.onPlayRequest(video.currentTime, [...readySegments.values()], performance.now());
         if (gate.shouldHold) {
@@ -2084,9 +2139,10 @@
           syncHoldTimer = setTimeout(() => {
             if (holdingForFirstCue) {
               holdingForFirstCue = false;
-              readinessFSM.onSegmentDecoded([...readySegments.values()], performance.now());
+              resumingFromGate = true;
+              readinessFSM.onSegmentDecoded([...readySegments.values()], performance.now() + MAX_READINESS_HOLD_MS);
               showBadge("🟢 VibeDub v5.0 Studio 0.0s", 2600);
-              video.play().catch(() => {});
+              video.play().catch(() => { resumingFromGate = false; });
             }
           }, MAX_READINESS_HOLD_MS);
         } else {
@@ -2113,13 +2169,14 @@
         sendToBackend({ type: "pause", paused: true });
       } else if (!video.paused && isAudibleContentVideo(video) && settings.enabled) {
         activateThisVideo();
-        sendToBackend({ type: "hello", has_subtitles: hasSubTrack, paused: false, takeover: !document.hidden });
+        sendToBackend({ type: "hello", binary_audio: true, has_subtitles: hasSubTrack, paused: false, takeover: !document.hidden });
         pumpSubtitleWindow(false);
       }
     });
 
     video.addEventListener("pause", () => {
       if (holdingForFirstCue) return;
+      readinessFSM.onPause();
       stopAllDubPlayback(false);
       if (activeVideo === video) {
         updateGhostStatus("paused", "Paused");
@@ -2129,6 +2186,7 @@
 
     video.addEventListener("seeking", () => {
       if (activeVideo !== video) return;
+      if (nativeViPassthrough) return;
       const seekT = Number(video.currentTime.toFixed(3));
       const gate = readinessFSM.onSeekRequest(seekT, [...readySegments.values()], performance.now());
       // Keep already-ready segments in memory for instant 0ms rewind/buffered seeks!
@@ -2144,7 +2202,9 @@
         syncHoldTimer = setTimeout(() => {
           if (holdingForFirstCue) {
             holdingForFirstCue = false;
-            video.play().catch(() => {});
+            resumingFromGate = true;
+            readinessFSM.onSegmentDecoded([...readySegments.values()], performance.now() + MAX_READINESS_HOLD_MS);
+            video.play().catch(() => { resumingFromGate = false; });
           }
         }, Math.min(MAX_READINESS_HOLD_MS, 5500));
       } else {
@@ -2163,7 +2223,7 @@
 
     if (!video.paused && isAudibleContentVideo(video)) {
       activateThisVideo();
-      sendToBackend({ type: "hello", has_subtitles: hasSubTrack, paused: false, takeover: !document.hidden });
+      sendToBackend({ type: "hello", binary_audio: true, has_subtitles: hasSubTrack, paused: false, takeover: !document.hidden });
       pumpSubtitleWindow(false);
     }
   }
@@ -2233,7 +2293,7 @@
     }
 
     if (eventType === "mse_audio_segment" && detail?.data_b64) {
-      if (adActive) return;
+      if (adActive || nativeViPassthrough) return;
       if (activeVideo && !isAudibleContentVideo(activeVideo)) return;
       const curT = activeVideo ? activeVideo.currentTime : 0;
       if (detail.pts_end < curT - 0.5 || detail.pts_start > curT + 28.0) return;

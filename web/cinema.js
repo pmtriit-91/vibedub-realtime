@@ -254,7 +254,12 @@
         firstKnownCuePts = Number.isFinite(pts) ? Number(pts) : null;
       },
       onPlayRequest: (pts, readySegs, nowMs = 0) => {
-        targetPts = Math.max(0, Number(pts) || 0);
+        const reqPts = Math.max(0, Number(pts) || 0);
+        if (state === "PLAYING" && Math.abs(reqPts - targetPts) < 1.5) {
+          targetPts = reqPts;
+          return { shouldHold: false, state, reason: "already_playing" };
+        }
+        targetPts = reqPts;
         if (isColdOpen(targetPts)) {
           state = "PLAYING";
           return { shouldHold: false, state, reason: "cold_open_fast_start" };
@@ -299,6 +304,9 @@
         }
         if (ep > currentPlayEpoch) currentPlayEpoch = ep;
         return true;
+      },
+      onPause: () => {
+        if (state === "PLAYING") state = "IDLE";
       },
       reset: () => {
         state = "IDLE";
@@ -348,6 +356,9 @@
   let activeCinemaSeg = null;
   const cinemaPageCache = new Map();
   let lastCinemaSubKey = "";
+  let cinemaHoldingGate = false;
+  let cinemaResumingFromGate = false;
+  let cinemaHoldTimer = null;
   const cinemaReadinessFSM = createReadinessGateFSM({ requiredSegments: 1, coldOpenLeadS: 4.5, maxHoldMs: MAX_READINESS_HOLD_MS });
 
   // In-player Shadow DOM Ghost Interface for Cinema Player
@@ -867,7 +878,14 @@
       const rawBuf = hasBinaryBuf ? seg.audioArrayBuffer.slice(0) : b64ToArrayBuffer(rawB64);
       const audioBuf = await audioCtx.decodeAudioData(rawBuf);
       scheduledSegments.set(seg.seg_id, { ...seg, audioBuf, isPassthrough: false });
-      cinemaReadinessFSM.onSegmentDecoded([...scheduledSegments.values()], performance.now());
+      const check = cinemaReadinessFSM.onSegmentDecoded([...scheduledSegments.values()], performance.now());
+      if (cinemaHoldingGate && check.ready && video) {
+        cinemaHoldingGate = false;
+        if (cinemaHoldTimer) clearTimeout(cinemaHoldTimer);
+        cinemaResumingFromGate = true;
+        if ($("cinemaStatusMsg")) $("cinemaStatusMsg").textContent = "🟢 Đã đồng bộ 0.0s delay!";
+        video.play().catch(() => { cinemaResumingFromGate = false; });
+      }
       updateBufferBadge();
       pumpCinemaSchedule();
     } catch (e) {
@@ -1111,6 +1129,9 @@
   function applyLoadedMedia(media) {
     currentSession = media;
     streamStartOffset = 0.0;
+    cinemaHoldingGate = false;
+    cinemaResumingFromGate = false;
+    if (cinemaHoldTimer) clearTimeout(cinemaHoldTimer);
     flushDubNodes(true);
     cinemaReadinessFSM.reset();
     if (media.first_cue_pts_s != null) {
@@ -1268,6 +1289,9 @@
       video.load();
       currentSession = null;
       streamStartOffset = 0.0;
+      cinemaHoldingGate = false;
+      cinemaResumingFromGate = false;
+      if (cinemaHoldTimer) clearTimeout(cinemaHoldTimer);
       flushDubNodes(true);
       $("cinemaPlayerWrap").hidden = true;
       if ($("cinemaSeekBarWrap")) $("cinemaSeekBarWrap").hidden = true;
@@ -1301,6 +1325,33 @@
     video.addEventListener("play", () => {
       if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
       ensureCinemaGhostUI();
+      if (cinemaResumingFromGate) {
+        cinemaResumingFromGate = false;
+        syncServerClock(false);
+        pumpCinemaSchedule();
+        return;
+      }
+      if (cinemaDubEnabled && currentSession && !cinemaHoldingGate) {
+        const curT = getTruePlayhead(video);
+        const gate = cinemaReadinessFSM.onPlayRequest(curT, [...scheduledSegments.values()], performance.now());
+        if (gate.shouldHold) {
+          cinemaHoldingGate = true;
+          video.pause();
+          if ($("cinemaStatusMsg")) $("cinemaStatusMsg").textContent = "⏳ Đang chuẩn bị giọng Studio 48kHz (0/1)...";
+          if (cinemaHoldTimer) clearTimeout(cinemaHoldTimer);
+          cinemaHoldTimer = setTimeout(() => {
+            if (cinemaHoldingGate) {
+              cinemaHoldingGate = false;
+              cinemaResumingFromGate = true;
+              cinemaReadinessFSM.onSegmentDecoded([...scheduledSegments.values()], performance.now() + MAX_READINESS_HOLD_MS);
+              if ($("cinemaStatusMsg")) $("cinemaStatusMsg").textContent = "🟢 Đã đồng bộ 0.0s delay!";
+              video.play().catch(() => { cinemaResumingFromGate = false; });
+            }
+          }, Math.min(MAX_READINESS_HOLD_MS, 6000));
+          syncServerClock(false);
+          return;
+        }
+      }
       syncServerClock(false);
       pumpCinemaSchedule();
     });
@@ -1309,16 +1360,33 @@
       syncServerClock(false);
     });
     video.addEventListener("pause", () => {
+      if (cinemaHoldingGate) return;
+      cinemaReadinessFSM.onPause();
       flushDubNodes(false);
       syncServerClock(false);
     });
     video.addEventListener("seeking", () => {
       const seekT = getTruePlayhead(video);
-      cinemaReadinessFSM.onSeekRequest(seekT, [...scheduledSegments.values()], performance.now());
+      const gate = cinemaReadinessFSM.onSeekRequest(seekT, [...scheduledSegments.values()], performance.now());
       // Keep decoded segments in memory for instant 0ms buffered rewind; just stop active playback nodes!
       flushDubNodes(false);
       playedIds.clear();
       syncServerClock(true);
+      if (gate.shouldHold && !video.paused && cinemaDubEnabled) {
+        cinemaHoldingGate = true;
+        video.pause();
+        if ($("cinemaStatusMsg")) $("cinemaStatusMsg").textContent = "⏳ Đang chuẩn bị giọng tại điểm tua...";
+        if (cinemaHoldTimer) clearTimeout(cinemaHoldTimer);
+        cinemaHoldTimer = setTimeout(() => {
+          if (cinemaHoldingGate) {
+            cinemaHoldingGate = false;
+            cinemaResumingFromGate = true;
+            cinemaReadinessFSM.onSegmentDecoded([...scheduledSegments.values()], performance.now() + MAX_READINESS_HOLD_MS);
+            if ($("cinemaStatusMsg")) $("cinemaStatusMsg").textContent = "🟢 Đã đồng bộ 0.0s delay!";
+            video.play().catch(() => { cinemaResumingFromGate = false; });
+          }
+        }, Math.min(MAX_READINESS_HOLD_MS, 5500));
+      }
     });
     video.addEventListener("timeupdate", () => {
       pumpCinemaSchedule();

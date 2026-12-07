@@ -615,6 +615,11 @@ class ExpressiveVietnameseTTS:
             if not isinstance(preset_store, dict):
                 return 0
 
+            # Remove stale custom voices that were deleted/renamed in CIT Voice Studio
+            for existing_name in list(preset_store.keys()):
+                if preset_store[existing_name].get("is_custom", False) and existing_name not in presets:
+                    preset_store.pop(existing_name, None)
+
             for name, v in presets.items():
                 if not isinstance(v, dict):
                     continue
@@ -656,14 +661,16 @@ class ExpressiveVietnameseTTS:
         *,
         denoise: bool = True,
         use_ref_codes: bool = True,
+        target_tts=None,
     ) -> tuple[np.ndarray, Optional[np.ndarray]]:
         """
         Zero-Disk one-time actor voice enrollment directly from an in-memory `np.ndarray`
         (ZERO temporary `.wav` files written to disk!). Store result in `vod_cast` and reuse on every turn.
         """
-        if self._vieneu_turbo is None:
+        tts = target_tts if target_tts is not None else self._vieneu_turbo
+        if tts is None:
             self.warmup_vieneu_turbo()
-        tts = self._vieneu_turbo
+            tts = self._vieneu_turbo
         arr = np.asarray(pcm_audio, dtype=np.float32).reshape(-1)
         if arr.size < int(sr * 0.5):
             raise ValueError("Reference audio clip too short for zero-disk voice cloning (<0.5s)")
@@ -734,39 +741,41 @@ class ExpressiveVietnameseTTS:
         self._active_engine = "vieneu_turbo"
         eff_threads = int(threads) if (threads is not None and threads > 0) else (2 if self._whisper_concurrent else self._turbo_threads)
         if self._vieneu_turbo is None:
-            turbo_snap = _find_local_hf_snapshot("pnnbao-ump/VieNeu-TTS-v3-Turbo", "onnx_int8/vieneu_prefill.onnx")
-            moss_snap = _find_local_hf_snapshot(
-                "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX",
-                "moss_audio_tokenizer_decode_full.onnx",
-            )
-            prev_offline = os.environ.get("HF_HUB_OFFLINE")
-            try:
-                if local_files_only and turbo_snap is not None and moss_snap is not None:
-                    os.environ["HF_HUB_OFFLINE"] = "1"
-                    self._vieneu_turbo = Vieneu(
-                        mode="v3turbo",
-                        backbone_repo=str(turbo_snap),
-                        onnx_dir=str(turbo_snap / "onnx_int8"),
-                        precision="int8",
-                        backend="onnx",
-                        threads=eff_threads,
+            with self._sync_lock:
+                if self._vieneu_turbo is None:
+                    turbo_snap = _find_local_hf_snapshot("pnnbao-ump/VieNeu-TTS-v3-Turbo", "onnx_int8/vieneu_prefill.onnx")
+                    moss_snap = _find_local_hf_snapshot(
+                        "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX",
+                        "moss_audio_tokenizer_decode_full.onnx",
                     )
-                else:
-                    self._vieneu_turbo = Vieneu(
-                        mode="v3turbo",
-                        precision="int8",
-                        backend="onnx",
-                        threads=eff_threads,
-                    )
-            finally:
-                if prev_offline is None:
-                    os.environ.pop("HF_HUB_OFFLINE", None)
-                else:
-                    os.environ["HF_HUB_OFFLINE"] = prev_offline
+                    prev_offline = os.environ.get("HF_HUB_OFFLINE")
+                    try:
+                        if local_files_only and turbo_snap is not None and moss_snap is not None:
+                            os.environ["HF_HUB_OFFLINE"] = "1"
+                            self._vieneu_turbo = Vieneu(
+                                mode="v3turbo",
+                                backbone_repo=str(turbo_snap),
+                                onnx_dir=str(turbo_snap / "onnx_int8"),
+                                precision="int8",
+                                backend="onnx",
+                                threads=eff_threads,
+                            )
+                        else:
+                            self._vieneu_turbo = Vieneu(
+                                mode="v3turbo",
+                                precision="int8",
+                                backend="onnx",
+                                threads=eff_threads,
+                            )
+                    finally:
+                        if prev_offline is None:
+                            os.environ.pop("HF_HUB_OFFLINE", None)
+                        else:
+                            os.environ["HF_HUB_OFFLINE"] = prev_offline
 
-            self.sync_cit_custom_voices(force=True)
-            self._turbo_voices = self._vieneu_turbo.list_preset_voices()
-            _ = self._vieneu_turbo.infer("Xin chào.", voice="Hải Đăng", temperature=0.8, apply_watermark=False)
+                    self.sync_cit_custom_voices(force=True)
+                    self._turbo_voices = self._vieneu_turbo.list_preset_voices()
+                    _ = self._vieneu_turbo.infer("Xin chào.", voice="Hải Đăng", temperature=0.8, apply_watermark=False)
         self._ready = True
         return time.time() - t0
 
@@ -780,41 +789,43 @@ class ExpressiveVietnameseTTS:
         t0 = time.time()
         eff_threads = int(threads) if (threads is not None and threads > 0) else (2 if self._whisper_concurrent else self._turbo_threads)
         if self._vieneu_turbo_d3 is None:
-            snap = _find_local_hf_snapshot(BLAZE_D3_REPO, "onnx_update/vieneu_prefill.onnx")
-            moss_snap = _find_local_hf_snapshot(
-                "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX",
-                "moss_audio_tokenizer_decode_full.onnx",
-            )
-            if snap is None and not allow_download:
-                raise RuntimeError(
-                    f"Blaze AI v3-Turbo-d3 ({BLAZE_D3_REPO}) chưa được tải sẵn (521MB) — cần người dùng chủ động bật opt-in."
-                )
-            prev_offline = os.environ.get("HF_HUB_OFFLINE")
-            try:
-                if snap is not None and moss_snap is not None:
-                    os.environ["HF_HUB_OFFLINE"] = "1"
-                    self._vieneu_turbo_d3 = Vieneu(
-                        mode="v3turbo",
-                        backbone_repo=str(snap),
-                        onnx_dir=str(snap / "onnx_update"),
-                        precision="fp32",
-                        backend="onnx",
-                        threads=eff_threads,
+            with self._sync_lock:
+                if self._vieneu_turbo_d3 is None:
+                    snap = _find_local_hf_snapshot(BLAZE_D3_REPO, "onnx_update/vieneu_prefill.onnx")
+                    moss_snap = _find_local_hf_snapshot(
+                        "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano-ONNX",
+                        "moss_audio_tokenizer_decode_full.onnx",
                     )
-                else:
-                    self._vieneu_turbo_d3 = Vieneu(
-                        mode="v3turbo",
-                        backbone_repo=BLAZE_D3_REPO,
-                        precision="fp32",
-                        backend="onnx",
-                        threads=eff_threads,
-                    )
-            finally:
-                if prev_offline is None:
-                    os.environ.pop("HF_HUB_OFFLINE", None)
-                else:
-                    os.environ["HF_HUB_OFFLINE"] = prev_offline
-            self.sync_cit_custom_voices(target_tts=self._vieneu_turbo_d3, force=True)
+                    if snap is None and not allow_download:
+                        raise RuntimeError(
+                            f"Blaze AI v3-Turbo-d3 ({BLAZE_D3_REPO}) chưa được tải sẵn (521MB) — cần người dùng chủ động bật opt-in."
+                        )
+                    prev_offline = os.environ.get("HF_HUB_OFFLINE")
+                    try:
+                        if snap is not None and moss_snap is not None:
+                            os.environ["HF_HUB_OFFLINE"] = "1"
+                            self._vieneu_turbo_d3 = Vieneu(
+                                mode="v3turbo",
+                                backbone_repo=str(snap),
+                                onnx_dir=str(snap / "onnx_update"),
+                                precision="fp32",
+                                backend="onnx",
+                                threads=eff_threads,
+                            )
+                        else:
+                            self._vieneu_turbo_d3 = Vieneu(
+                                mode="v3turbo",
+                                backbone_repo=BLAZE_D3_REPO,
+                                precision="fp32",
+                                backend="onnx",
+                                threads=eff_threads,
+                            )
+                    finally:
+                        if prev_offline is None:
+                            os.environ.pop("HF_HUB_OFFLINE", None)
+                        else:
+                            os.environ["HF_HUB_OFFLINE"] = prev_offline
+                    self.sync_cit_custom_voices(target_tts=self._vieneu_turbo_d3, force=True)
         self._ready = True
         return time.time() - t0
 
@@ -1014,7 +1025,9 @@ class ExpressiveVietnameseTTS:
             voice_label_out = pinned_voice or "Clone giọng diễn viên"
         elif voice_mode == "clone_actor" and ref_audio_16k is not None and len(ref_audio_16k) >= 16000 * 2:
             try:
-                s_emb, r_codes = self.enroll_actor_reference(ref_audio_16k[: 16000 * 6], sr=16000, denoise=True)
+                s_emb, r_codes = self.enroll_actor_reference(
+                    ref_audio_16k[: 16000 * 6], sr=16000, denoise=True, target_tts=tts
+                )
                 voice_arg = {"speaker_emb": s_emb, "codes": r_codes}
                 voice_label_out = "Clone giọng diễn viên"
             except Exception:
@@ -1201,16 +1214,27 @@ class ExpressiveVietnameseTTS:
                     )
         except Exception:
             is_fallback = True
-            used_engine = "vieneu_nano (fallback)"
-            async with self._lock:
-                raw_audio, sr, voice_used = await asyncio.to_thread(
-                    self._synthesize_vieneu_sync,
-                    vi_text, voice_mode, gender, emotion, inline_cue, ref_audio_16k,
-                    True, target_speed, emotion_intensity, pinned_voice, pitch_offset_st, nano_steps,
-                )
+            if engine == "vieneu_turbo_d3":
+                # Keep 48kHz Studio fidelity if opt-in Blaze AI d3 is unavailable, while marking `is_fallback=True` (F18)!
+                used_engine = "vieneu_turbo (fallback)"
+                async with self._lock:
+                    raw_audio, sr, voice_used = await asyncio.to_thread(
+                        self._synthesize_vieneu_sync,
+                        vi_text, voice_mode, gender, emotion, inline_cue, ref_audio_16k,
+                        False, target_speed, emotion_intensity, pinned_voice, pitch_offset_st, nano_steps,
+                        False, False, turbo_temperature, clone_speaker_emb, clone_ref_codes,
+                    )
+            else:
+                used_engine = "vieneu_nano (fallback)"
+                async with self._lock:
+                    raw_audio, sr, voice_used = await asyncio.to_thread(
+                        self._synthesize_vieneu_sync,
+                        vi_text, voice_mode, gender, emotion, inline_cue, ref_audio_16k,
+                        True, target_speed, emotion_intensity, pinned_voice, pitch_offset_st, nano_steps,
+                    )
 
         # Pure Studio 48kHz Signal Path for VieNeu-TTS v3 Turbo / Blaze AI d3 (zero destructive DSP!)
-        if used_engine in ("vieneu_turbo", "vieneu_turbo_d3"):
+        if used_engine in ("vieneu_turbo", "vieneu_turbo_d3", "vieneu_turbo (fallback)"):
             wav_bytes, flac_bytes, out_sr, dur, raw_dur, wsola_rate = await asyncio.to_thread(
                 _apply_pure_studio_48k,
                 raw_audio,

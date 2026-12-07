@@ -888,6 +888,286 @@ async def test_7_binary_ws_server_and_peak_rss():
     print("  PASSED!")
 
 
+async def test_8_regression_hardening_integration():
+    print("\n=== v5.0 Test 8: Regression Hardening (Active YT Ingest + DB Replay, Contiguous Carry, Clone DB, Cinema Key & HLS Prefetch) ===")
+    import vibedub.lookahead_engine as la_mod
+    from vibedub.dub_cache import decode_ref_codes_blob, encode_ref_codes_blob
+    from vibedub.lookahead_engine import ScheduledDubSegment, scan_utterances_with_pts
+    from vibedub.speaker_tracker import SpeakerTracker, load_vod_cast_profiles
+    from vibedub.translator import TranslationResult
+    from vibedub.tts_engine import SynthesisResult
+    from vibedub.vod_extractor import (
+        ExtractedCue,
+        YouTubeExtractResult,
+        _rewrite_timedtext_fmt_json3,
+        fetch_youtube_innertube_bundle,
+        select_original_ytdlp_audio_format,
+        select_youtube_caption_track,
+        strip_fake_ts_header,
+    )
+
+    # 1. F01: `_rewrite_timedtext_fmt_json3` MUST replace `&fmt=srv3`, NOT append duplicate `&fmt=json3`
+    srv3_url = "https://www.youtube.com/api/timedtext?v=abc12345678&fmt=srv3&lang=en"
+    rewritten = _rewrite_timedtext_fmt_json3(srv3_url)
+    assert rewritten.count("fmt=") == 1 and "fmt=json3" in rewritten and "fmt=srv3" not in rewritten
+
+    # Live InnerTube check on short public video `jNQXAC9IVRw` (CC OFF!)
+    live_yt = await fetch_youtube_innertube_bundle("jNQXAC9IVRw")
+    assert live_yt.media_key == "yt:jNQXAC9IVRw" and live_yt.canonical_url == "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+    assert len(live_yt.cues) >= 3 and live_yt.timeline_source == "innertube_json3", f"Expected live cues, got {len(live_yt.cues)}"
+
+    # Native-VI ASR + manual EN sub MUST still detect Native-VI when preferred_lang="auto"
+    trk_vi, is_vi_with_en = select_youtube_caption_track(
+        [
+            {"languageCode": "vi", "kind": "asr", "vssId": "a.vi", "baseUrl": "https://yt/vi"},
+            {"languageCode": "en", "vssId": ".en", "baseUrl": "https://yt/en"},
+        ],
+        preferred_lang="auto",
+    )
+    assert trk_vi is None and is_vi_with_en is True
+
+    # F17: yt-dlp format selector rejects `-drc` and `dubbed` tracks
+    ytdlp_pick = select_original_ytdlp_audio_format(
+        [
+            {"format_id": "139-drc", "acodec": "mp4a.40.5", "vcodec": "none", "abr": 48.8, "format_note": "low, DRC", "url": "https://bad/drc"},
+            {"format_id": "139-0", "acodec": "mp4a.40.5", "vcodec": "none", "abr": 48.8, "format_note": "Spanish (dubbed)", "language_preference": -10, "url": "https://bad/es"},
+            {"format_id": "250", "acodec": "opus", "vcodec": "none", "abr": 61.0, "format_note": "English (original)", "language_preference": 10, "url": "https://good/250"},
+        ]
+    )
+    assert ytdlp_pick is not None and ytdlp_pick["url"] == "https://good/250"
+
+    # 2. F01: strip_fake_ts_header on exact 2-packet TS after fake PNG header
+    fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 56
+    two_pkts = bytes([0x47] + [0x22] * 187) * 2
+    assert strip_fake_ts_header(fake_png + two_pkts) == two_pkts
+
+    # 3. F09: Contiguous VOD VAD carry_tail_out unpacks `(carry_pts: float, carry_pcm: np.ndarray)` cleanly
+    # Synthesize a real spoken clip split right across a chunk boundary!
+    with tempfile.NamedTemporaryFile(suffix=".aiff", delete=False) as tf:
+        aiff_p = tf.name
+    try:
+        subprocess.run(["say", "-v", "Daniel", "-o", aiff_p, "We must finish building the entire backbone today without interruption."], check=True)
+        pr = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", aiff_p, "-ar", "16000", "-ac", "1", "-f", "wav", "pipe:1"],
+            capture_output=True, check=True,
+        )
+        speech_16k, _ = sf.read(io.BytesIO(pr.stdout), dtype="float32")
+    finally:
+        if os.path.exists(aiff_p):
+            os.unlink(aiff_p)
+    padded_speech = np.concatenate([np.zeros(4000, dtype=np.float32), speech_16k.astype(np.float32), np.zeros(14000, dtype=np.float32)])
+    cut_pt = 4000 + len(speech_16k) // 2
+    chunk1 = padded_speech[:cut_pt]
+    chunk2 = padded_speech[cut_pt:]
+    carry_out: list[tuple[float, np.ndarray]] = []
+    spans1 = scan_utterances_with_pts(chunk1, pts_offset_s=0.0, vod_mode=True, flush_tail=False, carry_tail_out=carry_out)
+    assert len(carry_out) == 1, "Mid-sentence chunk boundary must emit carry_tail_out!"
+    c_pts, c_pcm = carry_out[0]
+    assert isinstance(c_pts, float) and isinstance(c_pcm, np.ndarray) and c_pcm.size > 1600
+    joined_chunk2 = np.concatenate([c_pcm, chunk2])
+    spans2 = scan_utterances_with_pts(joined_chunk2, pts_offset_s=c_pts, vod_mode=True, flush_tail=True)
+    assert len(spans1) == 0 and len(spans2) >= 1 and spans2[0].pts_end - spans2[0].pts_start >= 1.5
+
+    # 4. Zero-Disk actor clone persistence in SQLite `vod_cast` + reload via `load_vod_cast_profiles`
+    with tempfile.TemporaryDirectory() as td:
+        db = DubCache(db_path=Path(td) / "vod_clone.sqlite3")
+        clone_emb = np.linspace(-0.5, 0.5, 192, dtype=np.float32)
+        clone_codes = np.arange(25 * 16, dtype=np.int64).reshape(25, 16)
+        blob_codes = encode_ref_codes_blob(clone_codes)
+        dec_codes = decode_ref_codes_blob(blob_codes)
+        assert dec_codes is not None and np.array_equal(dec_codes, clone_codes)
+        db.upsert_vod_cast(
+            [
+                VODCastRecord(
+                    media_key="yt:CloneTest01",
+                    speaker_id="spk_1",
+                    display_name="Lead Male",
+                    gender="male",
+                    voice_id="Hải Đăng",
+                    centroid_f32=clone_emb.tobytes(),
+                    clone_emb_blob=clone_emb.tobytes(),
+                    ref_codes_blob=blob_codes,
+                )
+            ]
+        )
+        reloaded_rows = db.get_vod_cast("yt:CloneTest01")
+        tr_fresh = SpeakerTracker()
+        assert load_vod_cast_profiles(tr_fresh, reloaded_rows) == 1
+        prof_reloaded = tr_fresh.get_character("spk_1")
+        assert prof_reloaded is not None and prof_reloaded.clone_speaker_emb is not None and prof_reloaded.clone_ref_codes is not None
+        assert np.allclose(prof_reloaded.clone_speaker_emb, clone_emb) and np.array_equal(prof_reloaded.clone_ref_codes, clone_codes)
+
+        # 5. End-to-End `ingest_active_youtube` -> exact `vod_extractor` signature + global `seg_index` + DB-First Seek Replay!
+        router = SourceRouter()
+        pipe = RealtimeDubPipeline(DubConfig(source_lang="en", tts_engine="vieneu_turbo", speaker_tracking=False))
+        la = LookaheadEngine(pipe, router, dub_cache=db)
+        la.start_scheduler()
+
+        synth_calls = 0
+        t_syn = np.linspace(0, 0.4, 19200, dtype=np.float32)
+        fake_flac = encode_flac_bytes((0.15 * np.sin(2 * np.pi * 220 * t_syn)).astype(np.float32), 48000)
+
+        async def _fake_tr_batch(**kwargs):
+            turns = kwargs["turns"]
+            return [
+                TranslationResult(t.text, "en", f"Dịch: {t.text}", "neutral", "", 0.01, "mock")
+                for t in turns
+            ]
+
+        async def _fake_synth(**kwargs):
+            nonlocal synth_calls
+            synth_calls += 1
+            return SynthesisResult(
+                wav_bytes=b"", flac_bytes=fake_flac, sample_rate=48000, duration_s=0.4,
+                voice_used="Hải Đăng", engine_used="vieneu_turbo", latency_s=0.01,
+            )
+
+        pipe.translator.translate_batch = _fake_tr_batch  # type: ignore[method-assign]
+        pipe.tts.synthesize = _fake_synth  # type: ignore[method-assign]
+
+        emitted: list[ScheduledDubSegment] = []
+
+        async def _on_ready(seg: ScheduledDubSegment):
+            emitted.append(seg)
+
+        la.on_segment_ready(_on_ready)
+
+        fake_bundle = YouTubeExtractResult(
+            video_id="TestIngest1",
+            title="Active Ingest Regression",
+            duration_s=180.0,
+            source_lang="en",
+            is_native_vi=False,
+            cues=[
+                ExtractedCue(pts_start=1.0, pts_end=3.0, text="Opening line one.", lang="en"),
+                ExtractedCue(pts_start=4.0, pts_end=6.0, text="Opening line two.", lang="en"),
+                ExtractedCue(pts_start=26.0, pts_end=28.0, text="Later line at P1.", lang="en"),
+                ExtractedCue(pts_start=72.0, pts_end=75.0, text="Background line at P2.", lang="en"),
+            ],
+            audio_url="https://mock.googlevideo.com/audio139",
+            audio_itag=139,
+            audio_bitrate=48800,
+            canonical_url="https://www.youtube.com/watch?v=TestIngest1",
+            media_key="yt:TestIngest1",
+            timeline_source="innertube_json3",
+        )
+        slice_calls: list[tuple[str, float, float, str]] = []
+
+        async def _fake_fetch_bundle(vid, preferred_lang="auto", timeout_s=8.0):
+            return fake_bundle
+
+        async def _fake_fetch_slice(video_id, start_s, duration_s, *, audio_url="", bitrate_bps=48800, timeout_s=12.0):
+            slice_calls.append((video_id, start_s, duration_s, audio_url))
+            return np.zeros(16000 * 2, dtype=np.float32)
+
+        orig_fb = la_mod.fetch_youtube_innertube_bundle
+        orig_fs = la_mod.fetch_youtube_audio_slice_pcm16k
+        la_mod.fetch_youtube_innertube_bundle = _fake_fetch_bundle
+        la_mod.fetch_youtube_audio_slice_pcm16k = _fake_fetch_slice
+        try:
+            await router.acquire_or_heartbeat(
+                "web_tab_ing", SourceKind.WEB_EXTENSION, label="YT Active",
+                media_ref="https://www.youtube.com/watch?v=TestIngest1", playhead_s=0.0, takeover=True,
+            )
+            ing = await la.ingest_active_youtube(
+                "web_tab_ing", SourceKind.WEB_EXTENSION, "https://www.youtube.com/watch?v=TestIngest1",
+                playhead_s=0.0, preferred_lang="auto", dispatch_locally=False,
+            )
+            assert ing["ok"] is True and ing["media_key"] == "yt:TestIngest1"
+            assert ing["p0_dispatched"] == 2 and ing["p1_queued"] == 1 and ing["p2_queued"] == 1
+            assert ing["first_cue_pts_s"] == 1.0
+            assert len(slice_calls) >= 1 and slice_calls[0][0] == "TestIngest1" and slice_calls[0][3] == "https://mock.googlevideo.com/audio139"
+
+            # Wait for P0 + P1 + P2 to finish
+            for _ in range(40):
+                await asyncio.sleep(0.05)
+                rows_all = db.get_vod_segments("yt:TestIngest1", include_audio=False)
+                if all(r.state == "AUDIO_READY" for r in rows_all):
+                    break
+
+            rows_all = db.get_vod_segments("yt:TestIngest1", include_audio=True)
+            assert len(rows_all) == 4
+            # Verify canonical global seg_index alignment: P1/P2 did NOT overwrite row 0 or 1!
+            assert rows_all[0].seg_index == 0 and rows_all[0].vi_text == "Dịch: Opening line one." and rows_all[0].audio_flac[:4] == b"fLaC"
+            assert rows_all[2].seg_index == 2 and rows_all[2].vi_text == "Dịch: Later line at P1." and rows_all[2].audio_flac[:4] == b"fLaC"
+            assert rows_all[3].seg_index == 3 and rows_all[3].vi_text == "Dịch: Background line at P2." and rows_all[3].audio_flac[:4] == b"fLaC"
+            calls_before_seek = synth_calls
+
+            # Seek to t=70s -> MUST replay row 3 directly from SQLite `vod_segments` with ZERO extra TTS calls!
+            await router.on_seek("web_tab_ing", 70.0)
+            emitted_before = len(emitted)
+            disp_seek = await la.dispatch_vod_window_from_db("web_tab_ing", SourceKind.WEB_EXTENSION, 70.0, dispatch_locally=False)
+            assert disp_seek["replayed_ready"] >= 1 and synth_calls == calls_before_seek
+            assert len(emitted) > emitted_before and emitted[-1].seg_index == 3 and emitted[-1].flac_bytes[:4] == b"fLaC"
+        finally:
+            la_mod.fetch_youtube_innertube_bundle = orig_fb
+            la_mod.fetch_youtube_audio_slice_pcm16k = orig_fs
+            await la.stop_scheduler()
+
+        # 6. CinemaScout.sync_playback preserves `canonical_media_key` (never overwrites with `session_id`)
+        router_c = SourceRouter()
+        la_c = LookaheadEngine(pipe, router_c, dub_cache=db)
+        scout_c = CinemaScout(la_c, router_c)
+        scout_c.current_media = CinemaMediaInfo(
+            session_id="cin_ephemeral_99", title="Movie.mp4", media_source="/tmp/movie.mp4",
+            audio_source="/tmp/movie.mp4", is_local_file=True, duration_s=120.0,
+            canonical_media_key="ref:/tmp/movie.mp4",
+        )
+        await scout_c.sync_playback(playhead_s=5.0, paused=False)
+        assert router_c.active_lease is not None and router_c.active_lease.media_ref == "ref:/tmp/movie.mp4"
+
+        # 7. Node.js check for `parseM3u8MediaSegments`, 2-packet `stripFakeTsHeader`, and FSM already-playing guard
+        node_reg = r"""
+          const fs = require('fs'), vm = require('vm');
+          const s1 = {}; vm.createContext(s1); vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), s1);
+          const s2 = {}; vm.createContext(s2); vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), s2);
+          const hx = s1.__vibedubPageHookExports;
+          const ex = s2.__vibedubSyncExports;
+          const m3u8 = "#EXTM3U\n#EXTINF:5.0,\nseg0.png\n#EXTINF:5.5,\nseg1.jpg\n";
+          const parsed = hx.parseM3u8MediaSegments(m3u8, "https://cdn.film.test/hls/index.m3u8");
+          if (!parsed.isMediaPlaylist || parsed.encrypted || parsed.segments.length !== 2) throw new Error('m3u8 media parse failed');
+          if (parsed.segments[1].pts_start !== 5.0 || parsed.segments[1].pts_end !== 10.5) throw new Error('m3u8 pts math failed');
+          const fake = new Uint8Array(64 + 376);
+          fake[64] = 0x47; fake[64 + 188] = 0x47;
+          if (hx.stripFakeTsHeader(fake).length !== 376) throw new Error('2-pkt stripFakeTsHeader failed');
+          const fsm = ex.createReadinessGateFSM({ requiredSegments: 1, maxHoldMs: 100 });
+          fsm.onPlayRequest(0, [], 1000);
+          fsm.onSegmentDecoded([], 1200); // maxHoldMs timeout -> PLAYING
+          const replay = fsm.onPlayRequest(0.1, [], 1250);
+          if (replay.shouldHold) throw new Error('FSM re-paused after maxHold timeout!');
+          console.log(JSON.stringify({ ok: true }));
+        """
+        pr_node = subprocess.run(
+            ["node", "-e", node_reg, str(ROOT_DIR / "extension" / "page_hook.js"), str(ROOT_DIR / "extension" / "content_player_sync.js")],
+            capture_output=True, text=True, check=True,
+        )
+        assert json.loads(pr_node.stdout.strip())["ok"] is True
+
+        # 8. CIT custom voice deletion hot-sync & Blaze AI d3 fallback stays 48kHz Studio (with is_fallback=True!)
+        cit_del_path = Path(td) / "custom_voices_v3_turbo.json"
+        cit_del_path.write_text(
+            json.dumps({"presets": {"VoiceA": {"speaker_emb": [0.1] * 192, "gender": "male"}, "VoiceB": {"speaker_emb": [0.2] * 192, "gender": "female"}}}),
+            encoding="utf-8",
+        )
+        tts_sync = ExpressiveVietnameseTTS(cit_custom_voices_path=cit_del_path)
+        tts_sync.warmup_vieneu_turbo()
+        assert "VoiceA" in tts_sync._vieneu_turbo._preset_voices and "VoiceB" in tts_sync._vieneu_turbo._preset_voices
+        cit_del_path.write_text(
+            json.dumps({"presets": {"VoiceA": {"speaker_emb": [0.1] * 192, "gender": "male"}}}),
+            encoding="utf-8",
+        )
+        os.utime(cit_del_path, ns=(time.time_ns() + 2_000_000, time.time_ns() + 2_000_000))
+        tts_sync.sync_cit_custom_voices()
+        assert "VoiceA" in tts_sync._vieneu_turbo._preset_voices and "VoiceB" not in tts_sync._vieneu_turbo._preset_voices
+        # Blaze d3 without opt-in falls back cleanly to 48kHz `vieneu_turbo (fallback)` (never degrades to 24kHz Nano!)
+        fb_d3 = await tts_sync.synthesize("Xin chào.", engine="vieneu_turbo_d3", allow_d3_download=False)
+        assert fb_d3.is_fallback is True and fb_d3.engine_used == "vieneu_turbo (fallback)" and fb_d3.sample_rate == 48000
+        await tts_sync.close()
+        db.close()
+
+    print("  PASSED!")
+
+
 async def main():
     await test_1_pure_48k_studio_tts_and_cit_bridge()
     await test_2_db_first_vod_state_machine_flac_pinning_and_binary_ws()
@@ -896,8 +1176,9 @@ async def main():
     await test_5_post_clients5_context_prepass_multilingual_f13_and_isochrony_f14()
     await test_6_js_runtime_fsm_mse_splitters_cinema_f05_and_swift_f16()
     await test_7_binary_ws_server_and_peak_rss()
+    await test_8_regression_hardening_integration()
     print("\n=========================================================================")
-    print("ALL 7 VIBEDUB v5.0 STEP-1 DB-FIRST VOD & 48KHZ STUDIO TESTS PASSED 100%!")
+    print("ALL 8 VIBEDUB v5.0 STEP-1 DB-FIRST VOD & 48KHZ STUDIO TESTS PASSED 100%!")
     print("=========================================================================")
 
 

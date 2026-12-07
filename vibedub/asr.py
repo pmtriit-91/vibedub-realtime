@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import gc
+import glob
 import os
 import re
 import time
 from collections import Counter, deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -162,7 +164,20 @@ class MLXWhisperASR:
                 if hasattr(mx, "clear_cache"):
                     mx.clear_cache()
 
-            self._model = ModelHolder.get_model(repo, mx.float16)
+            # Prefer local HuggingFace cache snapshot for fast 0ms-network offline startup
+            load_target = repo
+            if "/" in repo and not os.path.isdir(repo):
+                folder = f"models--{repo.replace('/', '--')}"
+                pat = str(Path.home() / ".cache" / "huggingface" / "hub" / folder / "snapshots" / "*")
+                for cand in sorted(glob.glob(pat), reverse=True):
+                    cp = Path(cand)
+                    if (cp / "config.json").exists() and (
+                        (cp / "weights.npz").exists() or (cp / "model.safetensors").exists()
+                    ):
+                        load_target = str(cp)
+                        break
+
+            self._model = ModelHolder.get_model(load_target, mx.float16)
             mx.eval(self._model.parameters())
             self._loaded_repo = repo
             self.model_repo = repo
